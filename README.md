@@ -1,16 +1,22 @@
 # SixSeven
 
-SixSeven is an experimental Windows x64 compatibility layer for an Xbox Series title. This VIctory fork focuses on RAM and VRAM fixes. Game files are supplied separately.
+SixSeven is an experimental Windows x64 compatibility layer for an Xbox Series title. It is a fork of VIctory focused on memory management and stability.
 
-[Changelog](CHANGELOG.md)
+[Download](https://github.com/fabionfsc/sixseven/releases) · [Changelog](CHANGELOG.md) · [Launcher guide](launcher/README.txt)
 
-## Run
+## Requirements
 
-1. Extract the Windows x64 ZIP and keep `sixlauncher.exe` and `sixseven.exe` in the same folder.
-2. Open `sixlauncher.exe` and select the folder containing your own copy of the title.
-3. Choose a profile and press **Play**. On systems with less memory, start with the **1080p class** profile.
+- Windows 11 x64 and a Direct3D 12 GPU with Shader Model 6.6 support. On Windows 10, the launcher can offer to install the Direct3D 12 Agility SDK.
+- Your own copy of the title, with its full game folder.
+- An SSD for the title and shader cache, with the Windows page file enabled.
 
-`sixlauncher.exe` is the graphical launcher. It passes your settings to `sixseven.exe`, which runs the title. The first launch and some updates compile shaders and can take several minutes. The [launcher guide](launcher/README.txt) covers requirements, controls and optional upscaling.
+## Quick start
+
+1. Download `sixseven-windows-x64.zip` from Releases and extract it.
+2. Keep `sixlauncher.exe` and `sixseven.exe` together. Open `sixlauncher.exe` and select the folder containing your copy of the title.
+3. Choose a profile and press **Play**. Start with **1080p class** on systems with less RAM or VRAM.
+
+`sixlauncher.exe` applies your settings and starts `sixseven.exe`, the compatibility layer. The first launch and some updates compile shaders and can take several minutes. Press **F1** in game for settings and controls.
 
 ## Build from source
 
@@ -24,7 +30,7 @@ The script writes `target\sixseven-windows-x64.zip` and an unpacked folder of th
 
 ## Diagnostics
 
-Use **Logs** in the launcher to open `%LOCALAPPDATA%\sixseven\logs`. Enable **Frame timing CSV** to capture rendered frame intervals and draw counts. The companion `-memory.csv` samples RAM, commit, DXGI usage and idle buffers about once a second.
+Use **Logs** in the launcher to open `%LOCALAPPDATA%\sixseven\logs`. Enable **Frame timing CSV** to record frame intervals, draw counts and urgent memory sweeps. The companion `-memory.csv` samples RAM, commit, DXGI usage and idle buffers about once a second.
 
 Compare captures of the same route and settings.
 
@@ -36,7 +42,7 @@ The report compares the time covered by both captures and reads any matching mem
 
 ## Report a problem
 
-Include the SixSeven version, Windows version, GPU and driver, selected profile, and the steps or scene where the problem occurs. Attach the log from that run. For stutter or memory pressure, enable **Frame timing CSV** before reproducing the issue and attach both CSVs from the same run.
+Include the SixSeven version, Windows version, RAM, GPU and driver, selected profile, and the steps or scene where the problem occurs. Attach the log from that run. For stutter or memory pressure, enable **Frame timing CSV** before reproducing the issue and attach both CSVs from the same run. [Open an issue](https://github.com/fabionfsc/sixseven/issues/new).
 
 ## License
 

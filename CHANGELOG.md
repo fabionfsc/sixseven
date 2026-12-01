@@ -2,6 +2,16 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.2
+
+- Apply the relevant DXGI budget to texture growth, tile heaps, preallocated buffers and idle pools (`dc2013`, `d7e419`, `9f2935`, `4a2abd`, `e7c01b`).
+- Account for staging alignment and serialize texture uploads across command queues (`d3014f`, `611c70`, `87dfec`).
+- Verify GPU completion before reusing resources and preserve the driver error in crash reports (`e1526c`, `cdc324`, `7f9510`).
+- Release idle buffers sooner after an allocation failure, including during queued submissions (`bfb45f`, `a778ea`, `daa943`).
+- Retry temporary pipeline and texture memory failures. Defer speculative pipeline work during memory pressure (`26e3b1`, `e0e70e`, `ce8664`, `5c840f`, `1f6e1f`).
+- Keep texture pool lookups from delaying heap growth and detect support for placeholder memory queries (`0864e7`, `3dad35`).
+- Record urgent memory sweeps in frame CSVs and show related frame times in `bench-report` (`ce35be`).
+
 ## v0.1.0-preview.1
 
 - First public SixSeven preview for Windows x64.
