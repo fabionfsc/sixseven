@@ -273,7 +273,12 @@ fn completed_fence(device: &ID3D12Device, fence: &ID3D12Fence) -> windows::core:
 }
 
 /// The caller owns the event or serializes access to it for this fence.
-fn wait_for_fence(device: &ID3D12Device, fence: &ID3D12Fence, target: u64, event: HANDLE) -> windows::core::Result<()> {
+pub(crate) fn wait_for_fence(
+    device: &ID3D12Device,
+    fence: &ID3D12Fence,
+    target: u64,
+    event: HANDLE,
+) -> windows::core::Result<()> {
     use windows::Win32::Foundation::{E_FAIL, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 
     if completed_fence(device, fence)? >= target {
