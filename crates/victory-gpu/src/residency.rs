@@ -24,23 +24,50 @@ static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
-static RECLAIM_REQUESTED: AtomicBool = AtomicBool::new(false);
+static RECLAIM: ReclaimRequests = ReclaimRequests::new();
+
+struct ReclaimRequests {
+    pending: AtomicBool,
+    next: AtomicU64,
+}
+
+impl ReclaimRequests {
+    const fn new() -> Self {
+        Self { pending: AtomicBool::new(false), next: AtomicU64::new(0) }
+    }
+
+    fn request(&self) {
+        self.pending.store(true, Ordering::Release);
+    }
+
+    fn due(&self, now: u64) -> bool {
+        self.pending.load(Ordering::Acquire) && now >= self.next.load(Ordering::Relaxed)
+    }
+
+    /// Only the submission thread, under its lock, consumes requests.
+    fn take(&self, now: u64) -> bool {
+        if !self.due(now) || !self.pending.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        self.next.store(now.saturating_add(1000), Ordering::Relaxed);
+        true
+    }
+}
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
         let now = crate::host::coarse_ms();
-        if RETRY_UPLOAD_AT.fetch_max(now.saturating_add(500), Ordering::Relaxed) <= now {
-            RECLAIM_REQUESTED.store(true, Ordering::Release);
-        }
+        RETRY_UPLOAD_AT.fetch_max(now.saturating_add(500), Ordering::Relaxed);
+        RECLAIM.request();
     }
 }
 
-pub(crate) fn take_reclaim_request() -> bool {
-    RECLAIM_REQUESTED.swap(false, Ordering::AcqRel)
+pub(crate) fn take_reclaim_request(now: u64) -> bool {
+    RECLAIM.take(now)
 }
 
-pub(crate) fn reclaim_requested() -> bool {
-    RECLAIM_REQUESTED.load(Ordering::Acquire)
+pub(crate) fn reclaim_requested(now: u64) -> bool {
+    RECLAIM.due(now)
 }
 
 thread_local! {
@@ -230,6 +257,22 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allocation_failures_keep_a_reclaim_pending_during_the_cooldown() {
+        let requests = ReclaimRequests::new();
+        assert!(!requests.take(100));
+        requests.request();
+        assert!(requests.take(100));
+        for now in [200, 500, 1000, 1099] {
+            requests.request();
+            assert!(!requests.due(now));
+            assert!(!requests.take(now));
+        }
+        assert!(requests.due(1100));
+        assert!(requests.take(1100));
+        assert!(!requests.take(5000));
+    }
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {

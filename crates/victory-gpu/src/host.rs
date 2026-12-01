@@ -545,7 +545,7 @@ fn sweep() {
     // The submission lock serializes sweeps.
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
-    let urgent = crate::residency::take_reclaim_request();
+    let urgent = crate::residency::take_reclaim_request(now);
     if !sweep_due(LAST.load(Ordering::Relaxed), now, urgent) {
         return;
     }
@@ -7225,9 +7225,11 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if behind && sweep_enabled() && sweep_due_behind_flights(
-            late_free_present(), SWEPT.load(Ordering::Relaxed), now_ms(), crate::residency::reclaim_requested(),
-        ) {
+        let sweep_behind = behind && sweep_enabled() && {
+            let now = now_ms();
+            sweep_due_behind_flights(late_free_present(), SWEPT.load(Ordering::Relaxed), now, crate::residency::reclaim_requested(now))
+        };
+        if sweep_behind {
             // Make a safe point for urgent reclaim, or for periodic reclaim
             // when presents no longer settle the flights.
             self.settle(&mut submitted, WHY_SYNC);
