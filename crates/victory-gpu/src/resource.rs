@@ -2404,7 +2404,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
-pub(crate) fn let_go_idle() {
+pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2526,7 +2526,7 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
-    back_to_card(&all, memory);
+    trim_shared_textures(&all, memory, shared_memory);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -2553,23 +2553,29 @@ pub(crate) fn let_go_idle() {
 /// shader can be reading them) and that were not used for 2 s and 4 frames
 /// are let go, at most 64 MB a look; the next use makes the copy again,
 /// in the card's memory as there is room, and uploads the title's bytes.
-/// `VICTORY_TEXTURES_BACK=0`: they stay in the PC's memory, as before.
+/// Shared memory pressure also reclaims these idle copies, regardless of
+/// local headroom. `VICTORY_TEXTURES_BACK=0` disables promotion only.
 /// Called by [`let_go_idle`] with the table of textures held (a texture
 /// leaves it before it is freed).
 #[cfg(windows)]
-fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]>) {
+fn trim_shared_textures(
+    all: &std::collections::BTreeSet<usize>,
+    memory: Option<[u64; 4]>,
+    shared_memory: Option<[u64; 2]>,
+) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_MS: u64 = 2_000;
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_BACK").map_or(true, |v| v.trim() != "0")) {
-        return;
-    }
-    let Some([budget, used, ..]) = memory else { return };
-    if budget == 0 {
-        return;
-    }
-    let room = back_room(room_line(budget), texture_queue_use(used)).min(real_headroom(budget, used));
+    let pressure = shared_reclaim_budget(shared_memory);
+    let promote = *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_BACK").map_or(true, |v| v.trim() != "0"));
+    let room = if pressure != 0 {
+        pressure
+    } else {
+        memory.filter(|&[budget, ..]| promote && budget != 0).map_or(0, |[budget, used, ..]| {
+            back_room(room_line(budget), texture_queue_use(used)).min(real_headroom(budget, used))
+        })
+    };
     if room == 0 {
         return;
     }
@@ -2590,7 +2596,6 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
         }
         // SAFETY: in the table, held by the caller: not freed meanwhile.
         let r = unsafe { &*(at as *const Resource) };
-        let used = r.host.used.load(Relaxed);
         let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         let Some((host, _)) = made.as_ref() else {
             // Let go already (the next copy is made where there is room).
@@ -2599,12 +2604,14 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
         if !in_pc_heap(&host.texture) {
             return false;
         }
+        let used = r.host.used.load(Relaxed);
         let idle = used != 0
             && crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES)
             && !crate::texture::host_wrote(at)
             && std::sync::Arc::strong_count(host) == 1
             && crate::host::references(&host.texture) == 1;
-        if !idle || host.bytes > room - bytes {
+        // A large idle copy can still be reclaimed on its own under pressure.
+        if !idle || (host.bytes > room - bytes && (pressure == 0 || went != 0)) {
             return true;
         }
         // As the sweep lets one go (`let_go_idle`): its staging state with
@@ -2622,7 +2629,9 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
     });
     // Back with those added meanwhile.
     IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).extend(list);
-    if went > 0 {
+    if went > 0 && pressure != 0 {
+        tracing::info!(went, mib = bytes >> 20, "released idle textures under DXGI shared memory pressure");
+    } else if went > 0 {
         let n = IN_PC_BACK[0].fetch_add(went, Relaxed) + went;
         IN_PC_BACK[1].fetch_add(bytes, Relaxed);
         if n == went || n / 500 != (n - went) / 500 {
@@ -2630,13 +2639,22 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
                 so_far = n,
                 mb = IN_PC_BACK[1].load(Relaxed) >> 20,
                 now = went,
-                "textures in the PC's memory let go to be made again in the card's memory, the card having room (VICTORY_TEXTURES_BACK=0: they stay)"
+                "textures in the PC's memory let go to be made again in the card's memory, the card having room"
             );
         }
     }
 }
 
-/// What [`back_to_card`] may let go at one look: up to 64 MB while the
+#[cfg(any(windows, test))]
+fn shared_reclaim_budget(memory: Option<[u64; 2]>) -> u64 {
+    let Some([budget, used]) = memory else { return 0 };
+    if budget == 0 || u128::from(used) * 100 < u128::from(budget) * 85 {
+        return 0;
+    }
+    used.saturating_sub(budget / 4 * 3).min(64 << 20)
+}
+
+/// What [`trim_shared_textures`] may let go for promotion at one look: up to 64 MB while the
 /// card's use, weighed as [`room`] weighs it, is under its line, and nothing
 /// at or over the line. The gate was a tenth of the budget below the line,
 /// so that what comes back does not put the card over at once; steady play
@@ -2984,13 +3002,13 @@ fn defer_speculative_texture() {
 }
 
 /// Title textures (by address) whose host copy was made in the PC's memory
-/// ([`textures_in_pc`]): [`back_to_card`] lets those copies go once the card
+/// ([`textures_in_pc`]): [`trim_shared_textures`] lets those copies go once the card
 /// has room again, so that their next use makes them in the card's memory.
 #[cfg(windows)]
 static IN_PC_LIST: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
 /// Since the start: host copies in the PC's memory let go to be made again
-/// in the card's memory ([`back_to_card`]), their bytes.
+/// in the card's memory ([`trim_shared_textures`]), their bytes.
 #[cfg(windows)]
 pub(crate) static IN_PC_BACK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -5524,6 +5542,18 @@ float4 lit() : SV_Target { return 1.0; }
         // 6 GB: 90 % (768 MiB would be more than a tenth).
         assert_eq!(line_for(6_000 * MIB), 6_000 * MIB / 100 * 90);
         assert_eq!(line_for(0), 0);
+    }
+
+    #[test]
+    fn shared_texture_reclaim_uses_the_non_local_budget() {
+        const MIB: u64 = 1 << 20;
+        let budget = 8_000 * MIB;
+        assert_eq!(shared_reclaim_budget(None), 0);
+        assert_eq!(shared_reclaim_budget(Some([0, MIB])), 0);
+        assert_eq!(shared_reclaim_budget(Some([budget, 6_800 * MIB - 1])), 0);
+        assert_eq!(shared_reclaim_budget(Some([budget, 6_800 * MIB])), 64 * MIB);
+        assert_eq!(shared_reclaim_budget(Some([budget, 9_000 * MIB])), 64 * MIB);
+        assert_eq!(shared_reclaim_budget(Some([100 * MIB, 85 * MIB])), 10 * MIB);
     }
 
     /// L0 copies come back once use is under the line, not a tenth of the
