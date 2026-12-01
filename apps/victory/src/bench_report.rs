@@ -56,6 +56,12 @@ struct Frame {
     shared_texture_retired_bytes: Option<u64>,
 }
 
+impl Frame {
+    fn start_ms(self) -> f64 {
+        (self.elapsed_ms - self.frame_ms).max(0.0)
+    }
+}
+
 fn milliseconds(value: &str) -> Result<f64> {
     let number: f64 = value.parse()?;
     ensure!(
@@ -240,10 +246,14 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let mut urgent_sweeps: Option<u64> = None;
     let mut max_frame_with_sweep_ms = None;
     let mut shared_texture_retired_bytes: Option<u64> = None;
-    for frame in frames
-        .iter()
-        .filter(|frame| (start..=end).contains(&frame.elapsed_ms))
-    {
+    // Both CSV times are rounded to microseconds, so their difference can
+    // be one microsecond below the written time of the previous present.
+    const START_ROUNDING_MS: f64 = 0.001_001;
+    for frame in frames.iter().filter(|frame| {
+        frame.elapsed_ms > start
+            && frame.elapsed_ms <= end
+            && frame.start_ms() + START_ROUNDING_MS >= start
+    }) {
         times.push(frame.frame_ms);
         if let Some(bytes) = frame.shared_texture_retired_bytes {
             shared_texture_retired_bytes = Some(
@@ -291,7 +301,7 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
     );
     let a = read_frames(baseline)?;
     let b = read_frames(candidate)?;
-    let start = (from * 1000.0).max(a[0].elapsed_ms).max(b[0].elapsed_ms);
+    let start = (from * 1000.0).max(a[0].start_ms()).max(b[0].start_ms());
     let shared_end = a
         .last()
         .unwrap()
@@ -299,7 +309,7 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         .min(b.last().unwrap().elapsed_ms);
     let end = to.map_or(shared_end, |seconds| (seconds * 1000.0).min(shared_end));
     ensure!(
-        start <= end,
+        start < end,
         "captures do not overlap in the selected interval"
     );
     let a_timing = timing(&a, start, end).context("baseline timing")?;
@@ -479,7 +489,7 @@ mod tests {
             urgent_sweeps: None,
             shared_texture_retired_bytes: None,
         });
-        let out = timing(&frames, 100.0, 1010.0).unwrap();
+        let out = timing(&frames, 90.0, 1010.0).unwrap();
         assert_eq!(
             (out.count, out.p50, out.p95, out.p99),
             (4, 30.0, 101.0, 101.0)
@@ -501,19 +511,33 @@ mod tests {
         assert_eq!(out.urgent_sweeps, Some(3));
         assert_eq!(out.max_frame_with_sweep_ms, Some(32.0));
         assert_eq!(out.shared_texture_retired_bytes, Some(310));
-        let out = timing(&frames, 100.0, 100.0).unwrap();
+        let out = timing(&frames, 85.0, 100.0).unwrap();
         assert_eq!(out.urgent_sweeps, Some(0));
         assert_eq!(out.max_frame_with_sweep_ms, None);
         assert_eq!(out.shared_texture_retired_bytes, Some(0));
 
         let legacy = parse_frames("elapsed_ms,frame_ms\n100,15\n", path).unwrap();
-        assert_eq!(timing(&legacy, 100.0, 100.0).unwrap().urgent_sweeps, None);
+        assert_eq!(timing(&legacy, 85.0, 100.0).unwrap().urgent_sweeps, None);
         assert_eq!(
-            timing(&legacy, 100.0, 100.0)
+            timing(&legacy, 85.0, 100.0)
                 .unwrap()
                 .shared_texture_retired_bytes,
             None
         );
+    }
+
+    #[test]
+    fn timing_excludes_warmup_intervals_that_cross_the_window_start() {
+        let path = Path::new("frames.csv");
+        let frames = parse_frames(
+            "elapsed_ms,frame_ms\n100,100\n1000,900\n1040,40.001\n1100,60\n1200,100\n",
+            path,
+        )
+        .unwrap();
+        let out = timing(&frames, 1000.0, 1200.0).unwrap();
+        assert_eq!((out.count, out.p50, out.p95, out.p99), (3, 60.0, 100.0, 100.0));
+        let out = timing(&frames, 1001.0, 1200.0).unwrap();
+        assert_eq!((out.count, out.p50), (2, 60.0));
     }
 
     #[test]
