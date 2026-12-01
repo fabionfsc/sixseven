@@ -3634,16 +3634,15 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 /// Returns bytes released from the snapshot and exact-view recycling pools.
-pub(crate) fn let_go_idle(urgent: bool, shared_memory: Option<[u64; 2]>) -> u64 {
+pub(crate) fn let_go_idle(urgent: bool, host_cache_idle_ms: Option<u64>) -> u64 {
     const IDLE_FRAMES: u64 = 4;
-    let shared_idle_ms = crate::residency::shared_cache_idle_ms(shared_memory);
     let snapshot_limit = if urgent { 0 } else { snapshot_pool_limit() };
     let snapshot_count = snapshots_kept();
     let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let pool_bytes = trim_snapshot_pool(pool, snapshot_limit, snapshot_count);
     let (_, finished_sub) = crate::host::submissions();
     let pressured = urgent || crate::residency::pressured()
-        || shared_idle_ms == Some(crate::residency::SHARED_PRESSURE_IDLE_MS);
+        || host_cache_idle_ms == Some(crate::residency::HOST_CACHE_PRESSURE_IDLE_MS);
     let pool_bytes = pool_bytes + EXACT.trim(crate::frame::current(), finished_sub, pressured);
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
@@ -3656,12 +3655,12 @@ pub(crate) fn let_go_idle(urgent: bool, shared_memory: Option<[u64; 2]>) -> u64 
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
-                // A two-sided copy also has shared backing. Mapped card
+                // A two-sided copy also has host backing. Mapped card
                 // windows and in-place views do not allocate that copy.
                 let idle_ms = if s.mapped || s.place.is_some() {
                     ram_idle_ms
                 } else {
-                    ram_idle_ms.min(shared_idle_ms.unwrap_or(u64::MAX))
+                    ram_idle_ms.min(host_cache_idle_ms.unwrap_or(u64::MAX))
                 };
                 Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)

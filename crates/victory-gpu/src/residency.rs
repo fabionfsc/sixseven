@@ -5,7 +5,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
-pub(crate) const SHARED_PRESSURE_IDLE_MS: u64 = 2_000;
+pub(crate) const HOST_CACHE_PRESSURE_IDLE_MS: u64 = 2_000;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HOST_BUFFER_PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -47,9 +47,10 @@ pub(crate) fn host_buffer_pressured() -> bool {
     HOST_BUFFER_PRESSURED.load(Ordering::Relaxed)
 }
 
-pub(crate) fn shared_cache_idle_ms(memory: Option<[u64; 2]>) -> Option<u64> {
+pub(crate) fn host_cache_idle_ms([local, shared]: [Option<[u64; 2]>; 2]) -> Option<u64> {
+    let memory = host_buffer_budget(shared, || local);
     match shared_budget_usage_pct(memory)? {
-        85.. => Some(SHARED_PRESSURE_IDLE_MS),
+        85.. => Some(HOST_CACHE_PRESSURE_IDLE_MS),
         75..=84 => Some(5_000),
         _ => None,
     }
@@ -326,14 +327,22 @@ mod tests {
     }
 
     #[test]
-    fn shared_usage_shortens_cache_idle_time_only_with_a_reported_budget() {
-        assert_eq!(shared_cache_idle_ms(None), None);
-        assert_eq!(shared_cache_idle_ms(Some([0, 10])), None);
-        assert_eq!(shared_cache_idle_ms(Some([1000, 749])), None);
-        assert_eq!(shared_cache_idle_ms(Some([1000, 750])), Some(5_000));
-        assert_eq!(shared_cache_idle_ms(Some([1000, 849])), Some(5_000));
-        assert_eq!(shared_cache_idle_ms(Some([1000, 850])), Some(2_000));
-        assert_eq!(shared_cache_idle_ms(Some([1000, 1100])), Some(2_000));
+    fn host_cache_idle_time_uses_the_budget_of_its_backing_segment() {
+        let discrete = |shared| host_cache_idle_ms([Some([1000, 1100]), shared]);
+        assert_eq!(discrete(None), None);
+        assert_eq!(discrete(Some([0, 10])), None);
+        assert_eq!(discrete(Some([1000, 749])), None);
+        assert_eq!(discrete(Some([1000, 750])), Some(5_000));
+        assert_eq!(discrete(Some([1000, 849])), Some(5_000));
+        assert_eq!(discrete(Some([1000, 850])), Some(2_000));
+        assert_eq!(discrete(Some([1000, 1100])), Some(2_000));
+
+        let uma = |local| host_cache_idle_ms([local, Some([0, 0])]);
+        assert_eq!(uma(None), None);
+        assert_eq!(uma(Some([1000, 749])), None);
+        assert_eq!(uma(Some([1000, 750])), Some(5_000));
+        assert_eq!(uma(Some([1000, 849])), Some(5_000));
+        assert_eq!(uma(Some([1000, 850])), Some(2_000));
     }
 
     #[test]

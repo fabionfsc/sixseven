@@ -574,8 +574,9 @@ fn sweep() {
     }
     pool_bytes += crate::pool::room(segments, urgent);
     crate::pipeline::trim_library();
-    let copy_pool_bytes = crate::shadow::let_go_idle(urgent, segments[1]);
-    crate::texture::let_go_idle(segments[1]);
+    let host_cache_idle_ms = crate::residency::host_cache_idle_ms(segments);
+    let copy_pool_bytes = crate::shadow::let_go_idle(urgent, host_cache_idle_ms);
+    crate::texture::let_go_idle(host_cache_idle_ms);
     crate::resource::let_go_idle(segments[1]);
     if urgent {
         URGENT_SWEEPS.fetch_add(1, Ordering::Relaxed);
