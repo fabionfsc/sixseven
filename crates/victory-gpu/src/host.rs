@@ -538,6 +538,8 @@ static LAST_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 static SWEEP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SWEEP_IDLE_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static OOM_IDLE_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SWEEP_COPY_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OOM_COPY_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FENCE_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Once a second or after an allocation failure, before a submission starts:
@@ -572,7 +574,7 @@ fn sweep() {
     }
     pool_bytes += crate::pool::room(segments, urgent);
     crate::pipeline::trim_library();
-    crate::shadow::let_go_idle(urgent, segments[1]);
+    let copy_pool_bytes = crate::shadow::let_go_idle(urgent, segments[1]);
     crate::texture::let_go_idle(segments[1]);
     crate::resource::let_go_idle(segments[1]);
     if urgent {
@@ -582,6 +584,7 @@ fn sweep() {
     if let Some(began) = began {
         let elapsed_us = began.elapsed().as_micros() as u64;
         SWEEP_IDLE_POOL_BYTES.fetch_add(pool_bytes, Ordering::Relaxed);
+        SWEEP_COPY_POOL_BYTES.fetch_add(copy_pool_bytes, Ordering::Relaxed);
         SWEEP_US.fetch_add(elapsed_us, Ordering::Relaxed);
     }
 }
@@ -1159,6 +1162,8 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
         allocation_oom: ALLOCATION_OOM.each_ref().map(|count| count.load(Ordering::Relaxed)),
         sweep_idle_pool_bytes: SWEEP_IDLE_POOL_BYTES.load(Ordering::Relaxed),
         oom_idle_pool_bytes: OOM_IDLE_POOL_BYTES.load(Ordering::Relaxed),
+        sweep_copy_pool_bytes: SWEEP_COPY_POOL_BYTES.load(Ordering::Relaxed),
+        oom_copy_pool_bytes: OOM_COPY_POOL_BYTES.load(Ordering::Relaxed),
     }
 }
 
@@ -3222,6 +3227,7 @@ fn reclaim_for_allocation(error: &windows::core::Error, operation: &str) -> bool
     let idle_copies_bytes = crate::shadow::reclaim_idle_copies();
     let idle_heap_bytes = crate::pool::reclaim_idle_blocks();
     OOM_IDLE_POOL_BYTES.fetch_add(bytes + idle_heap_bytes, Ordering::Relaxed);
+    OOM_COPY_POOL_BYTES.fetch_add(idle_copies_bytes, Ordering::Relaxed);
     if bytes == 0 && idle_copies_bytes == 0 && idle_heap_bytes == 0 && preludes == 0 && idle_lists == 0 {
         return false;
     }

@@ -87,6 +87,8 @@ pub(super) struct ReclaimSample {
     pub(super) allocation_oom: [u64; 3],
     pub(super) sweep_idle_pool_bytes: u64,
     pub(super) oom_idle_pool_bytes: u64,
+    pub(super) sweep_copy_pool_bytes: u64,
+    pub(super) oom_copy_pool_bytes: u64,
 }
 
 pub(super) fn timing_start() -> Option<Instant> {
@@ -111,7 +113,7 @@ impl FrameLog {
         let mut file = BufWriter::new(File::create_new(path)?);
         writeln!(
             file,
-            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes"
+            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes"
         )?;
         let memory = MemoryLog::create(path, now)
             .inspect_err(
@@ -158,9 +160,15 @@ impl FrameLog {
         let oom_idle_bytes = reclaim
             .oom_idle_pool_bytes
             .saturating_sub(self.reclaim.oom_idle_pool_bytes);
+        let sweep_copy_bytes = reclaim
+            .sweep_copy_pool_bytes
+            .saturating_sub(self.reclaim.sweep_copy_pool_bytes);
+        let oom_copy_bytes = reclaim
+            .oom_copy_pool_bytes
+            .saturating_sub(self.reclaim.oom_copy_pool_bytes);
         writeln!(
             self.file,
-            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes},{sweep_us},{fence_wait_us},{no_retry},{recovered},{retry_failed},{sweep_idle_bytes},{oom_idle_bytes}",
+            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes},{sweep_us},{fence_wait_us},{no_retry},{recovered},{retry_failed},{sweep_idle_bytes},{oom_idle_bytes},{sweep_copy_bytes},{oom_copy_bytes}",
             self.frame,
             drawn.saturating_sub(self.drawn)
         )?;
@@ -215,6 +223,8 @@ mod tests {
                 allocation_oom: [1, 1, 1],
                 sweep_idle_pool_bytes: 200,
                 oom_idle_pool_bytes: 100,
+                sweep_copy_pool_bytes: 300,
+                oom_copy_pool_bytes: 400,
             },
         )
         .unwrap();
@@ -229,6 +239,8 @@ mod tests {
                 allocation_oom: [1, 1, 1],
                 sweep_idle_pool_bytes: 200,
                 oom_idle_pool_bytes: 100,
+                sweep_copy_pool_bytes: 300,
+                oom_copy_pool_bytes: 400,
             },
             MemorySample::default,
         )
@@ -244,6 +256,8 @@ mod tests {
                 allocation_oom: [1, 2, 1],
                 sweep_idle_pool_bytes: 1200,
                 oom_idle_pool_bytes: 110,
+                sweep_copy_pool_bytes: 350,
+                oom_copy_pool_bytes: 400,
             },
             || panic!("sampled before the interval"),
         )
@@ -264,6 +278,8 @@ mod tests {
                 allocation_oom: [3, 2, 2],
                 sweep_idle_pool_bytes: 1200,
                 oom_idle_pool_bytes: 610,
+                sweep_copy_pool_bytes: 350,
+                oom_copy_pool_bytes: 610,
             },
             || panic!("sampled before the interval"),
         )
@@ -279,10 +295,10 @@ mod tests {
         assert_eq!(
             csv,
             concat!(
-                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes\n",
-                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0\n",
-                "2,27.000,15.000,5,2,0,320,500,0,1,0,1000,10\n",
-                "3,30.000,3.000,0,0,63,0,0,2,0,1,0,500\n"
+                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes\n",
+                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0\n",
+                "2,27.000,15.000,5,2,0,320,500,0,1,0,1000,10,50,0\n",
+                "3,30.000,3.000,0,0,63,0,0,2,0,1,0,500,0,210\n"
             )
         );
     }

@@ -1694,28 +1694,26 @@ pub(crate) fn idle_snapshot_bytes() -> u64 {
     POOL.lock().unwrap_or_else(|e| e.into_inner()).usage().1
 }
 
-fn trim_snapshot_pool(urgent: bool) {
-    let limit = if urgent { 0 } else { snapshot_pool_limit() };
-    let gone = POOL.lock().unwrap_or_else(|e| e.into_inner())
-        .trim(limit, snapshots_kept());
+fn trim_snapshot_pool(mut pool: std::sync::MutexGuard<'_, snapshots::Pool>, limit: usize, count: usize) -> u64 {
+    let before = pool.usage().1;
+    let gone = pool.trim(limit, count);
+    let bytes = before - pool.usage().1;
+    drop(pool);
     drop(gone);
+    bytes
 }
 
 /// Releases idle CPU snapshots and exact-view buffers that have already retired.
 /// Called before retrying an allocation from threads that may hold other locks.
 pub(crate) fn reclaim_idle_copies() -> u64 {
     let mut bytes = 0;
-    if let Ok(mut pool) = POOL.try_lock() {
-        bytes += pool.usage().1;
-        let snapshots = pool.trim(0, 0);
-        drop(pool);
-        drop(snapshots);
+    if let Ok(pool) = POOL.try_lock() {
+        bytes += trim_snapshot_pool(pool, 0, 0);
     }
     if let Ok(mut pool) = EXACT.pool.try_lock() {
         let (_, finished_sub) = crate::host::submissions();
-        let before = pool.bytes;
-        let buffers = pool.drain_ready(crate::frame::current(), finished_sub);
-        bytes += before - pool.bytes;
+        let (buffers, drained_bytes) = pool.drain_ready(crate::frame::current(), finished_sub);
+        bytes += drained_bytes;
         drop(pool);
         drop(buffers);
     }
@@ -3635,18 +3633,24 @@ pub(crate) fn window_use() -> [u64; 8] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
-pub(crate) fn let_go_idle(urgent: bool, shared_memory: Option<[u64; 2]>) {
+/// Returns bytes released from the snapshot and exact-view recycling pools.
+pub(crate) fn let_go_idle(urgent: bool, shared_memory: Option<[u64; 2]>) -> u64 {
     const IDLE_FRAMES: u64 = 4;
     let shared_idle_ms = crate::residency::shared_cache_idle_ms(shared_memory);
-    trim_snapshot_pool(urgent);
-    trim_exact_pool(urgent || crate::residency::pressured()
-        || shared_idle_ms == Some(crate::residency::SHARED_PRESSURE_IDLE_MS));
+    let snapshot_limit = if urgent { 0 } else { snapshot_pool_limit() };
+    let snapshot_count = snapshots_kept();
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool_bytes = trim_snapshot_pool(pool, snapshot_limit, snapshot_count);
+    let (_, finished_sub) = crate::host::submissions();
+    let pressured = urgent || crate::residency::pressured()
+        || shared_idle_ms == Some(crate::residency::SHARED_PRESSURE_IDLE_MS);
+    let pool_bytes = pool_bytes + EXACT.trim(crate::frame::current(), finished_sub, pressured);
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
-            return;
+            return pool_bytes;
         }
         let ram_idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle: Vec<(u64, u64)> = map
@@ -3680,6 +3684,7 @@ pub(crate) fn let_go_idle(urgent: bool, shared_memory: Option<[u64; 2]>) {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+    pool_bytes
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -6630,14 +6635,15 @@ impl<B> ExactPool<B> {
     }
 
     /// Drains buffers whose frame delay and GPU retirement have both ended.
-    fn drain_ready(&mut self, now_frame: u64, finished_sub: u64) -> Vec<B> {
+    fn drain_ready(&mut self, now_frame: u64, finished_sub: u64) -> (Vec<B>, u64) {
         self.graduate(now_frame, finished_sub);
+        let before = self.bytes;
         let mut drained = Vec::new();
         for (bucket, items) in std::mem::take(&mut self.ready) {
             self.bytes = self.bytes.saturating_sub(bucket.saturating_mul(items.len() as u64));
             drained.extend(items);
         }
-        drained
+        (drained, before - self.bytes)
     }
 
     fn quarantined_count(&self) -> usize {
@@ -6896,23 +6902,24 @@ impl ExactStore {
 
     /// Graduates retired entries. Under host memory pressure, also retires
     /// idle cached views and drops ready pooled buffers outside the locks.
-    fn trim(&self, now_frame: u64, finished_sub: u64, pressured: bool) {
+    fn trim(&self, now_frame: u64, finished_sub: u64, pressured: bool) -> u64 {
         if pressured && self.count.load(Ordering::Relaxed) != 0 {
             let (idle, _) = self.take_idle(now_frame, 0);
             for shadow in idle {
                 crate::host::retire(shadow);
             }
         }
-        let drained = {
+        let (drained, bytes) = {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             if pressured {
                 pool.drain_ready(now_frame, finished_sub)
             } else {
                 pool.graduate(now_frame, finished_sub);
-                Vec::new()
+                (Vec::new(), 0)
             }
         };
         drop(drained);
+        bytes
     }
 
     fn snapshot(&self) -> (usize, usize, u64) {
@@ -6925,12 +6932,6 @@ impl ExactStore {
 /// Copies of single buffer views' own bytes ([`exact`]), with concurrent read
 /// lookup and a GPU-quarantined recycling pool.
 static EXACT: ExactStore = ExactStore::new();
-
-/// Called by [`let_go_idle`] during the once-per-second submission sweep.
-fn trim_exact_pool(pressured: bool) {
-    let (_, finished_sub) = crate::host::submissions();
-    EXACT.trim(crate::frame::current(), finished_sub, pressured);
-}
 
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
@@ -7244,13 +7245,13 @@ mod exact_tests {
         assert_eq!(pool.bytes, limit);
 
         let now = 5 + EXACT_QUARANTINE_FRAMES;
-        assert_eq!(pool.drain_ready(now, 20), vec![10, 20]);
+        assert_eq!(pool.drain_ready(now, 20), (vec![10, 20], 2 * b));
         assert_eq!(pool.quarantined_count(), 2);
         assert_eq!(pool.bytes, 2 * b);
-        assert_eq!(pool.drain_ready(now, 21), vec![21]);
+        assert_eq!(pool.drain_ready(now, 21), (vec![21], b));
         assert_eq!(pool.quarantined_count(), 1);
         assert_eq!(pool.bytes, b);
-        assert_eq!(pool.drain_ready(now + 1, 21), vec![22]);
+        assert_eq!(pool.drain_ready(now + 1, 21), (vec![22], b));
         assert_eq!(pool.quarantined_count(), 0);
         assert_eq!(pool.bytes, 0);
     }

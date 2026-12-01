@@ -59,6 +59,7 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::Pool;
+    use std::sync::Mutex;
 
     #[test]
     fn oversized_snapshot_never_bypasses_byte_limit() {
@@ -73,7 +74,10 @@ mod tests {
         for bytes in [256, 64, 32] {
             assert!(pool.give(vec![7; bytes], 512, 8).is_empty());
         }
-        assert_eq!(pool.trim(64, 8).len(), 2);
+        let guarded = Mutex::new(pool);
+        let released = super::super::trim_snapshot_pool(guarded.lock().unwrap(), 64, 8);
+        assert_eq!(released, 288);
+        let mut pool = guarded.into_inner().unwrap();
         assert_eq!(pool.usage(), (1, 64));
         let reused = pool.take(48).unwrap();
         assert_eq!(reused.capacity(), 64);
