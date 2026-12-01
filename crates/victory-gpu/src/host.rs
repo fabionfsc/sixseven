@@ -249,11 +249,58 @@ struct Aside {
     fence: ID3D12Fence,
     event: windows::Win32::Foundation::HANDLE,
     value: u64,
+    pending: bool,
     _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
 }
 // SAFETY: D3D12 objects are free-threaded, the event is waited on by one
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
+
+fn mapping_fence_complete(
+    completed: u64,
+    target: u64,
+    device_status: impl FnOnce() -> windows::core::Result<()>,
+) -> windows::core::Result<bool> {
+    if completed == u64::MAX {
+        device_status()?;
+        return Err(DXGI_ERROR_DEVICE_REMOVED.into());
+    }
+    Ok(completed >= target)
+}
+
+impl Aside {
+    fn finish(&mut self, device: &ID3D12Device) -> windows::core::Result<()> {
+        use windows::Win32::Foundation::{E_FAIL, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+
+        // SAFETY: the queue, fence and event belong to this serialized mapping queue.
+        unsafe {
+            let complete = || mapping_fence_complete(self.fence.GetCompletedValue(), self.value, || device.GetDeviceRemovedReason());
+            if !complete()? {
+                self.queue.Signal(&self.fence, self.value)?;
+                self.fence.SetEventOnCompletion(self.value, self.event)?;
+                while !complete()? {
+                    // Recheck the fence even on a wakeup or when the device stops signalling.
+                    match WaitForSingleObject(self.event, 250) {
+                        WAIT_OBJECT_0 | WAIT_TIMEOUT => {}
+                        WAIT_FAILED => return Err(windows::core::Error::from_thread()),
+                        _ => return Err(E_FAIL.into()),
+                    }
+                }
+            }
+        }
+        self.pending = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn mapping_fence_does_not_treat_device_removal_as_completion() {
+    assert!(!mapping_fence_complete(4, 5, || panic!("device is available")).unwrap());
+    assert!(mapping_fence_complete(5, 5, || panic!("device is available")).unwrap());
+    assert_eq!(mapping_fence_complete(u64::MAX, 5, || Ok(())).unwrap_err().code(), DXGI_ERROR_DEVICE_REMOVED);
+    assert_eq!(mapping_fence_complete(u64::MAX, 5, || Err(DXGI_ERROR_DEVICE_HUNG.into())).unwrap_err().code(), DXGI_ERROR_DEVICE_HUNG);
+}
 
 /// New memory of the card is mapped into its address space when this
 /// returns: a copy of a few bytes is sent to a queue of ours after the
@@ -308,17 +355,18 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 event: CreateEventW(None, false, false, None)?,
                 value: 0,
+                pending: false,
                 _keep: (allocator, [from, to]),
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
-        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
-        a.value += 1;
-        a.queue.Signal(&a.fence, a.value)?;
-        if a.fence.GetCompletedValue() < a.value {
-            a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+        if a.pending {
+            a.finish(device)?;
         }
+        a.value += 1;
+        a.pending = true;
+        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+        a.finish(device)?;
     }
     let us = started.elapsed().as_micros() as u64;
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
