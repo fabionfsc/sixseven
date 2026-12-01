@@ -562,7 +562,7 @@ fn sweep() {
     crate::pool::room(segments, urgent);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle(urgent, segments[1]);
-    crate::texture::let_go_idle();
+    crate::texture::let_go_idle(segments[1]);
     crate::resource::let_go_idle(segments[1]);
     if urgent {
         URGENT_SWEEPS.fetch_add(1, Ordering::Relaxed);

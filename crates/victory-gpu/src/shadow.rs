@@ -3620,8 +3620,6 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
-const SHARED_PRESSURE_IDLE_MS: u64 = 2_000;
-
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -3638,9 +3636,10 @@ const SHARED_PRESSURE_IDLE_MS: u64 = 2_000;
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle(urgent: bool, shared_memory: Option<[u64; 2]>) {
     const IDLE_FRAMES: u64 = 4;
-    let shared_idle_ms = shared_window_idle_ms(shared_memory);
+    let shared_idle_ms = crate::residency::shared_cache_idle_ms(shared_memory);
     trim_snapshot_pool(urgent);
-    trim_exact_pool(urgent || crate::residency::pressured() || shared_idle_ms == Some(SHARED_PRESSURE_IDLE_MS));
+    trim_exact_pool(urgent || crate::residency::pressured()
+        || shared_idle_ms == Some(crate::residency::SHARED_PRESSURE_IDLE_MS));
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3680,29 +3679,6 @@ pub(crate) fn let_go_idle(urgent: bool, shared_memory: Option<[u64; 2]>) {
         // submission is running after all.
         crate::host::retire(shadow);
     }
-}
-
-fn shared_window_idle_ms(memory: Option<[u64; 2]>) -> Option<u64> {
-    let [budget, used] = memory?;
-    if budget == 0 {
-        return None;
-    }
-    match u128::from(used) * 100 / u128::from(budget) {
-        85.. => Some(SHARED_PRESSURE_IDLE_MS),
-        75..=84 => Some(5_000),
-        _ => None,
-    }
-}
-
-#[test]
-fn shared_budget_shortens_window_retention() {
-    assert_eq!(shared_window_idle_ms(None), None);
-    assert_eq!(shared_window_idle_ms(Some([0, 10])), None);
-    assert_eq!(shared_window_idle_ms(Some([100, 74])), None);
-    assert_eq!(shared_window_idle_ms(Some([100, 75])), Some(5_000));
-    assert_eq!(shared_window_idle_ms(Some([100, 84])), Some(5_000));
-    assert_eq!(shared_window_idle_ms(Some([100, 85])), Some(2_000));
-    assert_eq!(shared_window_idle_ms(Some([100, 110])), Some(2_000));
 }
 
 /// For the memory line: host copies alive and their bytes, of them the

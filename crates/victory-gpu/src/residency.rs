@@ -5,6 +5,7 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
+pub(crate) const SHARED_PRESSURE_IDLE_MS: u64 = 2_000;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
@@ -17,6 +18,19 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 
 pub(crate) fn available_memory() -> Option<[u64; 2]> {
     memory_status().map(|status| [status.ullAvailPhys, status.ullAvailPageFile])
+}
+
+pub(crate) fn shared_budget_usage_pct(memory: Option<[u64; 2]>) -> Option<u128> {
+    let [budget, used] = memory?;
+    (u128::from(used) * 100).checked_div(u128::from(budget))
+}
+
+pub(crate) fn shared_cache_idle_ms(memory: Option<[u64; 2]>) -> Option<u64> {
+    match shared_budget_usage_pct(memory)? {
+        85.. => Some(SHARED_PRESSURE_IDLE_MS),
+        75..=84 => Some(5_000),
+        _ => None,
+    }
 }
 
 // The texture sweep may run for seconds inside a single submitted frame.
@@ -257,6 +271,17 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_usage_shortens_cache_idle_time_only_with_a_reported_budget() {
+        assert_eq!(shared_cache_idle_ms(None), None);
+        assert_eq!(shared_cache_idle_ms(Some([0, 10])), None);
+        assert_eq!(shared_cache_idle_ms(Some([1000, 749])), None);
+        assert_eq!(shared_cache_idle_ms(Some([1000, 750])), Some(5_000));
+        assert_eq!(shared_cache_idle_ms(Some([1000, 849])), Some(5_000));
+        assert_eq!(shared_cache_idle_ms(Some([1000, 850])), Some(2_000));
+        assert_eq!(shared_cache_idle_ms(Some([1000, 1100])), Some(2_000));
+    }
 
     #[test]
     fn allocation_failures_keep_a_reclaim_pending_during_the_cooldown() {

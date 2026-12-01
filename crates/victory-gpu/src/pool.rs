@@ -101,9 +101,10 @@ fn spare_limits(segments: [Option<[u64; 2]>; 2], keep: bool, pressure: bool, cri
     // Unified-memory adapters report zero for the non-local segment.
     let host_memory = if shared == Some([0, 0]) { local } else { shared };
     let keep = keep && !pressure;
-    let host_limit = if critical || host_memory.is_some_and(|[budget, used]| budget != 0 && used >= budget) {
+    let host_usage = crate::residency::shared_budget_usage_pct(host_memory).unwrap_or(0);
+    let host_limit = if critical || host_usage >= 100 {
         0
-    } else if pressure {
+    } else if pressure || host_usage >= 85 {
         1
     } else {
         spares(host_memory, keep)
@@ -1119,7 +1120,8 @@ mod tests {
         let roomy = Some([100, 84]);
         let tight = Some([100, 85]);
         let full = Some([100, 100]);
-        assert_eq!(spare_limits([roomy, tight], true, false, false), [SPARE_KEPT, SPARE]);
+        assert_eq!(spare_limits([roomy, tight], true, false, false), [SPARE_KEPT, 1]);
+        assert_eq!(spare_limits([roomy, Some([100, 84])], true, false, false), [SPARE_KEPT, SPARE_KEPT]);
         assert_eq!(spare_limits([tight, roomy], true, false, false), [SPARE, SPARE_KEPT]);
         assert_eq!(spare_limits([roomy, full], true, false, false), [SPARE_KEPT, 0]);
         assert_eq!(spare_limits([roomy, None], true, false, false), [SPARE_KEPT, SPARE]);
