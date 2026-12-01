@@ -62,6 +62,47 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
+#[cfg(test)]
+fn wait_for_completion(
+    completed: impl Fn() -> u64,
+    check_device: impl Fn() -> windows::core::Result<()>,
+) -> Result<(), String> {
+    loop {
+        let value = completed();
+        check_device().map_err(|e| format!("device removed: {}", err(e)))?;
+        // The removal sentinel can be seen before the device status changes.
+        if value == u64::MAX {
+            return Err("device removed while waiting for shader read-back".to_owned());
+        }
+        if value >= 1 {
+            return Ok(());
+        }
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn shader_read_back_requires_a_live_device_and_completed_fence() {
+    let pending = std::cell::Cell::new(0);
+    assert!(
+        wait_for_completion(
+            || {
+                let value = pending.get();
+                pending.set(value + 1);
+                value
+            },
+            || Ok(()),
+        )
+        .is_ok()
+    );
+    assert_eq!(pending.get(), 2);
+    assert!(wait_for_completion(|| u64::MAX, || Ok(())).is_err());
+    for value in [0, 1, u64::MAX] {
+        let result = wait_for_completion(|| value, || Err(DXGI_ERROR_DEVICE_REMOVED.into()));
+        assert!(result.unwrap_err().starts_with("device removed: "));
+    }
+}
+
 /// The graphics card runs use: the first hardware adapter whose name holds
 /// `VICTORY_ADAPTER` (any case), else the hardware adapter with the most
 /// memory of its own. Windows' first adapter is often an integrated GPU (a
@@ -1007,21 +1048,10 @@ impl Host {
             };
             list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
             list.Close().map_err(err)?;
-            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
             let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
             queue.Signal(&fence, 1).map_err(err)?;
-            while fence.GetCompletedValue() < 1 {
-                if dev.GetDeviceRemovedReason().is_err() {
-                    return Err(format!(
-                        "device removed: {}",
-                        err(dev.GetDeviceRemovedReason().unwrap_err())
-                    ));
-                }
-                std::thread::yield_now();
-            }
-            if let Err(e) = dev.GetDeviceRemovedReason() {
-                return Err(format!("device removed: {}", err(e)));
-            }
+            wait_for_completion(|| fence.GetCompletedValue(), || dev.GetDeviceRemovedReason())?;
             let mut p = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut p)).map_err(err)?;
             let mut out = Vec::with_capacity((w * h) as usize);
@@ -1591,15 +1621,10 @@ impl Host {
                 }
             }
             list.Close().map_err(err)?;
-            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
             let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
             queue.Signal(&fence, 1).map_err(err)?;
-            while fence.GetCompletedValue() < 1 {
-                if let Err(e) = dev.GetDeviceRemovedReason() {
-                    return Err(format!("device removed: {}", err(e)));
-                }
-                std::thread::yield_now();
-            }
+            wait_for_completion(|| fence.GetCompletedValue(), || dev.GetDeviceRemovedReason())?;
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
