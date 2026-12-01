@@ -838,7 +838,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     };
     let texture = &copy.texture;
     ahead::listed(&copy.ahead);
-    let Some(staging) = staging(resource, &copy, first) else {
+    let Some(staging) = staging(resource, &copy, first, |_| true) else {
         return;
     };
     UPLOAD_STAGED.set(true);
@@ -2225,7 +2225,12 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 }
 
 /// The staging state of a title texture, made on first use.
-fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
+fn staging(
+    resource: This,
+    copy: &crate::resource::HostTexture,
+    first: u32,
+    admit: impl FnOnce(u64) -> bool,
+) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
@@ -2236,7 +2241,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         && s.first <= first.max(copy.base)
         && s.serial == copy.serial
     {
-        return Some(s.clone());
+        return admit(s.bytes).then(|| s.clone());
     }
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
@@ -2282,6 +2287,9 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // D3D12 reports UINT64_MAX when it cannot describe the copy footprint.
     if total == u64::MAX || total == 0 {
         once!("texture upload skipped because D3D12 returned no valid copy footprint");
+        return None;
+    }
+    if !admit(total) {
         return None;
     }
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {

@@ -33,8 +33,7 @@ const PENDING: u8 = 1;
 const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
 
-/// Bytes of title memory on their way at most: past it uploads go into the
-/// lists, as before.
+/// Staging bytes available to background uploads. Larger uploads use the main lists.
 const MOST: u64 = 96 << 20;
 /// Bytes and textures of one submission at most.
 const BATCH: (u64, usize) = (16 << 20, 64);
@@ -52,6 +51,7 @@ pub(crate) fn on() -> bool {
 /// An upload on its way.
 pub(crate) struct Job {
     staging: Arc<Staging>,
+    _reservation: StagingReservation<'static>,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
     /// What to do when it has run; `None`: it has.
@@ -85,7 +85,7 @@ static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()
 static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static LANDED: Condvar = Condvar::new();
-static BYTES: AtomicU64 = AtomicU64::new(0);
+static STAGING_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 /// Since the start: uploads, bytes, microseconds from the asking until the
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -109,7 +109,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     if crate::residency::upload_refused()
-        || BYTES.load(Relaxed) >= most
+        || STAGING_IN_FLIGHT.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
         || copy.grown.load(Relaxed)
@@ -125,22 +125,29 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         return turned_down();
     }
     super::PICKING.set(Some(there));
-    let staging = super::staging(resource, &copy, first);
+    let mut reservation = None;
+    let staging = super::staging(resource, &copy, first, |bytes| {
+        reservation = StagingReservation::new(&STAGING_IN_FLIGHT, bytes, most);
+        reservation.is_some()
+    });
     super::PICKING.set(None);
-    let Some(staging) = staging.filter(|s| {
+    let staging = staging.filter(|s| {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
-    }) else {
+    });
+    let (Some(staging), Some(reservation)) = (staging, reservation) else {
         abandon(&copy.ahead);
         return turned_down();
     };
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    if !reserve_bytes(&BYTES, staging.read as u64, most) {
-        abandon(&copy.ahead);
-        return turned_down();
-    }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job {
+        staging,
+        _reservation: reservation,
+        copy,
+        asked: std::time::Instant::now(),
+        then: Mutex::new(Some(Vec::new())),
+    });
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.push((job.copy.serial, job.clone()));
@@ -149,10 +156,24 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     Some(Taken::New(job))
 }
 
-fn reserve_bytes(in_flight: &AtomicU64, bytes: u64, limit: u64) -> bool {
-    in_flight.fetch_update(Relaxed, Relaxed, |used| {
-        used.checked_add(bytes).filter(|total| *total <= limit)
-    }).is_ok()
+struct StagingReservation<'a> {
+    in_flight: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl<'a> StagingReservation<'a> {
+    fn new(in_flight: &'a AtomicU64, bytes: u64, limit: u64) -> Option<Self> {
+        in_flight.fetch_update(Relaxed, Relaxed, |used| {
+            used.checked_add(bytes).filter(|total| *total <= limit)
+        }).ok()?;
+        Some(Self { in_flight, bytes })
+    }
+}
+
+impl Drop for StagingReservation<'_> {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(self.bytes, Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -162,13 +183,15 @@ mod budget_tests {
     #[test]
     fn ahead_queue_only_admits_work_that_fits_the_remaining_budget() {
         let bytes = AtomicU64::new(24);
-        assert!(!reserve_bytes(&bytes, 9, 32));
+        assert!(StagingReservation::new(&bytes, 9, 32).is_none());
         assert_eq!(bytes.load(Relaxed), 24);
-        assert!(reserve_bytes(&bytes, 8, 32));
-        assert!(!reserve_bytes(&bytes, 1, 32));
-        bytes.fetch_sub(8, Relaxed);
-        assert!(reserve_bytes(&bytes, 8, 32));
-        assert!(!reserve_bytes(&bytes, u64::MAX, u64::MAX));
+        let reservation = StagingReservation::new(&bytes, 8, 32).unwrap();
+        assert!(StagingReservation::new(&bytes, 1, 32).is_none());
+        assert_eq!(bytes.load(Relaxed), 32);
+        drop(reservation);
+        assert_eq!(bytes.load(Relaxed), 24);
+        assert!(StagingReservation::new(&bytes, 8, 32).is_some());
+        assert!(StagingReservation::new(&bytes, u64::MAX, u64::MAX).is_none());
     }
 }
 
@@ -356,7 +379,6 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
-        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     // The GPU is finished. Release list waiters before running descriptor callbacks.
     {
@@ -459,6 +481,8 @@ mod tests {
             return;
         }
         assert!(!there(texture));
+        assert!(super::super::staging(texture, &copy, 0, |_| false).is_none());
+        assert!(!super::super::is_staged(texture));
         let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
         let (told, heard) = std::sync::mpsc::channel();
         let also = told.clone();
