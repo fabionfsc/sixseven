@@ -3874,24 +3874,7 @@ mod tests {
     #[test]
     fn kernel_reads_into_guarded_blocks_after_opening() {
         use std::io::{Read, Seek, Write};
-        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
-        // SAFETY: a pagefile section of two blocks, mapped read-write.
-        let (section, view) = unsafe {
-            let _changing = title_memory_remapping();
-            let section = CreateFileMappingW(
-                -1isize as _,
-                std::ptr::null(),
-                PAGE_READWRITE,
-                0,
-                (2 * BLOCK) as u32,
-                std::ptr::null(),
-            );
-            assert!(!section.is_null());
-            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize;
-            assert_ne!(view, 0);
-            title_memory_remapped(view, 2 * BLOCK);
-            (section as usize, view)
-        };
+        let (section, view) = single_view(2 * BLOCK);
         assert!(guard(view, view + 2 * BLOCK).is_some());
         assert!(!writable(view), "the view must be read-only before ReadFile");
         let mut file = tempfile::tempfile().unwrap();
@@ -3980,22 +3963,7 @@ mod tests {
     #[test]
     fn a_refresh_leaves_open_what_the_kernel_is_writing() {
         use std::io::{Read, Seek, Write};
-        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
-        // SAFETY: a pagefile section of two blocks, mapped read-write.
-        let view = unsafe {
-            let section = CreateFileMappingW(
-                -1isize as _,
-                std::ptr::null(),
-                PAGE_READWRITE,
-                0,
-                (2 * BLOCK) as u32,
-                std::ptr::null(),
-            );
-            assert!(!section.is_null());
-            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK)
-        };
-        let at = view.Value as usize;
-        assert_ne!(at, 0);
+        let (section, at) = single_view(2 * BLOCK);
         let pages = |block: usize| at / PAGE + block..at / PAGE + block + 1;
         assert!(writes(at, at + 2 * BLOCK, true).is_some());
         assert!(published(at, at + 2 * BLOCK) || !light());
@@ -4021,9 +3989,7 @@ mod tests {
         assert_eq!(guard(at, at + 2 * BLOCK), Some(pages(0).collect()));
         assert!(!writable(at));
         assert_eq!(guard(at, at + 2 * BLOCK), Some(Vec::new()));
-        title_memory_unmapping(at, 2 * BLOCK);
-        // SAFETY: our view.
-        unsafe { UnmapViewOfFile(view) };
+        drop_views(section, &[at], 2 * BLOCK);
     }
 
     /// A hole the kernel is to write is no known hole meanwhile, nor is one
@@ -4526,6 +4492,29 @@ mod tests {
         }
     }
 
+    /// A fresh pagefile section mapped once, with its range registered as new.
+    fn single_view(bytes: usize) -> (usize, usize) {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        let _changing = title_memory_remapping();
+        // SAFETY: a fresh pagefile section and a read-write view of it.
+        unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                bytes as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
+            assert_ne!(view, 0);
+            title_memory_remapped(view, bytes);
+            (section as usize, view)
+        }
+    }
+
     /// A pagefile section mapped twice: two views of the same physical
     /// pages, the second left for the test; the section handle, the two
     /// addresses.
@@ -4567,7 +4556,7 @@ mod tests {
         let _changing = title_memory_remapping();
         for &view in views {
             title_memory_unmapping(view, bytes);
-            // SAFETY: a view of the section mapped by `two_views`.
+            // SAFETY: a view of the section mapped by the fixture.
             assert_ne!(unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
                     Value: view as *mut _,
