@@ -52,6 +52,7 @@ impl<'a> Csv<'a> {
 struct Frame {
     elapsed_ms: f64,
     frame_ms: f64,
+    urgent_sweeps: Option<u64>,
 }
 
 fn milliseconds(value: &str) -> Result<f64> {
@@ -65,15 +66,23 @@ fn milliseconds(value: &str) -> Result<f64> {
 
 fn read_frames(path: &Path) -> Result<Vec<Frame>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let csv = Csv::parse(&text).with_context(|| format!("parsing {}", path.display()))?;
+    parse_frames(&text, path)
+}
+
+fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
+    let csv = Csv::parse(text).with_context(|| format!("parsing {}", path.display()))?;
     let elapsed = csv.column("elapsed_ms")?;
     let duration = csv.column("frame_ms")?;
+    let urgent = csv.column("urgent_memory_sweeps").ok();
     let mut frames = Vec::new();
     for (index, row) in csv.rows.iter().enumerate() {
         let parse = || -> Result<_> {
             Ok(Frame {
                 elapsed_ms: milliseconds(row[elapsed])?,
                 frame_ms: milliseconds(row[duration])?,
+                urgent_sweeps: urgent
+                    .map(|column| row[column].parse::<u64>())
+                    .transpose()?,
             })
         };
         let next =
@@ -193,14 +202,28 @@ struct Timing {
     p99: f64,
     slow_50_pct: f64,
     slow_100_pct: f64,
+    urgent_sweeps: Option<u64>,
+    max_frame_with_sweep_ms: Option<f64>,
 }
 
 fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
-    let mut times: Vec<_> = frames
+    let mut times = Vec::new();
+    let mut urgent_sweeps: Option<u64> = None;
+    let mut max_frame_with_sweep_ms = None;
+    for frame in frames
         .iter()
         .filter(|frame| (start..=end).contains(&frame.elapsed_ms))
-        .map(|frame| frame.frame_ms)
-        .collect();
+    {
+        times.push(frame.frame_ms);
+        if let Some(sweeps) = frame.urgent_sweeps {
+            urgent_sweeps = Some(urgent_sweeps.unwrap_or(0).saturating_add(sweeps));
+            if sweeps > 0 {
+                max_frame_with_sweep_ms = Some(
+                    max_frame_with_sweep_ms.map_or(frame.frame_ms, |old| frame.frame_ms.max(old)),
+                );
+            }
+        }
+    }
     let count = times.len();
     ensure!(count > 0, "no frames in the selected interval");
     times.sort_unstable_by(f64::total_cmp);
@@ -214,6 +237,8 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
         p99: percentile(99),
         slow_50_pct: above(50.0),
         slow_100_pct: above(100.0),
+        urgent_sweeps,
+        max_frame_with_sweep_ms,
     })
 }
 
@@ -276,6 +301,22 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         "Frames over 100 ms (%)",
         format!("{:.2}", a_timing.slow_100_pct),
         format!("{:.2}", b_timing.slow_100_pct),
+    );
+    let sweeps = |timing: &Timing| {
+        timing
+            .urgent_sweeps
+            .map_or_else(|| "—".into(), |count| count.to_string())
+    };
+    row("Urgent memory sweeps", sweeps(&a_timing), sweeps(&b_timing));
+    let slowest_sweep = |timing: &Timing| {
+        timing
+            .max_frame_with_sweep_ms
+            .map_or_else(|| "—".into(), |ms| format!("{ms:.3}"))
+    };
+    row(
+        "Max frame with a sweep (ms)",
+        slowest_sweep(&a_timing),
+        slowest_sweep(&b_timing),
     );
     let a = a_memory.as_ref();
     let b = b_memory.as_ref();
@@ -369,6 +410,7 @@ mod tests {
         let frames = [1.0, 10.0, 30.0, 51.0, 101.0, 150.0].map(|frame_ms| Frame {
             elapsed_ms: frame_ms * 10.0,
             frame_ms,
+            urgent_sweeps: None,
         });
         let out = timing(&frames, 100.0, 1010.0).unwrap();
         assert_eq!(
@@ -376,7 +418,27 @@ mod tests {
             (4, 30.0, 101.0, 101.0)
         );
         assert_eq!((out.slow_50_pct, out.slow_100_pct), (50.0, 25.0));
+        assert_eq!(out.urgent_sweeps, None);
         assert!(timing(&frames, 600.0, 900.0).is_err());
+    }
+
+    #[test]
+    fn urgent_sweep_report_uses_frame_times_in_the_selected_window() {
+        let path = Path::new("frames.csv");
+        let capture = concat!(
+            "elapsed_ms,frame_ms,urgent_memory_sweeps\n",
+            "100,15,0\n200,28,1\n300,90,0\n400,32,2\n500,100,3\n",
+        );
+        let frames = parse_frames(capture, path).unwrap();
+        let out = timing(&frames, 100.0, 400.0).unwrap();
+        assert_eq!(out.urgent_sweeps, Some(3));
+        assert_eq!(out.max_frame_with_sweep_ms, Some(32.0));
+        let out = timing(&frames, 100.0, 100.0).unwrap();
+        assert_eq!(out.urgent_sweeps, Some(0));
+        assert_eq!(out.max_frame_with_sweep_ms, None);
+
+        let legacy = parse_frames("elapsed_ms,frame_ms\n100,15\n", path).unwrap();
+        assert_eq!(timing(&legacy, 100.0, 100.0).unwrap().urgent_sweeps, None);
     }
 
     #[test]

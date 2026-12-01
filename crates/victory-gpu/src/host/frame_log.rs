@@ -43,11 +43,7 @@ impl MemoryLog {
             memory.ram_and_commit.map_or([None; 2], |v| v.map(Some)),
             memory.process_memory,
         ];
-        for value in values
-            .into_iter()
-            .flatten()
-            .chain(memory.video_memory)
-        {
+        for value in values.into_iter().flatten().chain(memory.video_memory) {
             write!(self.file, ",")?;
             if let Some(value) = value {
                 write!(self.file, "{value}")?;
@@ -72,24 +68,25 @@ pub(super) struct FrameLog {
     start: Instant,
     last: Instant,
     drawn: u64,
+    urgent_sweeps: u64,
     frame: u64,
     memory: Option<MemoryLog>,
 }
 
 impl FrameLog {
-    pub(super) fn open(now: Instant, drawn: u64) -> Option<Self> {
+    pub(super) fn open(now: Instant, drawn: u64, urgent_sweeps: u64) -> Option<Self> {
         let path = std::env::var_os("VICTORY_BENCH_CSV")?;
         let path = Path::new(&path);
-        Self::create(path, now, drawn)
+        Self::create(path, now, drawn, urgent_sweeps)
             .inspect_err(|error| {
                 tracing::warn!(path = %path.display(), %error, "cannot create frame CSV");
             })
             .ok()
     }
 
-    fn create(path: &Path, now: Instant, drawn: u64) -> io::Result<Self> {
+    fn create(path: &Path, now: Instant, drawn: u64, urgent_sweeps: u64) -> io::Result<Self> {
         let mut file = BufWriter::new(File::create_new(path)?);
-        writeln!(file, "frame,elapsed_ms,frame_ms,draws")?;
+        writeln!(file, "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps")?;
         let memory = MemoryLog::create(path, now)
             .inspect_err(
                 |error| tracing::warn!(%error, "cannot create memory CSV next to frame CSV"),
@@ -100,6 +97,7 @@ impl FrameLog {
             start: now,
             last: now,
             drawn,
+            urgent_sweeps,
             frame: 0,
             memory,
         })
@@ -109,14 +107,16 @@ impl FrameLog {
         &mut self,
         now: Instant,
         drawn: u64,
+        urgent_sweeps: u64,
         memory_sample: impl FnOnce() -> MemorySample,
     ) -> io::Result<()> {
         self.frame += 1;
         let elapsed = now.duration_since(self.start).as_secs_f64() * 1000.0;
         let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
+        let completed_sweeps = urgent_sweeps.saturating_sub(self.urgent_sweeps);
         writeln!(
             self.file,
-            "{},{elapsed:.3},{ms:.3},{}",
+            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps}",
             self.frame,
             drawn.saturating_sub(self.drawn)
         )?;
@@ -124,7 +124,7 @@ impl FrameLog {
             .memory
             .as_ref()
             .is_some_and(|memory| now >= memory.next_sample);
-        if sample_due || self.frame.is_multiple_of(16) {
+        if sample_due || completed_sweeps != 0 || self.frame.is_multiple_of(16) {
             self.file.flush()?;
         }
         if let Some(memory) = &mut self.memory
@@ -138,6 +138,7 @@ impl FrameLog {
         }
         self.last = now;
         self.drawn = drawn;
+        self.urgent_sweeps = urgent_sweeps;
         Ok(())
     }
 }
@@ -152,19 +153,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frames.csv");
         let start = Instant::now();
-        let mut log = FrameLog::create(&path, start, 10).unwrap();
-        log.present(start + Duration::from_millis(12), 14, MemorySample::default)
-            .unwrap();
-        log.present(start + Duration::from_millis(27), 19, || {
+        let mut log = FrameLog::create(&path, start, 10, 4).unwrap();
+        log.present(
+            start + Duration::from_millis(12),
+            14,
+            4,
+            MemorySample::default,
+        )
+        .unwrap();
+        log.present(start + Duration::from_millis(27), 19, 6, || {
             panic!("sampled before the interval")
         })
         .unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("2,27.000,15.000,5,2")
+        );
         drop(log);
-        assert!(FrameLog::create(&path, start, 10).is_err());
+        assert!(FrameLog::create(&path, start, 10, 0).is_err());
         let csv = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             csv,
-            "frame,elapsed_ms,frame_ms,draws\n1,12.000,12.000,4\n2,27.000,15.000,5\n"
+            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps\n1,12.000,12.000,4,0\n2,27.000,15.000,5,2\n"
         );
     }
 
@@ -173,8 +184,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frames.csv");
         let start = Instant::now();
-        let mut log = FrameLog::create(&path, start, 0).unwrap();
-        log.present(start, 0, || MemorySample {
+        let mut log = FrameLog::create(&path, start, 0, 0).unwrap();
+        log.present(start, 0, 0, || MemorySample {
             ram_and_commit: Some([10, 20]),
             process_memory: [Some(5), None],
             video_memory: [Some(100), Some(0), None, None, Some(90)],
@@ -188,11 +199,11 @@ mod tests {
                 .unwrap()
                 .contains("1,0.000,0.000,0")
         );
-        log.present(start + Duration::from_millis(999), 0, || {
+        log.present(start + Duration::from_millis(999), 0, 0, || {
             panic!("sampled early")
         })
         .unwrap();
-        log.present(start + Duration::from_secs(1), 0, MemorySample::default)
+        log.present(start + Duration::from_secs(1), 0, 0, MemorySample::default)
             .unwrap();
         drop(log);
         let text = std::fs::read_to_string(dir.path().join("frames-memory.csv")).unwrap();
@@ -211,8 +222,8 @@ mod tests {
         let memory = dir.path().join("frames-memory.csv");
         std::fs::write(&memory, "prior").unwrap();
         let start = Instant::now();
-        let mut log = FrameLog::create(&path, start, 0).unwrap();
-        log.present(start, 0, || panic!("memory output was unavailable"))
+        let mut log = FrameLog::create(&path, start, 0, 0).unwrap();
+        log.present(start, 0, 0, || panic!("memory output was unavailable"))
             .unwrap();
         drop(log);
         assert_eq!(std::fs::read_to_string(memory).unwrap(), "prior");

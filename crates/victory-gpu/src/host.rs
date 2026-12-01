@@ -529,6 +529,8 @@ fn sweep_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0"))
 }
 
+static URGENT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Once a second or after an allocation failure, before a submission starts:
 /// lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
@@ -564,6 +566,9 @@ fn sweep() {
     crate::shadow::let_go_idle(urgent);
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    if urgent {
+        URGENT_SWEEPS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -11193,7 +11198,7 @@ impl Meter {
             last: now,
             intervals: Vec::with_capacity(512),
             caption: None,
-            frame_log: frame_log::FrameLog::open(now, drawn),
+            frame_log: frame_log::FrameLog::open(now, drawn, URGENT_SWEEPS.load(Ordering::Relaxed)),
         }
     }
 
@@ -11216,7 +11221,7 @@ impl Meter {
         }
         let now = std::time::Instant::now();
         if let Some(log) = &mut self.frame_log
-            && let Err(error) = log.present(now, crate::draw::drawn(), sample_frame_memory)
+            && let Err(error) = log.present(now, crate::draw::drawn(), URGENT_SWEEPS.load(Ordering::Relaxed), sample_frame_memory)
         {
             tracing::warn!(%error, "stopped writing frame CSV");
             self.frame_log = None;
