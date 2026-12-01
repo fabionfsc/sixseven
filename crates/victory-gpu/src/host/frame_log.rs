@@ -12,6 +12,7 @@ pub(super) struct MemorySample {
     pub(super) snapshots: u64,
     pub(super) list_uploads: u64,
     pub(super) scratch: u64,
+    pub(super) ahead_bytes: [u64; 2],
     pub(super) pressured: bool,
     pub(super) critical: bool,
 }
@@ -29,7 +30,7 @@ impl MemoryLog {
         let mut file = BufWriter::new(File::create_new(path)?);
         writeln!(
             file,
-            "frame,elapsed_ms,physical_available_bytes,commit_available_bytes,process_working_set_bytes,process_private_commit_bytes,dxgi_local_budget_bytes,dxgi_local_used_bytes,dxgi_shared_budget_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,texture_staging_bytes,idle_snapshots_bytes,idle_list_uploads_bytes,idle_scratch_bytes,pressure,critical"
+            "frame,elapsed_ms,physical_available_bytes,commit_available_bytes,process_working_set_bytes,process_private_commit_bytes,dxgi_local_budget_bytes,dxgi_local_used_bytes,dxgi_shared_budget_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,texture_staging_bytes,idle_snapshots_bytes,idle_list_uploads_bytes,idle_scratch_bytes,pressure,critical,idle_ahead_shared_bytes,idle_ahead_card_bytes"
         )?;
         Ok(Self {
             file,
@@ -51,13 +52,15 @@ impl MemoryLog {
         }
         writeln!(
             self.file,
-            ",{},{},{},{},{},{}",
+            ",{},{},{},{},{},{},{},{}",
             memory.staging,
             memory.snapshots,
             memory.list_uploads,
             memory.scratch,
             u8::from(memory.pressured),
-            u8::from(memory.critical)
+            u8::from(memory.critical),
+            memory.ahead_bytes[0],
+            memory.ahead_bytes[1]
         )?;
         self.file.flush()
     }
@@ -240,6 +243,7 @@ mod tests {
             ram_and_commit: Some([10, 20]),
             process_memory: [Some(5), None],
             video_memory: [Some(100), Some(0), None, None, Some(90)],
+            ahead_bytes: [131_072, 65_536],
             pressured: true,
             ..MemorySample::default()
         })
@@ -268,9 +272,10 @@ mod tests {
         let text = std::fs::read_to_string(dir.path().join("frames-memory.csv")).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].split(',').count(), 17);
-        assert_eq!(lines[1], "1,0.000,10,20,5,,100,0,,,90,0,0,0,0,1,0");
-        assert_eq!(lines[2].split(',').count(), 17);
+        assert_eq!(lines[0].split(',').count(), 19);
+        assert!(lines[0].ends_with(",idle_ahead_shared_bytes,idle_ahead_card_bytes"));
+        assert_eq!(lines[1], "1,0.000,10,20,5,,100,0,,,90,0,0,0,0,1,0,131072,65536");
+        assert_eq!(lines[2].split(',').count(), 19);
         assert!(lines[2].starts_with("3,1000.000,"));
     }
 

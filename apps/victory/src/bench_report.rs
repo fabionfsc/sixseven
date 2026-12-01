@@ -117,7 +117,7 @@ struct Memory {
     peak_private: Option<u64>,
     peak_local: Option<u64>,
     peak_shared: Option<u64>,
-    peak_pools: [Option<u64>; 4],
+    peak_pools: [Option<u64>; 6],
 }
 
 #[derive(Default)]
@@ -167,6 +167,8 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
         "idle_snapshots_bytes",
         "idle_list_uploads_bytes",
         "idle_scratch_bytes",
+        "idle_ahead_shared_bytes",
+        "idle_ahead_card_bytes",
     ]
     .map(|name| csv.column(name).ok());
     let pressure = csv.column("pressure")?;
@@ -448,6 +450,16 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         mib(a, |m| m.peak_pools[3]),
         mib(b, |m| m.peak_pools[3]),
     );
+    row(
+        "Peak preallocated shared (MiB)",
+        mib(a, |m| m.peak_pools[4]),
+        mib(b, |m| m.peak_pools[4]),
+    );
+    row(
+        "Peak preallocated card (MiB)",
+        mib(a, |m| m.peak_pools[5]),
+        mib(b, |m| m.peak_pools[5]),
+    );
     Ok(())
 }
 
@@ -525,11 +537,23 @@ mod tests {
             (Some(200), Some(99), None)
         );
         assert_eq!(out.peak_shared, Some(2));
-        assert_eq!(out.peak_pools, [None, Some(4), None, None]);
+        assert_eq!(out.peak_pools, [None, Some(4), None, None, None, None]);
         assert_eq!(
             parse_memory(text, 1000.0, 1000.0).unwrap().peak_shared,
             Some(0)
         );
+    }
+
+    #[test]
+    fn preallocated_buffer_peaks_only_use_samples_in_the_window() {
+        let capture = concat!(
+            "elapsed_ms,physical_available_bytes,commit_available_bytes,process_private_commit_bytes,dxgi_local_used_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,pressure,critical,idle_ahead_shared_bytes,idle_ahead_card_bytes\n",
+            "0,,,,,,,0,0,1048576,1048576\n",
+            "1000,,,,,,,1,0,65536,0\n",
+            "2000,,,,,,,1,0,131072,0\n",
+        );
+        let stats = parse_memory(capture, 1000.0, 2000.0).unwrap();
+        assert_eq!(stats.peak_pools[4..], [Some(131072), Some(0)]);
     }
 
     #[test]

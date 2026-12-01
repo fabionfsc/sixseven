@@ -145,6 +145,13 @@ pub(crate) fn discard_idle_buffers() -> usize {
     discard_idle(&SHARED) + discard_idle(&CARD)
 }
 
+/// Bytes held in the idle stores, excluding buffers taken by a caller.
+pub(crate) fn idle_bytes() -> [u64; 2] {
+    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).buffers.len();
+    let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).buffers.len();
+    [shared, card].map(|count| count as u64 * SIZE)
+}
+
 fn refill<T>(store: &Mutex<IdleBuffers<T>>, now: Instant, retry_at: &mut Instant, make: impl FnOnce() -> Option<T>) -> bool {
     if now < *retry_at {
         return false;
