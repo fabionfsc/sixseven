@@ -29,6 +29,7 @@ namespace SixSeven
             // Mono on Unix applies its own escaping rules to the leading UNC backslashes.
             if (Environment.OSVersion.Platform == PlatformID.Win32NT)
                 PathArgument(@"\\server\game files\");
+            ManagedCommitWarning();
             Console.WriteLine("Launcher tests passed.");
         }
 
@@ -95,6 +96,19 @@ namespace SixSeven
                 Check(exited && child.ExitCode == 0 && child.StandardOutput.ReadLine() == path,
                     "The child must receive the original path and following argument: " + path);
             }
+        }
+
+        static void ManagedCommitWarning()
+        {
+            const ulong GiB = 1UL << 30;
+            string[] files = { @"C:\pagefile.sys 0 0" };
+            Func<string, double[]> drive = delegate { return new double[] { 4, 200 }; };
+            string belowRam = MemoryCheck.ManagedWarning(files, 32 * GiB, 31 * GiB, drive);
+            string atRam = MemoryCheck.ManagedWarning(files, 32 * GiB, 32 * GiB, drive);
+            Check(belowRam != null && belowRam == atRam,
+                "A commit limit below RAM must give the same warning as a zero page-file estimate.");
+            Check(MemoryCheck.ManagedWarning(files, 32 * GiB, 52 * GiB, drive) == null,
+                "A positive page-file estimate must still count toward available growth.");
         }
 
         static void Check(bool condition, string message)

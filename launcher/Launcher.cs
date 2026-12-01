@@ -231,7 +231,7 @@ namespace SixSeven
             if (!GlobalMemoryStatusEx(s)) return null;
             double ram = s.TotalPhys / 1073741824.0;
             double most = MostPageFileGb();
-            if (most < 0) return ManagedWarning(s, ram);
+            if (most < 0) return ManagedWarning(PagingFiles(), s.TotalPhys, s.TotalPageFile, DriveGb);
             if (ram + most >= Needed) return null;
             string file = most == 0 ? "no page file" : string.Format("a page file of at most {0:0} GB", most);
             return string.Format(
@@ -247,12 +247,6 @@ namespace SixSeven
         // cap (three times the RAM or 4 GB, at most an eighth of the drive) let it. Issue #9: a PC with
         // 32 GB of RAM stood at a limit of 35 GB, 3.3 GB of it left, when the title stopped with
         // "Failed to allocate upload buffer" as its world loaded.
-        static string ManagedWarning(Status s, double ram)
-        {
-            // (The commit limit less the RAM: the page files' present size.)
-            return ManagedWarning(PagingFiles(), ram, Math.Max(0, (s.TotalPageFile - s.TotalPhys) / 1073741824.0), DriveGb);
-        }
-
         // A drive's free space and size in GB, null when they cannot be read.
         static double[] DriveGb(string drive)
         {
@@ -264,11 +258,13 @@ namespace SixSeven
             catch (Exception) { return null; }
         }
 
-        // ManagedWarning for the page file entries `files`, `ram` and `now` GB of RAM and page files,
-        // and drives as `readDrive` reads them (free space, size).
-        static string ManagedWarning(string[] files, double ram, double now, Func<string, double[]> readDrive)
+        internal static string ManagedWarning(string[] files, ulong physicalBytes, ulong commitLimitBytes, Func<string, double[]> readDrive)
         {
             if (files == null) return null;
+            double ram = physicalBytes / 1073741824.0;
+            // The process-visible commit limit can be lower than physical RAM.
+            ulong pageFileEstimate = commitLimitBytes > physicalBytes ? commitLimitBytes - physicalBytes : 0;
+            double now = pageFileEstimate / 1073741824.0;
             List<string> drives = new List<string>();
             foreach (string f in files)
             {
