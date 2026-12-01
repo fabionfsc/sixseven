@@ -109,6 +109,18 @@ fn segment_pressure(was: bool, budget: u64, used: u64) -> bool {
     used >= budget / 100 * if was { 70 } else { 85 }
 }
 
+fn shared_buffer_budget(shared: Option<[u64; 2]>, local: impl FnOnce() -> Option<[u64; 2]>) -> Option<[u64; 2]> {
+    match shared {
+        // Unified-memory adapters report a zero non-local segment.
+        Some([0, 0]) => local(),
+        reading => reading,
+    }
+}
+
+fn has_refill_room(memory: Option<[u64; 2]>) -> bool {
+    memory.is_some_and(|[budget, used]| SIZE <= (budget / 100 * 70).saturating_sub(used))
+}
+
 fn discard_idle<T>(store: &Mutex<Vec<T>>) -> usize {
     let idle = std::mem::take(&mut *store.lock().unwrap_or_else(|err| err.into_inner()));
     idle.len()
@@ -166,14 +178,12 @@ fn fill() {
             if let Some([physical, commit]) = crate::residency::available_memory() {
                 ram_pressure = crate::residency::next_pressure(ram_pressure, physical, commit);
             }
-            if let Some([local_budget, local_used, shared_budget, shared_used]) = host.video_memory() {
-                vram_pressure = segment_pressure(vram_pressure, local_budget, local_used);
-                // On unified-memory adapters the local segment also holds shared buffers.
-                shared_pressure = if shared_budget == 0 {
-                    vram_pressure
-                } else {
-                    segment_pressure(shared_pressure, shared_budget, shared_used)
-                };
+            let local = host.local_video_memory();
+            if let Some([budget, used]) = local {
+                vram_pressure = segment_pressure(vram_pressure, budget, used);
+            }
+            if let Some([budget, used]) = shared_buffer_budget(host.shared_video_memory(), || local) {
+                shared_pressure = segment_pressure(shared_pressure, budget, used);
             }
             let host_pressure = ram_pressure || allocation_refused;
             let shared = if host_pressure || shared_pressure { discard_idle(&SHARED) } else { 0 };
@@ -191,14 +201,16 @@ fn fill() {
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
-        let card_room = card_wanted && !vram_pressure
-            && host.video_memory().is_none_or(|[budget, used, ..]| SIZE <= (budget / 100 * 70).saturating_sub(used));
-        let tried_shared = !shared_pressure && shared < want && refill(&SHARED, now, &mut retry_shared, || {
+        let shared_room = !shared_pressure && shared < want && now >= retry_shared
+            && has_refill_room(shared_buffer_budget(host.shared_video_memory(), || host.local_video_memory()));
+        let tried_shared = shared_room && refill(&SHARED, now, &mut retry_shared, || {
             host.shared_buffer_now(SIZE).map(|(buffer, data)| Shared(buffer, data as usize))
         });
-        let tried_card = card < want && card_room && refill(&CARD, now, &mut retry_card, || host.uav_buffer(SIZE).map(Card));
+        let card_room = card_wanted && !vram_pressure && card < want && now >= retry_card
+            && has_refill_room(host.local_video_memory());
+        let tried_card = card_room && refill(&CARD, now, &mut retry_card, || host.uav_buffer(SIZE).map(Card));
         if !tried_shared && !tried_card {
-            if !said && shared >= want && (card >= want || !card_room) && card_wanted {
+            if !said && shared >= want && (card >= want || now >= retry_card && !card_room) && card_wanted {
                 said = true;
                 tracing::info!(
                     "buffers of 64 KiB made ahead (VICTORY_BUFFERS_AHEAD={}): {} the CPU maps, {} on the card, in store {:.1} s after \
@@ -229,6 +241,19 @@ mod tests {
         assert!(segment_pressure(true, 1000, 700));
         assert!(!segment_pressure(true, 1000, 699));
         assert!(segment_pressure(false, 0, 0));
+    }
+
+    #[test]
+    fn refill_uses_the_applicable_segment_and_requires_a_reading() {
+        let local = [100 * SIZE, 69 * SIZE];
+        let shared = [200 * SIZE, 140 * SIZE];
+        assert_eq!(shared_buffer_budget(None, || Some(local)), None);
+        assert_eq!(shared_buffer_budget(Some(shared), || None), Some(shared));
+        assert_eq!(shared_buffer_budget(Some([0, 0]), || Some(local)), Some(local));
+        assert_eq!(shared_buffer_budget(Some([0, 0]), || None), None);
+        assert!(has_refill_room(Some(local)));
+        assert!(!has_refill_room(Some(shared)));
+        assert!(!has_refill_room(None));
     }
 
     #[test]

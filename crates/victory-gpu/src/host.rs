@@ -12108,6 +12108,12 @@ impl Host {
         Some([budget, used])
     }
 
+    /// Local segment budget and usage in bytes, including the configured cap.
+    pub(crate) fn local_video_memory(&self) -> Option<[u64; 2]> {
+        let [budget, used, ..] = self.video_memory_group(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
+        Some([vram_budget_cap().map_or(budget, |cap| budget.min(cap)), used])
+    }
+
     pub(crate) fn log_video_memory(&self, when: &str) {
         let [own, shared] = self.video_memory_groups();
         if own.is_some() || shared.is_some() {
