@@ -1936,15 +1936,13 @@ fn real_headroom(budget: u64, used: u64) -> u64 {
 /// Check growth against bytes charged to the segment, including an entire
 /// pool block when a new heap is needed.
 #[cfg(windows)]
-pub(crate) fn texture_allocation_fits(memory: Option<[u64; 4]>, bytes: u64, pc: bool) -> bool {
-    memory.is_none_or(|[budget, used, shared_budget, shared_used]| {
-        let available = if pc {
-            vram_guards::shared_headroom(shared_budget, shared_used)
-        } else {
-            real_headroom(budget, used)
-        };
-        bytes <= available
-    })
+pub(crate) fn texture_allocation_fits(memory: Option<[u64; 4]>, bytes: u64) -> bool {
+    memory.is_none_or(|[budget, used, ..]| bytes <= real_headroom(budget, used))
+}
+
+#[cfg(windows)]
+pub(crate) fn shared_texture_allocation_fits(memory: Option<[u64; 2]>, bytes: u64) -> bool {
+    vram_guards::shared_allocation_fits(memory, bytes)
 }
 
 /// Committed textures deferred until a later descriptor pass.
@@ -3129,8 +3127,9 @@ fn host_texture_as(
         let bytes = unsafe { host.device.GetResourceAllocationInfo(0, std::slice::from_ref(host_desc)) }.SizeInBytes;
         if !pc && bytes != u64::MAX {
             let memory = host.video_memory();
-            if !texture_allocation_fits(memory, bytes, false) {
-                if !pc_room(memory) || !texture_allocation_fits(memory, bytes, true) {
+            if !texture_allocation_fits(memory, bytes) {
+                let shared = memory.map(|[_, _, budget, used]| [budget, used]);
+                if !pc_room(memory) || !shared_texture_allocation_fits(shared, bytes) {
                     defer_speculative_texture();
                     let n = TEXTURE_GROWTH_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if n.is_power_of_two() {
@@ -3206,7 +3205,7 @@ fn host_texture_as(
         };
         if pc && speculative {
             let Some(made) = crate::residency::with_host_growth_budget(allocation_bytes, || {
-                texture_allocation_fits(host.video_memory(), allocation_bytes, true).then(&mut make)
+                shared_texture_allocation_fits(host.shared_video_memory(), allocation_bytes).then(&mut make)
             }) else {
                 defer_speculative_texture();
                 return None;

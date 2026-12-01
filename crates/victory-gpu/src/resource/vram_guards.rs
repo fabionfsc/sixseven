@@ -13,8 +13,12 @@ pub(super) fn headroom(budget: u64, used: u64, enabled: bool) -> u64 {
     }
 }
 
-pub(super) fn shared_headroom(budget: u64, used: u64) -> u64 {
+fn shared_headroom(budget: u64, used: u64) -> u64 {
     (budget / 4 * 3).saturating_sub(used)
+}
+
+pub(super) fn shared_allocation_fits(memory: Option<[u64; 2]>, bytes: u64) -> bool {
+    memory.is_some_and(|[budget, used]| budget != 0 && bytes <= shared_headroom(budget, used))
 }
 
 #[cfg(test)]
@@ -38,6 +42,14 @@ mod tests {
         assert!(64 * MIB > available);
         assert_eq!(shared_headroom(8_000 * MIB, 5_992 * MIB), 8 * MIB);
         assert_eq!(shared_headroom(8_000 * MIB, 6_010 * MIB), 0);
+    }
+
+    #[test]
+    fn shared_growth_requires_its_own_known_budget() {
+        assert!(!shared_allocation_fits(None, MIB));
+        assert!(!shared_allocation_fits(Some([0, 0]), MIB));
+        assert!(shared_allocation_fits(Some([8_000 * MIB, 5_992 * MIB]), 8 * MIB));
+        assert!(!shared_allocation_fits(Some([8_000 * MIB, 5_992 * MIB]), 8 * MIB + 1));
     }
 
     #[test]

@@ -933,10 +933,13 @@ unsafe fn texture_in_with(
         }
         let make = || {
             if !pc || speculative {
-                let memory = crate::host::host_made()
-                    .filter(|host| host.device.as_raw() == device.as_raw())
-                    .and_then(|host| host.video_memory());
-                if !crate::resource::texture_allocation_fits(memory, block_size, pc) {
+                let host = crate::host::host_made().filter(|host| host.device.as_raw() == device.as_raw());
+                let fits = if pc {
+                    crate::resource::shared_texture_allocation_fits(host.and_then(crate::host::Host::shared_video_memory), block_size)
+                } else {
+                    crate::resource::texture_allocation_fits(host.and_then(crate::host::Host::video_memory), block_size)
+                };
+                if !fits {
                     return None;
                 }
             }

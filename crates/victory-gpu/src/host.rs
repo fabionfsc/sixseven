@@ -12091,13 +12091,21 @@ impl Host {
     /// Budget, usage, available reservation, and current reservation in bytes.
     /// Each segment can be unavailable independently.
     fn video_memory_groups(&self) -> [Option<[u64; 4]>; 2] {
-        let Some(adapter) = self.adapter.as_ref() else { return [None; 2] };
-        [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL].map(|group| {
-            let mut m = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-            // SAFETY: a plain query that fills our structure.
-            unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut m) }.ok()?;
-            Some([m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation])
-        })
+        [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL].map(|group| self.video_memory_group(group))
+    }
+
+    fn video_memory_group(&self, group: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 4]> {
+        let adapter = self.adapter.as_ref()?;
+        let mut m = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: a plain query that fills our structure.
+        unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut m) }.ok()?;
+        Some([m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation])
+    }
+
+    /// Shared segment budget and usage in bytes.
+    pub(crate) fn shared_video_memory(&self) -> Option<[u64; 2]> {
+        let [budget, used, ..] = self.video_memory_group(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?;
+        Some([budget, used])
     }
 
     pub(crate) fn log_video_memory(&self, when: &str) {
