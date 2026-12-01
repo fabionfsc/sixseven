@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub(super) struct MemorySample {
     pub(super) ram_and_commit: Option<[u64; 2]>,
     pub(super) process_memory: [Option<u64>; 2],
+    pub(super) system_commit: Option<[u64; 2]>,
     pub(super) video_memory: [Option<u64>; 5],
     pub(super) staging: u64,
     pub(super) snapshots: u64,
@@ -31,7 +32,7 @@ impl MemoryLog {
         let mut file = BufWriter::new(File::create_new(path)?);
         writeln!(
             file,
-            "frame,elapsed_ms,physical_available_bytes,commit_available_bytes,process_working_set_bytes,process_private_commit_bytes,dxgi_local_budget_bytes,dxgi_local_used_bytes,dxgi_shared_budget_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,texture_staging_bytes,idle_snapshots_bytes,idle_list_uploads_bytes,idle_scratch_bytes,pressure,critical,idle_ahead_shared_bytes,idle_ahead_card_bytes"
+            "frame,elapsed_ms,physical_available_bytes,commit_available_bytes,process_working_set_bytes,process_private_commit_bytes,dxgi_local_budget_bytes,dxgi_local_used_bytes,dxgi_shared_budget_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,texture_staging_bytes,idle_snapshots_bytes,idle_list_uploads_bytes,idle_scratch_bytes,pressure,critical,idle_ahead_shared_bytes,idle_ahead_card_bytes,system_commit_used_bytes,system_commit_limit_bytes"
         )?;
         Ok(Self {
             file,
@@ -51,7 +52,7 @@ impl MemoryLog {
                 write!(self.file, "{value}")?;
             }
         }
-        writeln!(
+        write!(
             self.file,
             ",{},{},{},{},{},{},{},{}",
             memory.staging,
@@ -63,6 +64,11 @@ impl MemoryLog {
             memory.ahead_bytes[0],
             memory.ahead_bytes[1]
         )?;
+        if let Some([used, limit]) = memory.system_commit {
+            writeln!(self.file, ",{used},{limit}")?;
+        } else {
+            writeln!(self.file, ",,")?;
+        }
         self.file.flush()
     }
 }
@@ -322,6 +328,7 @@ mod tests {
         log.present(start, 0, ReclaimSample::default(), || MemorySample {
             ram_and_commit: Some([10, 20]),
             process_memory: [Some(5), None],
+            system_commit: Some([50, 200]),
             video_memory: [Some(100), Some(0), None, None, Some(90)],
             ahead_bytes: [131_072, 65_536],
             pressured: true,
@@ -352,14 +359,15 @@ mod tests {
         let text = std::fs::read_to_string(dir.path().join("frames-memory.csv")).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].split(',').count(), 19);
-        assert!(lines[0].ends_with(",idle_ahead_shared_bytes,idle_ahead_card_bytes"));
+        assert_eq!(lines[0].split(',').count(), 21);
+        assert!(lines[0].ends_with(",system_commit_used_bytes,system_commit_limit_bytes"));
         assert_eq!(
             lines[1],
-            "1,0.000,10,20,5,,100,0,,,90,0,0,0,0,1,0,131072,65536"
+            "1,0.000,10,20,5,,100,0,,,90,0,0,0,0,1,0,131072,65536,50,200"
         );
-        assert_eq!(lines[2].split(',').count(), 19);
+        assert_eq!(lines[2].split(',').count(), 21);
         assert!(lines[2].starts_with("3,1000.000,"));
+        assert!(lines[2].ends_with(",,"));
     }
 
     #[test]

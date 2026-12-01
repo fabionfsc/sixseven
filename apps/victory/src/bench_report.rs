@@ -170,6 +170,9 @@ struct Memory {
     shared_budget: BudgetSamples,
     min_ram: Option<u64>,
     min_commit: Option<u64>,
+    peak_system_commit: Option<u64>,
+    min_system_commit_limit: Option<u64>,
+    min_system_commit_headroom: Option<u64>,
     peak_working_set: Option<u64>,
     peak_private: Option<u64>,
     min_dxgi_local_budget: Option<u64>,
@@ -217,6 +220,8 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
     let elapsed = csv.column("elapsed_ms")?;
     let physical = csv.column("physical_available_bytes")?;
     let commit = csv.column("commit_available_bytes")?;
+    let system_commit = csv.column("system_commit_used_bytes").ok();
+    let system_commit_limit = csv.column("system_commit_limit_bytes").ok();
     let private = csv.column("process_private_commit_bytes")?;
     let working_set = csv.column("process_working_set_bytes").ok();
     let local = csv.column("dxgi_local_used_bytes")?;
@@ -266,6 +271,14 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
         out.critical += flag(critical)?;
         out.min_ram = min(out.min_ram, bytes(physical)?);
         out.min_commit = min(out.min_commit, bytes(commit)?);
+        let system_used = system_commit.map(bytes).transpose()?.flatten();
+        let system_limit = system_commit_limit.map(bytes).transpose()?.flatten();
+        out.peak_system_commit = max(out.peak_system_commit, system_used);
+        out.min_system_commit_limit = min(out.min_system_commit_limit, system_limit);
+        if let (Some(used), Some(limit)) = (system_used, system_limit) {
+            out.min_system_commit_headroom =
+                min(out.min_system_commit_headroom, Some(limit.saturating_sub(used)));
+        }
         if let Some(column) = working_set {
             out.peak_working_set = max(out.peak_working_set, bytes(column)?);
         }
@@ -605,9 +618,24 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         mib(b, |m| m.min_ram),
     );
     row(
-        "Min. available commit (MiB)",
+        "Min. process commit headroom (MiB)",
         mib(a, |m| m.min_commit),
         mib(b, |m| m.min_commit),
+    );
+    row(
+        "Peak system commit charge (MiB)",
+        mib(a, |m| m.peak_system_commit),
+        mib(b, |m| m.peak_system_commit),
+    );
+    row(
+        "Min. system commit limit (MiB)",
+        mib(a, |m| m.min_system_commit_limit),
+        mib(b, |m| m.min_system_commit_limit),
+    );
+    row(
+        "Min. system commit headroom (MiB)",
+        mib(a, |m| m.min_system_commit_headroom),
+        mib(b, |m| m.min_system_commit_headroom),
     );
     row(
         "Peak process working set (MiB)",
@@ -892,6 +920,9 @@ mod tests {
         );
         assert_eq!(out.peak_shared, Some(2));
         assert_eq!(out.peak_working_set, None);
+        assert_eq!(out.peak_system_commit, None);
+        assert_eq!(out.min_system_commit_limit, None);
+        assert_eq!(out.min_system_commit_headroom, None);
         assert_eq!(out.min_dxgi_local_budget, None);
         assert_eq!(out.min_effective_local_budget, Some(9));
         assert_eq!(out.min_dxgi_shared_budget, None);
@@ -900,6 +931,24 @@ mod tests {
             parse_memory(text, 1000.0, 1000.0).unwrap().peak_shared,
             Some(0)
         );
+    }
+
+    #[test]
+    fn system_commit_headroom_uses_paired_samples_in_the_window() {
+        let capture = concat!(
+            "elapsed_ms,physical_available_bytes,commit_available_bytes,process_private_commit_bytes,dxgi_local_used_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,pressure,critical,system_commit_used_bytes,system_commit_limit_bytes\n",
+            "0,,1,,,,,0,0,900,900\n",
+            "1000,,20,,,,,0,0,300,600\n",
+            "1500,,50,,,,,0,0,350,500\n",
+            "1750,,50,,,,,0,0,400,\n",
+            "2000,,30,,,,,0,0,,450\n",
+            "3000,,1,,,,,0,0,850,850\n",
+        );
+        let out = parse_memory(capture, 1000.0, 2000.0).unwrap();
+        assert_eq!(out.min_commit, Some(20));
+        assert_eq!(out.peak_system_commit, Some(400));
+        assert_eq!(out.min_system_commit_limit, Some(450));
+        assert_eq!(out.min_system_commit_headroom, Some(150));
     }
 
     #[test]

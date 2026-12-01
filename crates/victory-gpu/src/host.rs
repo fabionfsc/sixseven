@@ -1133,6 +1133,22 @@ fn private_commit(private: u64, pagefile_usage: u64) -> Option<u64> {
     (bytes != 0).then_some(bytes)
 }
 
+/// Current system commit charge and limit in bytes.
+fn system_commit() -> Option<[u64; 2]> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let mut info = PERFORMANCE_INFORMATION::default();
+    let bytes = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: the output points to a writable structure of the supplied size.
+    if unsafe { K32GetPerformanceInfo(&mut info, bytes) } == 0 || info.PageSize == 0 {
+        return None;
+    }
+    let page_size = info.PageSize as u64;
+    Some([
+        (info.CommitTotal as u64).checked_mul(page_size)?,
+        (info.CommitLimit as u64).checked_mul(page_size)?,
+    ])
+}
+
 /// The process's private bytes (diagnostics: around the making of lists).
 #[cfg(feature = "diagnostics")]
 fn private_bytes() -> u64 {
@@ -1144,6 +1160,7 @@ fn sample_frame_memory() -> frame_log::MemorySample {
     frame_log::MemorySample {
         ram_and_commit: crate::residency::available_memory(),
         process_memory: process_memory(),
+        system_commit: system_commit(),
         video_memory: video_memory_columns(groups, vram_budget_cap()),
         staging: crate::texture::live_staging_bytes(),
         snapshots: crate::shadow::idle_snapshot_bytes(),
@@ -1183,6 +1200,10 @@ fn frame_memory_sample_reads_windows_process_and_commit_counters() {
     let [physical, commit] = sample.ram_and_commit.expect("Windows memory status");
     assert!(physical < u64::MAX);
     assert!(commit < u64::MAX);
+    if let Some([charge, limit]) = sample.system_commit {
+        assert!(charge > 0);
+        assert!(limit > 0);
+    }
 }
 
 /// What the runtime does when the host GPU fails for good: report it like a
