@@ -560,7 +560,7 @@ fn sweep() {
     let segments = host().map_or([None; 2], |host| [host.local_video_memory(), host.shared_video_memory()]);
     crate::pool::room(segments, urgent);
     crate::pipeline::trim_library();
-    crate::shadow::let_go_idle(urgent);
+    crate::shadow::let_go_idle(urgent, segments[1]);
     crate::texture::let_go_idle();
     crate::resource::let_go_idle(segments[1]);
     if urgent {

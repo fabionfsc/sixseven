@@ -3620,6 +3620,8 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
+const SHARED_PRESSURE_IDLE_MS: u64 = 2_000;
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -3630,14 +3632,15 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// - only the copy holds its host buffer: no descriptor slot views it (a
 ///   slot keeps the buffer it views, `HostHeap::kept`), so no draw can read
 ///   it through a slot made earlier;
-/// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
+/// - nothing asked for it within the idle timeout or the last four frames.
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
-pub(crate) fn let_go_idle(urgent: bool) {
+pub(crate) fn let_go_idle(urgent: bool, shared_memory: Option<[u64; 2]>) {
     const IDLE_FRAMES: u64 = 4;
+    let shared_idle_ms = shared_window_idle_ms(shared_memory);
     trim_snapshot_pool(urgent);
-    trim_exact_pool(urgent || crate::residency::pressured());
+    trim_exact_pool(urgent || crate::residency::pressured() || shared_idle_ms == Some(SHARED_PRESSURE_IDLE_MS));
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3645,10 +3648,17 @@ pub(crate) fn let_go_idle(urgent: bool) {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let ram_idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
+                // A two-sided copy also has shared backing. Mapped card
+                // windows and in-place views do not allocate that copy.
+                let idle_ms = if s.mapped || s.place.is_some() {
+                    ram_idle_ms
+                } else {
+                    ram_idle_ms.min(shared_idle_ms.unwrap_or(u64::MAX))
+                };
                 Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
@@ -3670,6 +3680,29 @@ pub(crate) fn let_go_idle(urgent: bool) {
         // submission is running after all.
         crate::host::retire(shadow);
     }
+}
+
+fn shared_window_idle_ms(memory: Option<[u64; 2]>) -> Option<u64> {
+    let [budget, used] = memory?;
+    if budget == 0 {
+        return None;
+    }
+    match u128::from(used) * 100 / u128::from(budget) {
+        85.. => Some(SHARED_PRESSURE_IDLE_MS),
+        75..=84 => Some(5_000),
+        _ => None,
+    }
+}
+
+#[test]
+fn shared_budget_shortens_window_retention() {
+    assert_eq!(shared_window_idle_ms(None), None);
+    assert_eq!(shared_window_idle_ms(Some([0, 10])), None);
+    assert_eq!(shared_window_idle_ms(Some([100, 74])), None);
+    assert_eq!(shared_window_idle_ms(Some([100, 75])), Some(5_000));
+    assert_eq!(shared_window_idle_ms(Some([100, 84])), Some(5_000));
+    assert_eq!(shared_window_idle_ms(Some([100, 85])), Some(2_000));
+    assert_eq!(shared_window_idle_ms(Some([100, 110])), Some(2_000));
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
