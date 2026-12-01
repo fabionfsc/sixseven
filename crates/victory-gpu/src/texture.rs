@@ -837,7 +837,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     let texture = &copy.texture;
-    ahead::listed(&copy);
+    ahead::listed(&copy.ahead);
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };

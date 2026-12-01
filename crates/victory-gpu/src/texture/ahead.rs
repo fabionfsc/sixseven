@@ -13,7 +13,8 @@
 //! it as any texture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -129,21 +130,21 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let Some(staging) = staging.filter(|s| {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
-        copy.ahead.store(LISTED, Relaxed);
+        abandon(&copy.ahead);
         return turned_down();
     };
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
     if !reserve_bytes(&BYTES, staging.read as u64, most) {
-        copy.ahead.store(LISTED, Relaxed);
+        abandon(&copy.ahead);
         return turned_down();
     }
     let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.push((job.copy.serial, job.clone()));
-        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+        IN_FLIGHT.store(way.len(), Release);
     }
     Some(Taken::New(job))
 }
@@ -181,7 +182,7 @@ pub(crate) fn send(job: &Arc<Job>) {
 /// and run its completion callbacks (queuing slot flips into `FLIPS`).
 /// Returns how many jobs were waited for.
 pub(crate) fn drain() -> usize {
-    if IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+    if IN_FLIGHT.load(Acquire) == 0 {
         return 0;
     }
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,16 +199,20 @@ pub(crate) fn drain() -> usize {
 
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
-pub(crate) fn listed(copy: &HostTexture) {
-    if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
+pub(crate) fn listed(state: &AtomicU8) {
+    if state.compare_exchange(NONE, LISTED, Acquire, Acquire) != Err(PENDING) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
-    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    let started = std::time::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
-        way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
-    }
+    // The claim owns the texture while it prepares staging, before a job exists.
+    let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    drop(LANDED.wait_while(way, |_| state.load(Acquire) == PENDING).unwrap_or_else(|e| e.into_inner()));
+}
+
+fn abandon(state: &AtomicU8) {
+    let _way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    state.store(LISTED, Release);
+    LANDED.notify_all();
 }
 
 /// The copy queue and its threads, made on first use.
@@ -351,8 +356,15 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+    }
+    // The GPU is finished. Release list waiters before running descriptor callbacks.
+    {
+        let _way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        for job in &jobs {
+            job.copy.ahead.store(DONE, Release);
+        }
+        LANDED.notify_all();
     }
     for job in &jobs {
         let us = job.asked.elapsed().as_micros() as u64;
@@ -380,7 +392,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
-        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+        IN_FLIGHT.store(way.len(), Release);
         LANDED.notify_all();
     }
     crate::descriptor::host::flip_now();
@@ -389,7 +401,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
 /// Whether `resource`'s host copy was filled here: no list still brings what
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {
-    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == DONE)
+    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Acquire) == DONE)
 }
 
 /// The state of [`HostTexture::ahead`] of a new host copy.
@@ -400,6 +412,31 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_waits_during_staging_preparation_before_a_job_exists() {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+
+        let state = Arc::new(AtomicU8::new(PENDING));
+        let (started, starting) = channel();
+        let (finished, finishing) = channel();
+        let waiter = std::thread::spawn({
+            let state = state.clone();
+            move || {
+                started.send(()).unwrap();
+                listed(&state);
+                finished.send(state.load(Acquire)).unwrap();
+            }
+        });
+        let timeout = Duration::from_secs(3);
+        starting.recv_timeout(timeout).unwrap();
+        let premature = finishing.recv_timeout(Duration::from_millis(50));
+        abandon(&state);
+        assert_eq!(premature, Err(RecvTimeoutError::Timeout));
+        assert_eq!(finishing.recv_timeout(timeout), Ok(LISTED));
+        waiter.join().unwrap();
+    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
