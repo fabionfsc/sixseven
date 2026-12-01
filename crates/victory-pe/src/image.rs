@@ -244,6 +244,19 @@ impl ImageInfo {
         })
     }
 
+    /// Reads a file-backed 32-bit value at a named export. Forwarders have no local value.
+    pub fn read_export_u32(&self, data: &[u8], name: &str) -> Option<u32> {
+        let rva = self
+            .exports
+            .iter()
+            .find(|export| export.name.as_deref() == Some(name))?
+            .rva?;
+        let start = self.rva_to_file_offset(rva)?;
+        let last = self.rva_to_file_offset(rva.checked_add(3)?)?;
+        (last == start.checked_add(3)?).then_some(())?;
+        layout::read_u32(data, start as usize)
+    }
+
     pub fn import_count(&self) -> usize {
         self.imports.iter().map(|m| m.entries.len()).sum()
     }
@@ -539,6 +552,43 @@ mod tests {
         d.extend_from_slice(body);
         d.resize(0x400, 0);
         d
+    }
+
+    #[test]
+    fn reads_only_file_backed_export_values() {
+        let mut body = [0u8; 0x200];
+        let put32 = |b: &mut [u8], at: usize, value: u32| {
+            b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put32(&mut body, 12, 0x1040); // DLL name
+        put32(&mut body, 16, 1); // base ordinal
+        put32(&mut body, 20, 1); // count of addresses
+        put32(&mut body, 24, 1); // count of names
+        put32(&mut body, 28, 0x1028); // address table
+        put32(&mut body, 32, 0x102c); // name table
+        put32(&mut body, 36, 0x1030); // ordinal table
+        put32(&mut body, 0x28, 0x1080);
+        put32(&mut body, 0x2c, 0x1050);
+        body[0x40..0x46].copy_from_slice(b"t.dll\0");
+        body[0x50..0x60].copy_from_slice(b"D3D12SDKVersion\0");
+        body[0x60..0x68].copy_from_slice(b"t.value\0");
+        put32(&mut body, 0x80, 620);
+
+        let value = |body: &[u8]| {
+            let data = synthetic_image(body);
+            ImageInfo::parse(&data)
+                .unwrap()
+                .read_export_u32(&data, "D3D12SDKVersion")
+        };
+        assert_eq!(value(&body), Some(620));
+        put32(&mut body, 0x28, 0x1060);
+        assert_eq!(value(&body), None, "forwarded export");
+        put32(&mut body, 0x28, 0x11fe);
+        assert_eq!(
+            value(&body),
+            None,
+            "value crosses the end of file-backed data"
+        );
     }
 
     #[test]

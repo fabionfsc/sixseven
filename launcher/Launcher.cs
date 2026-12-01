@@ -177,7 +177,7 @@ namespace SixSeven
     // from a D3D12 folder beside it (apps\victory\src\agility.rs). `victory get-d3d12` fetches it.
     static class D3d12Check
     {
-        static bool Windows10()
+        public static bool Windows10()
         {
             try
             {
@@ -190,16 +190,9 @@ namespace SixSeven
             catch (Exception) { return false; }
         }
 
-        // True on Windows 10 while D3D12\D3D12Core.dll is not beside sixseven.exe.
-        public static bool Missing(string here)
-        {
-            return Windows10() && !File.Exists(Path.Combine(Path.Combine(here, "D3D12"), "D3D12Core.dll"));
-        }
-
         public const string Question =
-            "This is Windows 10. Its own Direct3D 12 refuses the root signatures the game's translated shaders need, and the game would stop at the start.\n\n" +
-            "Microsoft's newer runtime (the D3D12 Agility SDK, D3D12Core.dll) takes them. Download it now from nuget.org (about 20 MB, once)?\n\n" +
-            "It goes into the D3D12 folder beside sixseven.exe and is kept only when Microsoft signed it. It is Microsoft's, under Microsoft's licence (saved beside it).";
+            "Windows 10 needs the Direct3D 12 Agility SDK to run the game. The copy beside sixseven.exe is missing or invalid.\n\n" +
+            "Download Microsoft's signed runtime from nuget.org and install it in the D3D12 folder?";
     }
 
     static class MemoryCheck
@@ -1828,12 +1821,6 @@ namespace SixSeven
             if (exe.Length == 0 || !File.Exists(exe)) { PickGame(); exe = store.Get("game_exe", ""); if (exe.Length == 0 || !File.Exists(exe)) return; }
             string memory = MemoryCheck.Warning();
             if (memory != null && MessageBox.Show(this, memory, "SixSeven", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-            bool fetchD3d12 = D3d12Check.Missing(here);
-            if (fetchD3d12 && MessageBox.Show(this, D3d12Check.Question, "SixSeven", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-            {
-                status.Text = "On Windows 10 the game needs Microsoft's Direct3D 12 runtime beside sixseven.exe.";
-                return;
-            }
             Dictionary<string, string> env = Settings.Environment_(store, card);
             env["VICTORY_GAME_DIR"] = Path.GetDirectoryName(exe);
             string console = Settings.SeriesS(store) ? "series-s" : "series-x";
@@ -1843,7 +1830,7 @@ namespace SixSeven
             loading.Cancelled += delegate { preparation.Stop(cancel: true); EndProcess(game); };
             loading.Show();
             Hide();
-            Thread t = new Thread(delegate() { Prepare(exe, console, env, fetchD3d12); });
+            Thread t = new Thread(delegate() { Prepare(exe, console, env); });
             t.IsBackground = true;
             t.Start();
         }
@@ -1859,19 +1846,43 @@ namespace SixSeven
             Ui(delegate { if (loading != null) loading.Show_(stage, detail, done, total); });
         }
 
-        // (Worker thread.) Shaders, pipelines, then the title.
-        void Prepare(string exe, string console, Dictionary<string, string> env, bool fetchD3d12)
+        // (Worker thread.) Use the runtime's probe for both missing and invalid local copies.
+        bool PrepareD3d12(Dictionary<string, string> env)
+        {
+            if (!D3d12Check.Windows10()) return true;
+            string sdkLog = Path.Combine(Store.LogDir, "get-d3d12.log");
+            File.WriteAllText(sdkLog, "");
+            Stage("Checking the Direct3D 12 runtime", "", -1, 0);
+            int check = RunTool("check-d3d12", env, sdkLog, delegate(string line) { });
+            if (!preparation.Cancelled && check == 0) return true;
+            string message = "Microsoft's Direct3D 12 runtime could not be checked (see get-d3d12.log under Logs).";
+            if (!preparation.Cancelled && check == 1)
+            {
+                bool install = (bool)Invoke(new Func<bool>(delegate
+                {
+                    return !preparation.Cancelled &&
+                        MessageBox.Show(loading, D3d12Check.Question, "SixSeven", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+                }));
+                message = "Windows 10 needs Microsoft's Direct3D 12 runtime beside sixseven.exe.";
+                if (install)
+                {
+                    Stage("Fetching Microsoft's Direct3D 12 runtime", "Downloading the signed runtime from nuget.org.", -1, 0);
+                    int got = RunTool("get-d3d12", env, sdkLog, delegate(string line) { });
+                    if (!preparation.Cancelled && got == 0) return true;
+                    message = "Microsoft's Direct3D 12 runtime could not be installed (see get-d3d12.log under Logs).";
+                }
+            }
+            Ui(delegate { BackToLauncher(preparation.Cancelled ? "Cancelled." : message); });
+            return false;
+        }
+
+        // (Worker thread.) Runtime check, shaders, pipelines, then the title.
+        void Prepare(string exe, string console, Dictionary<string, string> env)
         {
             try
             {
                 Directory.CreateDirectory(Store.LogDir);
-                if (fetchD3d12)
-                {
-                    Stage("Fetching Microsoft's Direct3D 12 runtime", "Windows 10 needs it: about 20 MB from nuget.org, once.", -1, 0);
-                    int got = RunTool("get-d3d12", env, Path.Combine(Store.LogDir, "get-d3d12.log"), delegate(string line) { });
-                    if (preparation.Cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
-                    if (got != 0 || D3d12Check.Missing(here)) { Ui(delegate { BackToLauncher("Microsoft's Direct3D 12 runtime could not be fetched (see get-d3d12.log under Logs)."); }); return; }
-                }
+                if (!PrepareD3d12(env)) return;
                 Dictionary<string, string> toolEnv = new Dictionary<string, string>(env, StringComparer.OrdinalIgnoreCase);
                 // The tools cannot ask the card as a run does: NVIDIA and Intel cards run waves of
                 // 32 lanes, AMD cards the console's 64.
