@@ -53,6 +53,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use crate::host::host;
 
@@ -151,7 +152,7 @@ static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 /// tiles first (single free tiles are used up before a long run is cut):
 /// the heap, its place in the pool and the runs (first tile, tiles). A new
 /// heap is made when no heap has that many free.
-fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+fn take(device: &ID3D12Device, count: u32, required: bool) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
     if count == 0 || count > HEAP_TILES {
         return None;
     }
@@ -169,14 +170,27 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
                 Alignment: 0,
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
             };
-            let mut made: Option<ID3D12Heap> = None;
-            // SAFETY: plain creation; the out pointer is ours.
-            if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
-                tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
-                return None;
-            }
+            let make = || {
+                let mut made: Option<ID3D12Heap> = None;
+                // SAFETY: plain creation; the out pointer is ours.
+                if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
+                    crate::residency::allocation_error(&e);
+                    tracing::warn!(error = %e, "no heap for texture levels given on demand: those levels stay empty");
+                    return None;
+                }
+                made
+            };
+            let heap = if required {
+                make()
+            } else {
+                if crate::residency::upload_refused() {
+                    return None;
+                }
+                let host = crate::host::host_made().filter(|host| host.device.as_raw() == device.as_raw());
+                crate::resource::with_local_texture_growth_budget(host, desc.SizeInBytes, make).flatten()
+            }?;
             let fresh = Heap {
-                heap: made?,
+                heap,
                 free: vec![(0, HEAP_TILES)],
             };
             STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
@@ -207,6 +221,20 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
         left -= part;
     }
     Some((h.heap.clone(), index, runs))
+}
+
+/// Levels visible after the submission and the writes it will make.
+struct TileRequest {
+    named: u32,
+    may: u32,
+    required: u32,
+}
+
+impl TileRequest {
+    /// A packed region needs backing when any of its levels must be written.
+    fn requires_heap(&self, levels: u32) -> bool {
+        self.required & levels != 0
+    }
 }
 
 /// Gives the runs `runs` of the pool's heap at `index` back; runs that
@@ -378,7 +406,8 @@ impl Tiled {
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        let request = TileRequest { named, may: if room { named } else { card }, required: card };
+        let changed = self.give_locked(&mut given, queue, device, texture, request);
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -408,14 +437,8 @@ impl Tiled {
         let levels = levels & self.every_level();
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
         let prev = self.card.load(Ordering::Relaxed);
-        let changed = self.give_locked(
-            &mut given,
-            queue,
-            device,
-            texture,
-            prev | levels | self.held.load(Ordering::Relaxed),
-            levels,
-        );
+        let request = TileRequest { named: prev | levels | self.held.load(Ordering::Relaxed), may: levels, required: levels };
+        let changed = self.give_locked(&mut given, queue, device, texture, request);
         // Only levels that actually received tiles (or already had them) saw
         // the card's write; a level that got no tiles saw its zeros and write
         // dropped, so neither `card` nor `claimed` should keep it.
@@ -504,7 +527,7 @@ impl Tiled {
         may: u32,
     ) -> bool {
         let mut given = self.given.lock().unwrap_or_else(|e| e.into_inner());
-        self.give_locked(&mut given, queue, device, texture, named, may)
+        self.give_locked(&mut given, queue, device, texture, TileRequest { named, may, required: may })
     }
 
     fn give_locked(
@@ -513,9 +536,9 @@ impl Tiled {
         queue: &ID3D12CommandQueue,
         device: &ID3D12Device,
         texture: &ID3D12Resource,
-        named: u32,
-        may: u32,
+        request: TileRequest,
     ) -> bool {
+        let TileRequest { named, may, .. } = request;
         let has = |level: u32| level < 32 && named & (1 << level) != 0;
         let now = |level: u32| level < 32 && named & may & (1 << level) != 0;
         let first_packed = self.standard.len() as u32;
@@ -530,7 +553,8 @@ impl Tiled {
             wanted.push((first_packed, self.packed, None));
         }
         for (subresource, tiles, level) in wanted {
-            let Some((heap, index, runs)) = take(device, tiles) else {
+            let required = request.requires_heap(self.with_level(subresource));
+            let Some((heap, index, runs)) = take(device, tiles, required) else {
                 continue;
             };
             let at = D3D12_TILED_RESOURCE_COORDINATE {
@@ -1247,7 +1271,7 @@ void look() {
         rig.step = "step 4, a level on several ranges of the heap";
         // Three single tiles; the first and the last go back, the middle
         // one stays taken.
-        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1).expect("a tile")).collect();
+        let singles: Vec<_> = (0..3).map(|_| take(&rig.device, 1, true).expect("a tile")).collect();
         give_back(singles[0].1, &singles[0].2);
         give_back(singles[2].1, &singles[2].2);
         let desc = Rig::desc(DXGI_FORMAT_BC7_UNORM, SIDE, LEVELS, true);
@@ -1470,6 +1494,16 @@ void look() {
             s[3] >> 20,
             s[8]
         );
+    }
+
+    #[test]
+    fn packed_levels_are_required_when_any_level_has_a_gpu_write() {
+        let request = TileRequest { named: 0b1111, may: 0b1111, required: 0b1000 };
+        assert!(!request.requires_heap(0b0001));
+        assert!(!request.requires_heap(0b0010));
+        assert!(request.requires_heap(0b1100));
+        let upload_only = TileRequest { required: 0, ..request };
+        assert!(!upload_only.requires_heap(0b1100));
     }
 
     #[test]
