@@ -1466,6 +1466,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).remove(this as usize);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1803,9 +1804,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Some(texture) => Ok(texture),
             None => host_texture(&r.desc.level_from(base), r.host.state, clear),
         };
-        if MADE_IN_PC.replace(false) {
-            IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).insert(this as usize);
-        }
+        let in_pc = MADE_IN_PC.replace(false);
         let texture = match texture {
             Ok(texture) => texture,
             Err(TextureCreationFailure::Refused) => {
@@ -1855,6 +1854,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        if in_pc {
+            IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).insert(this as usize, host.serial);
+        }
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -2509,6 +2511,7 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>) {
                 // to let go: a look cost 3 ms after a minute and 14 ms after
                 // 30 (issue #12). The next use stamps it under this lock.
                 r.host.used.store(0, Relaxed);
+                IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).remove(at);
                 made.take()
             } else {
                 None
@@ -2581,12 +2584,12 @@ fn trim_shared_textures(
     }
     // Taken out of the list, and the list's lock let go: [`hosted`] takes
     // it while it holds a texture's `made`, which is taken here below.
-    let mut list = IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).drain();
-    if list.is_empty() {
+    let mut list = IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).drain().peekable();
+    if list.peek().is_none() {
         return;
     }
     let (mut went, mut bytes) = (0u64, 0u64);
-    list.retain(|&at| {
+    let mut keep = |at, serial| {
         // Freed: out of the list.
         if !all.contains(&at) {
             return false;
@@ -2601,7 +2604,7 @@ fn trim_shared_textures(
             // Let go already (the next copy is made where there is room).
             return false;
         };
-        if !in_pc_heap(&host.texture) {
+        if host.serial != serial || !in_pc_heap(&host.texture) {
             return false;
         }
         let used = r.host.used.load(Relaxed);
@@ -2626,11 +2629,14 @@ fn trim_shared_textures(
             crate::host::retire(host);
         }
         false
-    });
+    };
+    let scanned: Vec<_> = list
+        .map(|(address, serial)| (address, serial, keep(address, serial)))
+        .collect();
     // Back with those added meanwhile.
     let mut pending = IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner());
-    for address in list {
-        pending.insert(address);
+    for (address, serial, keep) in scanned {
+        pending.finish(address, serial, keep);
     }
     drop(pending);
     if went > 0 && pressure != 0 {
@@ -3020,8 +3026,9 @@ static IN_PC_LIST: std::sync::Mutex<SharedTextureQueue> =
 
 #[cfg(windows)]
 struct SharedTextureQueue {
-    by_address: std::collections::BTreeMap<usize, usize>,
-    by_order: std::collections::BTreeMap<usize, usize>,
+    by_address: std::collections::BTreeMap<usize, (u64, usize)>,
+    by_order: std::collections::BTreeMap<usize, (usize, u64)>,
+    next_order: usize,
 }
 
 #[cfg(windows)]
@@ -3030,26 +3037,42 @@ impl SharedTextureQueue {
         Self {
             by_address: std::collections::BTreeMap::new(),
             by_order: std::collections::BTreeMap::new(),
+            next_order: 0,
         }
     }
 
-    fn insert(&mut self, address: usize) {
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.by_address.entry(address) {
-            let order = self.by_order.last_key_value().map_or(0, |(&order, _)| order + 1);
-            self.by_order.insert(order, address);
-            entry.insert(order);
+    fn insert(&mut self, address: usize, serial: u64) {
+        if self.by_address.get(&address).is_none_or(|&(current, _)| current != serial) {
+            self.remove(address);
+            self.enqueue(address, serial);
         }
+    }
+
+    fn enqueue(&mut self, address: usize, serial: u64) {
+        let order = self.next_order;
+        self.next_order += 1;
+        self.by_address.insert(address, (serial, order));
+        self.by_order.insert(order, (address, serial));
     }
 
     fn remove(&mut self, address: usize) {
-        if let Some(order) = self.by_address.remove(&address) {
+        if let Some((_, order)) = self.by_address.remove(&address) {
             self.by_order.remove(&order);
         }
     }
 
-    fn drain(&mut self) -> Vec<usize> {
-        self.by_address.clear();
-        std::mem::take(&mut self.by_order).into_values().collect()
+    // Keep the identity index live while the sweep inspects its snapshot.
+    fn drain(&mut self) -> impl Iterator<Item = (usize, u64)> + use<> {
+        std::mem::take(&mut self.by_order).into_values()
+    }
+
+    fn finish(&mut self, address: usize, serial: u64, keep: bool) {
+        if self.by_address.get(&address).is_some_and(|&(current, _)| current == serial) {
+            self.remove(address);
+            if keep {
+                self.enqueue(address, serial);
+            }
+        }
     }
 }
 
@@ -3057,19 +3080,21 @@ impl SharedTextureQueue {
 #[test]
 fn shared_texture_queue_removes_destroyed_entries_and_merges_without_duplicates() {
     let mut queue = SharedTextureQueue::new();
-    queue.insert(30);
-    queue.insert(10);
-    queue.insert(30);
+    queue.insert(30, 1);
+    queue.insert(10, 2);
+    queue.insert(30, 1);
     queue.remove(10);
-    queue.insert(20);
-    let snapshot = queue.drain();
-    assert_eq!(snapshot, [30, 20]);
-    queue.insert(40);
-    queue.insert(20);
-    for address in snapshot {
-        queue.insert(address);
-    }
-    assert_eq!(queue.drain(), [40, 20, 30]);
+    queue.insert(20, 3);
+    queue.insert(50, 6);
+    let snapshot: Vec<_> = queue.drain().collect();
+    assert_eq!(snapshot, [(30, 1), (20, 3), (50, 6)]);
+    queue.insert(40, 4);
+    queue.insert(20, 5);
+    queue.remove(30);
+    queue.finish(30, 1, true);
+    queue.finish(20, 3, false);
+    queue.finish(50, 6, true);
+    assert_eq!(queue.drain().collect::<Vec<_>>(), [(40, 4), (20, 5), (50, 6)]);
 }
 
 /// Since the start: host copies in the PC's memory let go to be made again
