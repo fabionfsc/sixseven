@@ -3908,6 +3908,7 @@ mod tests {
             MEM_PRESERVE_PLACEHOLDER, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let _changing = title_memory_remapping();
         // SAFETY: a fresh placeholder, split.
         unsafe {
             let p = VirtualAlloc2(
@@ -3926,6 +3927,7 @@ mod tests {
                     0
                 );
             }
+            title_memory_remapped(p, blocks * BLOCK);
             p
         }
     }
