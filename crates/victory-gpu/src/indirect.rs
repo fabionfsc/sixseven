@@ -33,6 +33,8 @@
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
+use std::sync::{Mutex, OnceLock};
+use windows::Win32::Foundation::E_OUTOFMEMORY;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -242,17 +244,84 @@ unsafe impl Send for Clamp {}
 // SAFETY: as above.
 unsafe impl Sync for Clamp {}
 
-fn clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    CLAMP
-        .get_or_init(|| match make() {
-            Ok(c) => Some(c),
+/// A completed pipeline or a permanent failure. Memory failures leave the
+/// cache open and delay the next creation attempt across recording threads.
+struct ClampCache<T> {
+    result: OnceLock<Option<T>>,
+    retry_at: Mutex<u64>,
+}
+
+impl<T> ClampCache<T> {
+    const fn new() -> Self {
+        Self { result: OnceLock::new(), retry_at: Mutex::new(0) }
+    }
+
+    fn get_or_attempt(
+        &self,
+        now: impl Fn() -> u64,
+        make: impl FnOnce() -> windows::core::Result<T>,
+    ) -> windows::core::Result<Option<&T>> {
+        if let Some(result) = self.result.get() {
+            return Ok(result.as_ref());
+        }
+        let mut retry_at = self.retry_at.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(result) = self.result.get() {
+            return Ok(result.as_ref());
+        }
+        if now() < *retry_at {
+            return Ok(None);
+        }
+        match make() {
+            Ok(clamp) => Ok(self.result.get_or_init(|| Some(clamp)).as_ref()),
             Err(e) => {
-                tracing::warn!(error = %e, "no argument clamp: indirect execution dropped");
-                None
+                if e.code() == E_OUTOFMEMORY {
+                    *retry_at = now().saturating_add(1000);
+                } else {
+                    self.result.get_or_init(|| None);
+                }
+                Err(e)
             }
-        })
-        .as_ref()
+        }
+    }
+}
+
+#[test]
+fn clamp_cache_retries_out_of_memory_after_backoff() {
+    let cache = ClampCache::new();
+    let error = cache.get_or_attempt(|| 100, || Err(E_OUTOFMEMORY.into())).unwrap_err();
+    assert_eq!(error.code(), E_OUTOFMEMORY);
+    assert_eq!(cache.get_or_attempt(|| 1099, || panic!("retried before backoff expired")).unwrap(), None);
+    assert_eq!(cache.get_or_attempt(|| 1100, || Ok(7)).unwrap(), Some(&7));
+    assert_eq!(cache.get_or_attempt(|| 1200, || panic!("rebuilt a cached clamp")).unwrap(), Some(&7));
+}
+
+#[test]
+fn clamp_cache_keeps_non_memory_failure_terminal() {
+    use windows::Win32::Foundation::E_INVALIDARG;
+    let cache = ClampCache::<u32>::new();
+    let error = cache.get_or_attempt(|| 100, || Err(E_INVALIDARG.into())).unwrap_err();
+    assert_eq!(error.code(), E_INVALIDARG);
+    assert_eq!(cache.get_or_attempt(|| 2000, || panic!("retried a permanent failure")).unwrap(), None);
+}
+
+fn cached_clamp(
+    cache: &'static ClampCache<Clamp>,
+    make: impl FnOnce() -> windows::core::Result<Clamp>,
+    unavailable: &str,
+) -> Option<&'static Clamp> {
+    match cache.get_or_attempt(crate::host::coarse_ms, make) {
+        Ok(clamp) => clamp,
+        Err(e) => {
+            crate::residency::allocation_error(&e);
+            tracing::warn!(error = %e, "{unavailable}");
+            None
+        }
+    }
+}
+
+fn clamp() -> Option<&'static Clamp> {
+    static CLAMP: ClampCache<Clamp> = ClampCache::new();
+    cached_clamp(&CLAMP, make, "no argument clamp: indirect execution dropped")
 }
 
 fn make() -> windows::core::Result<Clamp> {
@@ -558,19 +627,12 @@ fn record_clamp_as(
 
 /// The batched clamp's pipeline ([`batch`]).
 fn batch_clamp() -> Option<&'static Clamp> {
-    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
-    CLAMP
-        .get_or_init(|| {
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
-            match made {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    tracing::warn!(error = %e, "no batched argument clamp: records are clamped one at a time");
-                    None
-                }
-            }
-        })
-        .as_ref()
+    static CLAMP: ClampCache<Clamp> = ClampCache::new();
+    cached_clamp(
+        &CLAMP,
+        || make_from(&host().ok_or_else(windows::core::Error::empty)?.device, batch::SOURCE),
+        "no batched argument clamp: records are clamped one at a time",
+    )
 }
 
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
