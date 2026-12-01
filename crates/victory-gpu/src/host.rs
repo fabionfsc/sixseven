@@ -12269,11 +12269,15 @@ impl Host {
         {
             return Some(made);
         }
-        self.shared_buffer_now(size)
+        self.make_shared_buffer(size, true)
     }
 
-    /// [`Host::shared_buffer`], made now.
+    /// A buffer made ahead. A failed preallocation backs off in the worker.
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.make_shared_buffer(size, false)
+    }
+
+    fn make_shared_buffer(&self, size: u64, reclaim: bool) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -12296,34 +12300,33 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
+        let make = || {
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-visible buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
                     &heap,
                     not_resident(),
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
                     &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+                )?;
+                let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+                resident(&self.device, &buffer)?;
+                mapped(&self.device)?;
+                buffer.Map(0, None, Some(&mut data))?;
+                Ok((buffer, data.cast()))
+            }
         };
-        #[cfg(feature = "diagnostics")]
-        if made.is_ok()
-            && let Some(b) = &buffer
-        {
-            crate::book::made(b, || "a shared buffer".into());
-        }
+        let made = if reclaim { allocate_with_reclaim("shared buffer", make) } else { make() };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok((buffer, data)) => {
+                #[cfg(feature = "diagnostics")]
+                crate::book::made(&buffer, || "a shared buffer".into());
+                Some((buffer, data))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
