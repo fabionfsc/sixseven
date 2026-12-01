@@ -1701,6 +1701,26 @@ fn trim_snapshot_pool(urgent: bool) {
     drop(gone);
 }
 
+/// Releases idle CPU snapshots and exact-view buffers that have already retired.
+/// Called before retrying an allocation from threads that may hold other locks.
+pub(crate) fn reclaim_idle_copies() -> u64 {
+    let mut bytes = 0;
+    if let Ok(mut pool) = POOL.try_lock() {
+        bytes += pool.usage().1;
+        let snapshots = pool.trim(0, 0);
+        drop(pool);
+        drop(snapshots);
+    }
+    if let Ok(mut pool) = EXACT.pool.try_lock() {
+        let before = pool.bytes;
+        let buffers = pool.drain_ready();
+        bytes += before - pool.bytes;
+        drop(pool);
+        drop(buffers);
+    }
+    bytes
+}
+
 const NOT_WATCHED: u8 = 2;
 /// Watched, not by the kernel but by the guards, when last asked about.
 const GUARDED: u8 = 3;
