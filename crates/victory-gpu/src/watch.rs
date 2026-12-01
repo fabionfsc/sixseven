@@ -3874,11 +3874,10 @@ mod tests {
     #[test]
     fn kernel_reads_into_guarded_blocks_after_opening() {
         use std::io::{Read, Seek, Write};
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
-        };
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
         // SAFETY: a pagefile section of two blocks, mapped read-write.
-        let view = unsafe {
+        let (section, view) = unsafe {
+            let _changing = title_memory_remapping();
             let section = CreateFileMappingW(
                 -1isize as _,
                 std::ptr::null(),
@@ -3888,10 +3887,13 @@ mod tests {
                 std::ptr::null(),
             );
             assert!(!section.is_null());
-            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize;
+            assert_ne!(view, 0);
+            title_memory_remapped(view, 2 * BLOCK);
+            (section as usize, view)
         };
-        assert_ne!(view, 0);
-        assert!(guard(view, view + 2 * BLOCK).is_some()); // now read-only
+        assert!(guard(view, view + 2 * BLOCK).is_some());
+        assert!(!writable(view), "the view must be read-only before ReadFile");
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(b"from the disk").unwrap();
         // `ReadFile` inside: the kernel writes the view.
@@ -3914,17 +3916,7 @@ mod tests {
             guard(view, view + 2 * BLOCK),
             Some((view / PAGE..view / PAGE + 1).collect())
         );
-        // Before the view goes, as the runtime does: the address may be
-        // another test's the moment it is free.
-        title_memory_unmapping(view, 2 * BLOCK);
-        // SAFETY: our view.
-        unsafe {
-            UnmapViewOfFile(
-                windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: view as *mut _,
-                },
-            )
-        };
+        drop_views(section, &[view], 2 * BLOCK);
     }
 
     /// A placeholder of `blocks` blocks, each its own.
