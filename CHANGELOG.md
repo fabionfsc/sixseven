@@ -2,6 +2,14 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.4
+
+- Run periodic memory sweeps during sustained GPU submissions (`77a8c3`).
+- Reclaim idle textures and buffer copies in response to the DXGI shared memory budget (`8ce963`, `ea480d`).
+- Record shared texture retirement in frame captures and compare it with `bench-report` (`0b23b3`).
+- Bound deferred GPU resource release under memory pressure and release completed resources even when retirements arrive out of order (`1ae094`, `7c0b0d`).
+- Select the executable named in the game manifest and report missing executables (`1c4783`).
+
 ## v0.1.0-preview.3
 
 - Release idle copy buffers and texture heaps before retrying failed D3D12 allocations. Retry shared buffer allocations after reclaiming idle resources (`06fc4f`, `04c644`, `59ace8`).
