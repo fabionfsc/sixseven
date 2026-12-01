@@ -256,37 +256,48 @@ struct Aside {
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
 
-fn mapping_fence_complete(
+fn checked_fence_value(
     completed: u64,
-    target: u64,
     device_status: impl FnOnce() -> windows::core::Result<()>,
-) -> windows::core::Result<bool> {
+) -> windows::core::Result<u64> {
     if completed == u64::MAX {
         device_status()?;
         return Err(DXGI_ERROR_DEVICE_REMOVED.into());
     }
-    Ok(completed >= target)
+    Ok(completed)
+}
+
+fn completed_fence(device: &ID3D12Device, fence: &ID3D12Fence) -> windows::core::Result<u64> {
+    // SAFETY: both queries only read live D3D12 objects.
+    unsafe { checked_fence_value(fence.GetCompletedValue(), || device.GetDeviceRemovedReason()) }
+}
+
+/// The caller owns the event or serializes access to it for this fence.
+fn wait_for_fence(device: &ID3D12Device, fence: &ID3D12Fence, target: u64, event: HANDLE) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::{E_FAIL, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+
+    if completed_fence(device, fence)? >= target {
+        return Ok(());
+    }
+    // SAFETY: a live fence and its serialized event.
+    unsafe { fence.SetEventOnCompletion(target, event)? };
+    while completed_fence(device, fence)? < target {
+        // SAFETY: the caller keeps the event live for the wait.
+        match unsafe { WaitForSingleObject(event, 250) } {
+            WAIT_OBJECT_0 | WAIT_TIMEOUT => {}
+            WAIT_FAILED => return Err(windows::core::Error::from_thread()),
+            _ => return Err(E_FAIL.into()),
+        }
+    }
+    Ok(())
 }
 
 impl Aside {
     fn finish(&mut self, device: &ID3D12Device) -> windows::core::Result<()> {
-        use windows::Win32::Foundation::{E_FAIL, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
-
-        // SAFETY: the queue, fence and event belong to this serialized mapping queue.
-        unsafe {
-            let complete = || mapping_fence_complete(self.fence.GetCompletedValue(), self.value, || device.GetDeviceRemovedReason());
-            if !complete()? {
-                self.queue.Signal(&self.fence, self.value)?;
-                self.fence.SetEventOnCompletion(self.value, self.event)?;
-                while !complete()? {
-                    // Recheck the fence even on a wakeup or when the device stops signalling.
-                    match WaitForSingleObject(self.event, 250) {
-                        WAIT_OBJECT_0 | WAIT_TIMEOUT => {}
-                        WAIT_FAILED => return Err(windows::core::Error::from_thread()),
-                        _ => return Err(E_FAIL.into()),
-                    }
-                }
-            }
+        if completed_fence(device, &self.fence)? < self.value {
+            // SAFETY: the queue and fence belong to this serialized mapping queue.
+            unsafe { self.queue.Signal(&self.fence, self.value)? };
+            wait_for_fence(device, &self.fence, self.value, self.event)?;
         }
         self.pending = false;
         Ok(())
@@ -295,11 +306,10 @@ impl Aside {
 
 #[cfg(test)]
 #[test]
-fn mapping_fence_does_not_treat_device_removal_as_completion() {
-    assert!(!mapping_fence_complete(4, 5, || panic!("device is available")).unwrap());
-    assert!(mapping_fence_complete(5, 5, || panic!("device is available")).unwrap());
-    assert_eq!(mapping_fence_complete(u64::MAX, 5, || Ok(())).unwrap_err().code(), DXGI_ERROR_DEVICE_REMOVED);
-    assert_eq!(mapping_fence_complete(u64::MAX, 5, || Err(DXGI_ERROR_DEVICE_HUNG.into())).unwrap_err().code(), DXGI_ERROR_DEVICE_HUNG);
+fn fence_value_does_not_treat_device_removal_as_completion() {
+    assert_eq!(checked_fence_value(5, || panic!("device is available")).unwrap(), 5);
+    assert_eq!(checked_fence_value(u64::MAX, || Ok(())).unwrap_err().code(), DXGI_ERROR_DEVICE_REMOVED);
+    assert_eq!(checked_fence_value(u64::MAX, || Err(DXGI_ERROR_DEVICE_HUNG.into())).unwrap_err().code(), DXGI_ERROR_DEVICE_HUNG);
 }
 
 /// New memory of the card is mapped into its address space when this
@@ -4578,8 +4588,13 @@ fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                // SAFETY: a plain query.
-                let completed = unsafe { host.fence.GetCompletedValue() };
+                let completed = match completed_fence(&host.device, &host.fence) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        drop(line);
+                        fail(format_args!("relay could not confirm GPU completion ({e})"));
+                    }
+                };
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -4606,14 +4621,8 @@ fn relay_worker() {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
-                // SAFETY: the host's fence and this thread's event.
-                let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
-                    })
-                };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                if let Err(e) = wait_for_fence(&host.device, &host.fence, target, event) {
+                    fail(format_args!("relay could not wait for GPU fence {target} ({e})"));
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -6157,10 +6166,9 @@ impl Host {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
-                    fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    wait_for_fence(&self.device, &fence, sent, event)?;
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -6172,10 +6180,9 @@ impl Host {
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 meanwhile();
-                fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                wait_for_fence(&self.device, &fence, sent, event)?;
                 Ok(after)
             })()
         };
@@ -6477,12 +6484,11 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
-                    self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    let waited = wait_for_fence(&self.device, &self.fence, *submitted, self.event);
                     stood(waiting);
                     working(was_working);
-                    Ok(())
+                    waited
                 })()
             };
             if let Err(e) = ran {
@@ -6853,21 +6859,15 @@ impl Host {
             if flights > 0 {
                 submitting(2, flights);
                 let waiting = std::time::Instant::now();
-                // SAFETY: the fence and event are ours, under the
-                // submission lock; `submitted` is the last value signalled.
-                unsafe {
-                    match self.fence.SetEventOnCompletion(*submitted, self.event) {
-                        Ok(()) => {
-                            working(false);
-                            #[cfg(feature = "diagnostics")]
-                            let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
-                            stood(waiting);
-                            working(true);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
-                    }
-                }
+                let waited = {
+                    working(false);
+                    #[cfg(feature = "diagnostics")]
+                    let _card = crate::timeline::card_wait(Some(*submitted));
+                    let waited = wait_for_fence(&self.device, &self.fence, *submitted, self.event);
+                    stood(waiting);
+                    working(true);
+                    waited
+                };
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -6876,8 +6876,8 @@ impl Host {
                 crate::copystat::card_waited(gpu.as_micros() as u64, || {
                     format!("{flights} submissions sent ahead, settled together")
                 });
-                // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                // SAFETY: a plain query after the fence wait.
+                if let Err(e) = waited.and_then(|()| unsafe { self.device.GetDeviceRemovedReason() }) {
                     let runs: Vec<&HostList> = items
                         .iter()
                         .filter_map(|i| match i {
@@ -6887,7 +6887,7 @@ impl Host {
                         .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
                         .collect();
                     fail(format_args!(
-                        "host GPU device removed after {flights} submissions sent ahead (VICTORY_LATE_WAIT=1) of {} lists{}{}",
+                        "host GPU could not confirm {flights} submissions sent ahead (VICTORY_LATE_WAIT=1) of {} lists ({e}){}{}",
                         runs.len(),
                         self.removal_data(&runs),
                         last_notes(&runs)
@@ -7458,22 +7458,18 @@ impl Host {
                     }
                 }
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                let signalled = self.queue.Signal(&self.fence, *submitted);
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
-                match waited {
-                    Ok(()) => {
-                        working(false);
-                        #[cfg(feature = "diagnostics")]
-                        let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
-                        stood(started);
-                        working(true);
-                    }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                working(false);
+                #[cfg(feature = "diagnostics")]
+                let _card = crate::timeline::card_wait(Some(*submitted));
+                let waited = signalled.and_then(|()| wait_for_fence(&self.device, &self.fence, *submitted, self.event));
+                stood(started);
+                working(true);
+                if let Err(e) = waited {
+                    fail(format_args!("host GPU could not confirm fence {} for {} lists ({e}){}{}",
+                        *submitted, runs.len(), self.removal_data(runs), last_notes(runs)));
                 }
             }
             // With timing on each group is one of `runs` (and the compare
