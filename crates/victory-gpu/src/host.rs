@@ -551,6 +551,8 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    let segments = host().map_or([None; 2], |host| [host.local_video_memory(), host.shared_video_memory()]);
+    crate::residency::refresh_host_buffer_pressure(segments);
     trim_spare_chunks(if urgent { 0 } else { spare_limit() });
     trim_list_uploads(if urgent { 0 } else { list_upload_limit() });
     trim_preludes(if urgent { 0 } else { prelude_limit() });
@@ -558,7 +560,6 @@ fn sweep() {
     if urgent {
         crate::ahead::discard_idle_buffers();
     }
-    let segments = host().map_or([None; 2], |host| [host.local_video_memory(), host.shared_video_memory()]);
     crate::pool::room(segments, urgent);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle(urgent, segments[1]);
@@ -2613,7 +2614,7 @@ const SPARE_PRESSURED: u64 = 16 << 20;
 fn spare_limit() -> u64 {
     if crate::residency::critical_headroom() {
         0
-    } else if crate::residency::pressured() {
+    } else if crate::residency::pressured() || crate::residency::host_buffer_pressured() {
         SPARE_PRESSURED
     } else if keep_freed() && !crate::residency::limited_host_ram() {
         SPARE_KEPT
@@ -3159,7 +3160,7 @@ fn take_list_upload(host: &Host, size: u64, shared: bool) -> Option<ListUpload> 
 fn list_upload_limit() -> u64 {
     if crate::residency::critical_headroom() {
         0
-    } else if crate::residency::pressured() {
+    } else if crate::residency::pressured() || crate::residency::host_buffer_pressured() {
         LIST_UPLOAD_POOL_PRESSURED
     } else {
         LIST_UPLOAD_POOL_LIMIT
@@ -3260,10 +3261,10 @@ fn give_list_uploads(uploads: Vec<ListUpload>) {
     if uploads.is_empty() {
         return;
     }
-    let limit = list_upload_limit();
     let mut dropped = Vec::new();
     {
         let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let limit = list_upload_limit();
         for u in uploads {
             if u.size <= LIST_UPLOAD_MAX_BUCKET
                 && references(&u.buffer) == 1

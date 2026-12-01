@@ -7,6 +7,7 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 pub(crate) const SHARED_PRESSURE_IDLE_MS: u64 = 2_000;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+static HOST_BUFFER_PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -23,6 +24,27 @@ pub(crate) fn available_memory() -> Option<[u64; 2]> {
 pub(crate) fn shared_budget_usage_pct(memory: Option<[u64; 2]>) -> Option<u128> {
     let [budget, used] = memory?;
     (u128::from(used) * 100).checked_div(u128::from(budget))
+}
+
+pub(crate) fn host_buffer_budget(shared: Option<[u64; 2]>, local: impl FnOnce() -> Option<[u64; 2]>) -> Option<[u64; 2]> {
+    match shared {
+        // Unified-memory adapters report a zero non-local segment.
+        Some([0, 0]) => local(),
+        reading => reading,
+    }
+}
+
+fn next_host_buffer_pressure(was: bool, memory: Option<[u64; 2]>) -> bool {
+    shared_budget_usage_pct(memory).map_or(was, |usage| usage >= if was { 75 } else { 85 })
+}
+
+pub(crate) fn refresh_host_buffer_pressure(segments: [Option<[u64; 2]>; 2]) {
+    let memory = host_buffer_budget(segments[1], || segments[0]);
+    HOST_BUFFER_PRESSURED.store(next_host_buffer_pressure(host_buffer_pressured(), memory), Ordering::Relaxed);
+}
+
+pub(crate) fn host_buffer_pressured() -> bool {
+    HOST_BUFFER_PRESSURED.load(Ordering::Relaxed)
 }
 
 pub(crate) fn shared_cache_idle_ms(memory: Option<[u64; 2]>) -> Option<u64> {
@@ -284,6 +306,19 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_buffer_pressure_uses_the_relevant_segment_and_has_hysteresis() {
+        let local = Some([1_000, 950]);
+        let sample = |shared| host_buffer_budget(shared, || local);
+        assert!(next_host_buffer_pressure(false, sample(Some([0, 0]))));
+        assert!(!next_host_buffer_pressure(false, sample(None)));
+        assert!(!next_host_buffer_pressure(false, sample(Some([1_000, 849]))));
+        assert!(next_host_buffer_pressure(false, sample(Some([1_000, 850]))));
+        assert!(next_host_buffer_pressure(true, sample(None)));
+        assert!(next_host_buffer_pressure(true, sample(Some([1_000, 750]))));
+        assert!(!next_host_buffer_pressure(true, sample(Some([1_000, 749]))));
+    }
 
     #[test]
     fn shared_usage_shortens_cache_idle_time_only_with_a_reported_budget() {
