@@ -281,7 +281,7 @@ impl Detached {
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// backing buffers it keeps.
 #[cfg(windows)]
 struct Idle(crate::host::HostList, u64);
 
@@ -303,9 +303,7 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
 /// their preludes and buffers, 12 % of the submitting thread in the opening,
-/// profile cpu-1), and the most upload memory they may keep
-/// between them (a list keeps scratch chunks over a reset only while lists
-/// do not share them, `VICTORY_SCRATCH_POOL=0`).
+/// profile cpu-1), and the most buffer memory they may keep between them.
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
@@ -399,7 +397,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !host.reset_for_recycle() {
             continue;
         }
-        let bytes = host.scratch_kept();
+        let bytes = host.idle_buffer_bytes();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let (max_lists, max_bytes) = idle_budget();
         if idle.0.len() < max_lists && idle.1 <= max_bytes && bytes <= max_bytes - idle.1 {

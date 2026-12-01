@@ -1587,6 +1587,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn idle_list_accounts_for_indirect_buffers_without_upload_chunks() {
+        let Some(host) = host() else { return };
+        let list = host.new_list().unwrap();
+        assert_eq!(list.idle_buffer_bytes(), 0);
+        list.indirect_scratch(128 << 10).unwrap();
+        list.batch_place().unwrap();
+        assert_eq!(list.idle_buffer_bytes(), 192 << 10);
+    }
+
+    #[test]
     fn warp_adapter_accepts_only_software() {
         // This probes DXGI without creating a D3D12 device or running a title.
         // SAFETY: plain DXGI adapter queries.
@@ -1615,6 +1625,7 @@ mod tests {
 /// The batches of clamped records in one scratch buffer
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
+const BATCH_BUFFER_BYTES: u64 = (BATCHES * crate::indirect::batch::JOBS * crate::indirect::batch::SLOT) as u64;
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
@@ -9009,11 +9020,20 @@ impl HostList {
         Some((out_buf, gpu, at, ptr))
     }
 
-    /// The bytes of scratch chunks the list holds now (after a reset:
-    /// none while lists share their chunks).
-    pub(crate) fn scratch_kept(&self) -> u64 {
-        let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        scratch.chunks.iter().map(|c| c.1).sum()
+    /// Backing buffers kept after a reset, counted against the idle pool.
+    pub(crate) fn idle_buffer_bytes(&self) -> u64 {
+        let scratch: u64 = self.scratch.lock().unwrap_or_else(|e| e.into_inner())
+            .chunks.iter().map(|c| c.1).sum();
+        let indirect = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().map_or(0, |(_, bytes)| *bytes);
+        let batches = self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).0.len() as u64;
+        // Each small committed buffer has one 64 KiB allocation.
+        let small_buffers = u64::from(self.budget.get().is_some_and(Option::is_some))
+            + u64::from(self.card_budget.get().is_some_and(Option::is_some));
+        #[cfg(feature = "diagnostics")]
+        let small_buffers = small_buffers + u64::from(self.stamps.get().is_some_and(Option::is_some));
+        scratch + indirect + batches * BATCH_BUFFER_BYTES.next_multiple_of(u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))
+            + small_buffers * u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)
     }
 
     /// The host address of the list's indirect-work budget, zeroed at each
@@ -9168,7 +9188,7 @@ impl HostList {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
+            let size = BATCH_BUFFER_BYTES;
             let made = host()?.uav_buffer(size)?;
             name(&made, || format!("indirect batches {size:#x}"));
             args.0.push(made);
@@ -12462,6 +12482,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
             }
