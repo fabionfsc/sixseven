@@ -61,6 +61,7 @@ fn pack() -> bool {
 const PC_BLOCK: u64 = 16 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
+const EMERGENCY_SPARES: [usize; 2] = [0, 0];
 /// The same while the card has room ([`room`]): 4 GiB of them.
 const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
@@ -73,20 +74,23 @@ static HOST_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Trim empty blocks against the applicable DXGI segment and host pressure.
 /// Called once per second with the local and non-local budgets and usage.
 pub(crate) fn room(segments: [Option<[u64; 2]>; 2], urgent: bool) {
-    let pressure = urgent || crate::residency::pressured();
-    let critical = urgent || crate::residency::critical_memory();
-    let [limit, host_limit] = spare_limits(segments, crate::host::keep_freed(), pressure, critical);
+    let limits = if urgent {
+        EMERGENCY_SPARES
+    } else {
+        spare_limits(segments, crate::host::keep_freed(), crate::residency::pressured(), crate::residency::critical_memory())
+    };
+    let [limit, host_limit] = limits;
     SPARES.store(limit, Ordering::Relaxed);
     HOST_SPARES.store(host_limit, Ordering::Relaxed);
-    trim_idle_blocks(limit, host_limit);
+    trim_idle_blocks(limits);
 }
 
 /// Apply the emergency spare limits before retrying a failed allocation.
 pub(crate) fn reclaim_idle_blocks() -> u64 {
-    trim_idle_blocks(SPARE, 0)
+    trim_idle_blocks(EMERGENCY_SPARES)
 }
 
-fn trim_idle_blocks(local_limit: usize, host_limit: usize) -> u64 {
+fn trim_idle_blocks([local_limit, host_limit]: [usize; 2]) -> u64 {
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
@@ -98,8 +102,7 @@ fn trim_idle_blocks(local_limit: usize, host_limit: usize) -> u64 {
 
 fn spare_limits(segments: [Option<[u64; 2]>; 2], keep: bool, pressure: bool, critical: bool) -> [usize; 2] {
     let [local, shared] = segments;
-    // Unified-memory adapters report zero for the non-local segment.
-    let host_memory = if shared == Some([0, 0]) { local } else { shared };
+    let host_memory = crate::residency::host_buffer_budget(shared, || local);
     let keep = keep && !pressure;
     let host_usage = crate::residency::shared_budget_usage_pct(host_memory).unwrap_or(0);
     let host_limit = if critical || host_usage >= 100 {
@@ -109,7 +112,12 @@ fn spare_limits(segments: [Option<[u64; 2]>; 2], keep: bool, pressure: bool, cri
     } else {
         spares(host_memory, keep)
     };
-    [spares(local, keep), host_limit]
+    let local_limit = if crate::residency::shared_budget_usage_pct(local).is_some_and(|usage| usage >= 100) {
+        0
+    } else {
+        spares(local, keep)
+    };
+    [local_limit, host_limit]
 }
 
 fn spares(memory: Option<[u64; 2]>, keep: bool) -> usize {
@@ -1126,7 +1134,9 @@ mod tests {
         assert_eq!(spare_limits([roomy, full], true, false, false), [SPARE_KEPT, 0]);
         assert_eq!(spare_limits([roomy, None], true, false, false), [SPARE_KEPT, SPARE]);
         assert_eq!(spare_limits([roomy, Some([0, 0])], true, false, false), [SPARE_KEPT, SPARE_KEPT]);
-        assert_eq!(spare_limits([full, Some([0, 0])], true, false, false), [SPARE, 0]);
+        assert_eq!(spare_limits([full, Some([0, 0])], true, false, false), [0, 0]);
+        assert_eq!(spare_limits([full, roomy], true, false, false), [0, SPARE_KEPT]);
+        assert_eq!(spare_limits([None, roomy], true, false, false), [SPARE, SPARE_KEPT]);
         assert_eq!(spare_limits([roomy, roomy], false, false, false), [SPARE, SPARE]);
         assert_eq!(spare_limits([roomy, roomy], true, true, false), [SPARE, 1]);
         assert_eq!(spare_limits([roomy, roomy], true, true, true), [SPARE, 0]);
@@ -1194,6 +1204,23 @@ mod tests {
         pool.give(held, REST);
         assert_eq!(pool.reclaim(2 * REST, 0, true), BLOCK);
         assert_eq!(pool.blocks(), 0);
+    }
+
+    #[test]
+    fn allocation_reclaim_releases_the_last_local_spares() {
+        let mut pool = Pool::new(SPARE, BLOCK);
+        let (resting, _, _) = pool.take(BLOCK, 1, 0, || Some(1)).unwrap();
+        let (live, _, _) = pool.take(BLOCK, 1, 0, || Some(2)).unwrap();
+        pool.give(resting, 0);
+        for i in 0..SPARE {
+            pool.add(i as u32 + 3, 0);
+        }
+        assert_eq!(pool.reclaim(REST - 1, SPARE, true), 0);
+        assert_eq!(pool.reclaim(REST - 1, EMERGENCY_SPARES[0], true), SPARE as u64 * BLOCK);
+        assert_eq!(pool.blocks(), 2);
+        assert_eq!(pool.resting.len(), 1);
+        assert_eq!(pool.reclaim(REST, EMERGENCY_SPARES[0], true), BLOCK);
+        assert!(pool.blocks[live.block].is_some());
     }
 
     #[test]
