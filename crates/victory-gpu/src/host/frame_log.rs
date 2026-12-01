@@ -83,11 +83,15 @@ pub(super) struct ReclaimSample {
     pub(super) shared_texture_bytes: u64,
     pub(super) sweep_us: u64,
     pub(super) fence_wait_us: u64,
+    // Initial OOM with no retry, a successful retry, or a failed retry.
+    pub(super) allocation_oom: [u64; 3],
 }
 
 pub(super) fn timing_start() -> Option<Instant> {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    ENABLED.get_or_init(|| std::env::var_os("VICTORY_BENCH_CSV").is_some()).then(Instant::now)
+    ENABLED
+        .get_or_init(|| std::env::var_os("VICTORY_BENCH_CSV").is_some())
+        .then(Instant::now)
 }
 
 impl FrameLog {
@@ -105,7 +109,7 @@ impl FrameLog {
         let mut file = BufWriter::new(File::create_new(path)?);
         writeln!(
             file,
-            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us"
+            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed"
         )?;
         let memory = MemoryLog::create(path, now)
             .inspect_err(
@@ -140,10 +144,15 @@ impl FrameLog {
             .shared_texture_bytes
             .saturating_sub(self.reclaim.shared_texture_bytes);
         let sweep_us = reclaim.sweep_us.saturating_sub(self.reclaim.sweep_us);
-        let fence_wait_us = reclaim.fence_wait_us.saturating_sub(self.reclaim.fence_wait_us);
+        let fence_wait_us = reclaim
+            .fence_wait_us
+            .saturating_sub(self.reclaim.fence_wait_us);
+        let [no_retry, recovered, retry_failed] = std::array::from_fn(|i| {
+            reclaim.allocation_oom[i].saturating_sub(self.reclaim.allocation_oom[i])
+        });
         writeln!(
             self.file,
-            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes},{sweep_us},{fence_wait_us}",
+            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes},{sweep_us},{fence_wait_us},{no_retry},{recovered},{retry_failed}",
             self.frame,
             drawn.saturating_sub(self.drawn)
         )?;
@@ -154,6 +163,8 @@ impl FrameLog {
         if sample_due
             || completed_sweeps != 0
             || retired_bytes != 0
+            || no_retry != 0
+            || retry_failed != 0
             || self.frame.is_multiple_of(16)
         {
             self.file.flush()?;
@@ -193,6 +204,7 @@ mod tests {
                 shared_texture_bytes: 10,
                 sweep_us: 1000,
                 fence_wait_us: 1000,
+                allocation_oom: [1, 1, 1],
             },
         )
         .unwrap();
@@ -204,6 +216,7 @@ mod tests {
                 shared_texture_bytes: 10,
                 sweep_us: 1000,
                 fence_wait_us: 1100,
+                allocation_oom: [1, 1, 1],
             },
             MemorySample::default,
         )
@@ -216,6 +229,7 @@ mod tests {
                 shared_texture_bytes: 10,
                 sweep_us: 1320,
                 fence_wait_us: 1600,
+                allocation_oom: [1, 2, 1],
             },
             || panic!("sampled before the interval"),
         )
@@ -233,6 +247,7 @@ mod tests {
                 shared_texture_bytes: 73,
                 sweep_us: 1320,
                 fence_wait_us: 1600,
+                allocation_oom: [3, 2, 2],
             },
             || panic!("sampled before the interval"),
         )
@@ -248,10 +263,10 @@ mod tests {
         assert_eq!(
             csv,
             concat!(
-                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us\n",
-                "1,12.000,12.000,4,0,0,0,100\n",
-                "2,27.000,15.000,5,2,0,320,500\n",
-                "3,30.000,3.000,0,0,63,0,0\n"
+                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed\n",
+                "1,12.000,12.000,4,0,0,0,100,0,0,0\n",
+                "2,27.000,15.000,5,2,0,320,500,0,1,0\n",
+                "3,30.000,3.000,0,0,63,0,0,2,0,1\n"
             )
         );
     }
@@ -297,7 +312,10 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].split(',').count(), 19);
         assert!(lines[0].ends_with(",idle_ahead_shared_bytes,idle_ahead_card_bytes"));
-        assert_eq!(lines[1], "1,0.000,10,20,5,,100,0,,,90,0,0,0,0,1,0,131072,65536");
+        assert_eq!(
+            lines[1],
+            "1,0.000,10,20,5,,100,0,,,90,0,0,0,0,1,0,131072,65536"
+        );
         assert_eq!(lines[2].split(',').count(), 19);
         assert!(lines[2].starts_with("3,1000.000,"));
     }

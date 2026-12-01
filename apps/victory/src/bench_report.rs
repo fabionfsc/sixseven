@@ -56,7 +56,20 @@ struct Frame {
     shared_texture_retired_bytes: Option<u64>,
     sweep_us: Option<u64>,
     fence_wait_us: Option<u64>,
+    allocation_oom: [Option<u64>; 3],
 }
+
+const ALLOCATION_OOM_COLUMNS: [(&str, &str); 3] = [
+    ("allocation_oom_no_retry", "Allocation OOMs without retry"),
+    (
+        "allocation_oom_recovered",
+        "Allocation OOM retries recovered",
+    ),
+    (
+        "allocation_oom_retry_failed",
+        "Allocation OOM retries failed",
+    ),
+];
 
 impl Frame {
     fn start_ms(self) -> f64 {
@@ -86,9 +99,14 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
     let retired = csv.column("shared_texture_retired_bytes").ok();
     let sweep = csv.column("memory_sweep_us").ok();
     let fence_wait = csv.column("checked_fence_wait_us").ok();
+    let allocation_oom_columns = ALLOCATION_OOM_COLUMNS.map(|(name, _)| csv.column(name).ok());
     let mut frames = Vec::new();
     for (index, row) in csv.rows.iter().enumerate() {
         let parse = || -> Result<_> {
+            let mut allocation_oom = [None; 3];
+            for (value, column) in allocation_oom.iter_mut().zip(allocation_oom_columns) {
+                *value = column.map(|column| row[column].parse()).transpose()?;
+            }
             Ok(Frame {
                 elapsed_ms: milliseconds(row[elapsed])?,
                 frame_ms: milliseconds(row[duration])?,
@@ -100,6 +118,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
                     .transpose()?,
                 sweep_us: sweep.map(|column| row[column].parse()).transpose()?,
                 fence_wait_us: fence_wait.map(|column| row[column].parse()).transpose()?,
+                allocation_oom,
             })
         };
         let next =
@@ -267,6 +286,7 @@ struct Timing {
     shared_texture_retired_bytes: Option<u64>,
     sweep: Option<TimeSamples>,
     fence_wait: Option<TimeSamples>,
+    allocation_oom: [Option<u64>; 3],
 }
 
 struct FpsLow {
@@ -294,6 +314,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let mut max_frame_with_sweep_ms = None;
     let mut shared_texture_retired_bytes: Option<u64> = None;
     let (mut sweep, mut fence_wait) = (None, None);
+    let mut allocation_oom = [None::<u64>; 3];
     // Both CSV times are rounded to microseconds, so their difference can
     // be one microsecond below the written time of the previous present.
     const START_ROUNDING_MS: f64 = 0.001_001;
@@ -305,6 +326,11 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
         times.push(frame.frame_ms);
         TimeSamples::record(&mut sweep, frame.sweep_us);
         TimeSamples::record(&mut fence_wait, frame.fence_wait_us);
+        for (total, value) in allocation_oom.iter_mut().zip(frame.allocation_oom) {
+            if let Some(value) = value {
+                *total = Some(total.unwrap_or(0).saturating_add(value));
+            }
+        }
         if let Some(bytes) = frame.shared_texture_retired_bytes {
             shared_texture_retired_bytes = Some(
                 shared_texture_retired_bytes
@@ -343,6 +369,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
         shared_texture_retired_bytes,
         sweep,
         fence_wait,
+        allocation_oom,
     })
 }
 
@@ -428,12 +455,19 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         format!("{:.2}", a_timing.slow_100_pct),
         format!("{:.2}", b_timing.slow_100_pct),
     );
-    let sweeps = |timing: &Timing| {
-        timing
-            .urgent_sweeps
-            .map_or_else(|| "—".into(), |count| count.to_string())
-    };
-    row("Urgent memory sweeps", sweeps(&a_timing), sweeps(&b_timing));
+    let optional_count = |value: Option<u64>| value.map_or_else(|| "—".into(), |n| n.to_string());
+    row(
+        "Urgent memory sweeps",
+        optional_count(a_timing.urgent_sweeps),
+        optional_count(b_timing.urgent_sweeps),
+    );
+    for (i, (_, label)) in ALLOCATION_OOM_COLUMNS.iter().enumerate() {
+        row(
+            label,
+            optional_count(a_timing.allocation_oom[i]),
+            optional_count(b_timing.allocation_oom[i]),
+        );
+    }
     let retired_mib = |timing: &Timing| {
         timing
             .shared_texture_retired_bytes
@@ -595,6 +629,7 @@ mod tests {
             shared_texture_retired_bytes: None,
             sweep_us: None,
             fence_wait_us: None,
+            allocation_oom: [None; 3],
         });
         let out = timing(&frames, 90.0, 1010.0).unwrap();
         assert_eq!(
@@ -621,6 +656,7 @@ mod tests {
                     shared_texture_retired_bytes: None,
                     sweep_us: None,
                     fence_wait_us: None,
+                    allocation_oom: [None; 3],
                 }
             })
             .collect();
@@ -717,6 +753,26 @@ mod tests {
         let legacy = parse_frames("elapsed_ms,frame_ms\n100,100\n", path).unwrap();
         let out = timing(&legacy, 0.0, 100.0).unwrap();
         assert_eq!((out.sweep, out.fence_wait), (None, None));
+    }
+
+    #[test]
+    fn timing_totals_allocation_oom_outcomes_in_the_selected_window() {
+        let path = Path::new("frames.csv");
+        let frames = parse_frames(
+            concat!(
+                "elapsed_ms,frame_ms,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed\n",
+                "100,100,5,5,5\n200,100,0,2,1\n300,100,0,1,4\n400,100,5,5,5\n"
+            ),
+            path,
+        ).unwrap();
+        let out = timing(&frames, 100.0, 300.0).unwrap();
+        assert_eq!(out.allocation_oom, [Some(0), Some(3), Some(5)]);
+
+        let legacy = parse_frames("elapsed_ms,frame_ms\n100,100\n", path).unwrap();
+        assert_eq!(
+            timing(&legacy, 0.0, 100.0).unwrap().allocation_oom,
+            [None; 3]
+        );
     }
 
     #[test]

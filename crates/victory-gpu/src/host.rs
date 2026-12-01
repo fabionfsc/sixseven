@@ -1152,6 +1152,7 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
         shared_texture_bytes: crate::resource::SHARED_TEXTURES_RETIRED.load(Ordering::Relaxed),
         sweep_us: SWEEP_US.load(Ordering::Relaxed),
         fence_wait_us: FENCE_WAIT_US.load(Ordering::Relaxed),
+        allocation_oom: ALLOCATION_OOM.each_ref().map(|count| count.load(Ordering::Relaxed)),
     }
 }
 
@@ -3225,48 +3226,75 @@ pub(crate) fn allocate_with_reclaim<T>(
     operation: &str,
     make: impl Fn() -> windows::core::Result<T>,
 ) -> windows::core::Result<T> {
-    retry_allocation(make, |error| reclaim_for_allocation(error, operation))
+    let (result, outcome) = retry_allocation(make, |error| reclaim_for_allocation(error, operation));
+    if let Some(index) = outcome {
+        ALLOCATION_OOM[index as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    result
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllocationOom {
+    NoRetry,
+    Recovered,
+    RetryFailed,
+}
+
+static ALLOCATION_OOM: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 fn retry_allocation<T>(
     make: impl Fn() -> windows::core::Result<T>,
     reclaim: impl FnOnce(&windows::core::Error) -> bool,
-) -> windows::core::Result<T> {
-    match make() {
-        Err(e) if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY && reclaim(&e) => make(),
-        made => made,
+) -> (windows::core::Result<T>, Option<AllocationOom>) {
+    let first = make();
+    if let Err(e) = &first
+        && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+    {
+        if !reclaim(e) {
+            return (first, Some(AllocationOom::NoRetry));
+        }
+        let retry = make();
+        let outcome = if retry.is_ok() { AllocationOom::Recovered } else { AllocationOom::RetryFailed };
+        return (retry, Some(outcome));
     }
+    (first, None)
 }
 
 #[cfg(test)]
 mod allocation_tests {
-    use super::retry_allocation;
+    use super::{AllocationOom, retry_allocation};
     use std::cell::Cell;
     use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
 
     #[test]
     fn only_memory_failures_with_reclaim_get_one_retry() {
-        for (error, freed, expected_calls) in [(E_OUTOFMEMORY, true, 2), (E_OUTOFMEMORY, false, 1), (E_INVALIDARG, true, 1)] {
+        for (error, freed, expected_calls, outcome) in [
+            (E_OUTOFMEMORY, true, 2, Some(AllocationOom::RetryFailed)),
+            (E_OUTOFMEMORY, false, 1, Some(AllocationOom::NoRetry)),
+            (E_INVALIDARG, true, 1, None),
+        ] {
             let calls = Cell::new(0);
             let reclaim_calls = Cell::new(0);
-            let made = retry_allocation::<()>(
+            let (made, got) = retry_allocation::<()>(
                 || { calls.set(calls.get() + 1); Err(error.into()) },
                 |_| { reclaim_calls.set(reclaim_calls.get() + 1); freed },
             );
             assert_eq!(calls.get(), expected_calls);
             assert_eq!(reclaim_calls.get(), u32::from(error == E_OUTOFMEMORY));
             assert_eq!(made.unwrap_err().code(), error);
+            assert_eq!(got, outcome);
         }
     }
 
     #[test]
     fn creation_can_succeed_after_reclaim() {
         let reclaimed = Cell::new(false);
-        let made = retry_allocation(
+        let (made, outcome) = retry_allocation(
             || reclaimed.get().then_some(42).ok_or_else(|| E_OUTOFMEMORY.into()),
             |_| { reclaimed.set(true); true },
         );
         assert_eq!(made.unwrap(), 42);
+        assert_eq!(outcome, Some(AllocationOom::Recovered));
     }
 }
 
@@ -12475,6 +12503,9 @@ impl Host {
                 Some((buffer, data))
             }
             Err(e) => {
+                if !reclaim {
+                    crate::residency::allocation_error(&e);
+                }
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }

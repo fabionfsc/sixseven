@@ -35,6 +35,8 @@ Use **Logs** in the launcher to open `%LOCALAPPDATA%\sixseven\logs`. Enable **Fr
 
 The frame CSV records elapsed time for completed memory sweeps and completed waits on checked D3D12 fence events. Fence time sums the waits across threads, so overlapping waits can exceed the frame interval.
 
+The frame CSV also tracks initial D3D12 out-of-memory errors handled by the allocation-reclaim helper and records whether the operation skipped, recovered on, or failed its retry.
+
 Compare captures of the same route and settings.
 
 ```powershell
