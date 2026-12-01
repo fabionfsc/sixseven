@@ -33,6 +33,8 @@ The script writes `target\sixseven-windows-x64.zip` and an unpacked folder of th
 
 Use **Logs** in the launcher to open `%LOCALAPPDATA%\sixseven\logs`. Enable **Frame timing CSV** to record frame intervals, draw counts and urgent memory sweeps. The companion `-memory.csv` samples RAM, commit, DXGI usage and idle buffers about once a second. The launcher gives the log and both CSVs the same run identifier.
 
+The frame CSV records elapsed time for completed memory sweeps and completed waits on checked D3D12 fence events. Fence time sums the waits across threads, so overlapping waits can exceed the frame interval.
+
 Compare captures of the same route and settings.
 
 ```powershell

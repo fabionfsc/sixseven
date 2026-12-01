@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -80,6 +81,13 @@ pub(super) struct FrameLog {
 pub(super) struct ReclaimSample {
     pub(super) urgent_sweeps: u64,
     pub(super) shared_texture_bytes: u64,
+    pub(super) sweep_us: u64,
+    pub(super) fence_wait_us: u64,
+}
+
+pub(super) fn timing_start() -> Option<Instant> {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    ENABLED.get_or_init(|| std::env::var_os("VICTORY_BENCH_CSV").is_some()).then(Instant::now)
 }
 
 impl FrameLog {
@@ -97,7 +105,7 @@ impl FrameLog {
         let mut file = BufWriter::new(File::create_new(path)?);
         writeln!(
             file,
-            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes"
+            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us"
         )?;
         let memory = MemoryLog::create(path, now)
             .inspect_err(
@@ -131,9 +139,11 @@ impl FrameLog {
         let retired_bytes = reclaim
             .shared_texture_bytes
             .saturating_sub(self.reclaim.shared_texture_bytes);
+        let sweep_us = reclaim.sweep_us.saturating_sub(self.reclaim.sweep_us);
+        let fence_wait_us = reclaim.fence_wait_us.saturating_sub(self.reclaim.fence_wait_us);
         writeln!(
             self.file,
-            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes}",
+            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes},{sweep_us},{fence_wait_us}",
             self.frame,
             drawn.saturating_sub(self.drawn)
         )?;
@@ -181,6 +191,8 @@ mod tests {
             ReclaimSample {
                 urgent_sweeps: 4,
                 shared_texture_bytes: 10,
+                sweep_us: 1000,
+                fence_wait_us: 1000,
             },
         )
         .unwrap();
@@ -190,6 +202,8 @@ mod tests {
             ReclaimSample {
                 urgent_sweeps: 4,
                 shared_texture_bytes: 10,
+                sweep_us: 1000,
+                fence_wait_us: 1100,
             },
             MemorySample::default,
         )
@@ -200,6 +214,8 @@ mod tests {
             ReclaimSample {
                 urgent_sweeps: 6,
                 shared_texture_bytes: 10,
+                sweep_us: 1320,
+                fence_wait_us: 1600,
             },
             || panic!("sampled before the interval"),
         )
@@ -215,6 +231,8 @@ mod tests {
             ReclaimSample {
                 urgent_sweeps: 6,
                 shared_texture_bytes: 73,
+                sweep_us: 1320,
+                fence_wait_us: 1600,
             },
             || panic!("sampled before the interval"),
         )
@@ -229,7 +247,12 @@ mod tests {
         let csv = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             csv,
-            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes\n1,12.000,12.000,4,0,0\n2,27.000,15.000,5,2,0\n3,30.000,3.000,0,0,63\n"
+            concat!(
+                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us\n",
+                "1,12.000,12.000,4,0,0,0,100\n",
+                "2,27.000,15.000,5,2,0,320,500\n",
+                "3,30.000,3.000,0,0,63,0,0\n"
+            )
         );
     }
 

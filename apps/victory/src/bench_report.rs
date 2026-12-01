@@ -54,6 +54,8 @@ struct Frame {
     frame_ms: f64,
     urgent_sweeps: Option<u64>,
     shared_texture_retired_bytes: Option<u64>,
+    sweep_us: Option<u64>,
+    fence_wait_us: Option<u64>,
 }
 
 impl Frame {
@@ -82,6 +84,8 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
     let duration = csv.column("frame_ms")?;
     let urgent = csv.column("urgent_memory_sweeps").ok();
     let retired = csv.column("shared_texture_retired_bytes").ok();
+    let sweep = csv.column("memory_sweep_us").ok();
+    let fence_wait = csv.column("checked_fence_wait_us").ok();
     let mut frames = Vec::new();
     for (index, row) in csv.rows.iter().enumerate() {
         let parse = || -> Result<_> {
@@ -94,6 +98,8 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
                 shared_texture_retired_bytes: retired
                     .map(|column| row[column].parse::<u64>())
                     .transpose()?,
+                sweep_us: sweep.map(|column| row[column].parse()).transpose()?,
+                fence_wait_us: fence_wait.map(|column| row[column].parse()).transpose()?,
             })
         };
         let next =
@@ -229,6 +235,22 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
     Ok(out)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TimeSamples {
+    total_us: u64,
+    peak_us: u64,
+}
+
+impl TimeSamples {
+    fn record(samples: &mut Option<Self>, duration: Option<u64>) {
+        if let Some(us) = duration {
+            let samples = samples.get_or_insert_with(Self::default);
+            samples.total_us = samples.total_us.saturating_add(us);
+            samples.peak_us = samples.peak_us.max(us);
+        }
+    }
+}
+
 struct Timing {
     count: usize,
     p50: f64,
@@ -239,6 +261,8 @@ struct Timing {
     urgent_sweeps: Option<u64>,
     max_frame_with_sweep_ms: Option<f64>,
     shared_texture_retired_bytes: Option<u64>,
+    sweep: Option<TimeSamples>,
+    fence_wait: Option<TimeSamples>,
 }
 
 fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
@@ -246,6 +270,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let mut urgent_sweeps: Option<u64> = None;
     let mut max_frame_with_sweep_ms = None;
     let mut shared_texture_retired_bytes: Option<u64> = None;
+    let (mut sweep, mut fence_wait) = (None, None);
     // Both CSV times are rounded to microseconds, so their difference can
     // be one microsecond below the written time of the previous present.
     const START_ROUNDING_MS: f64 = 0.001_001;
@@ -255,6 +280,8 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
             && frame.start_ms() + START_ROUNDING_MS >= start
     }) {
         times.push(frame.frame_ms);
+        TimeSamples::record(&mut sweep, frame.sweep_us);
+        TimeSamples::record(&mut fence_wait, frame.fence_wait_us);
         if let Some(bytes) = frame.shared_texture_retired_bytes {
             shared_texture_retired_bytes = Some(
                 shared_texture_retired_bytes
@@ -287,6 +314,8 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
         urgent_sweeps,
         max_frame_with_sweep_ms,
         shared_texture_retired_bytes,
+        sweep,
+        fence_wait,
     })
 }
 
@@ -376,6 +405,33 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         slowest_sweep(&a_timing),
         slowest_sweep(&b_timing),
     );
+    let time = |value: Option<TimeSamples>, get: fn(TimeSamples) -> u64| {
+        value.map_or_else(
+            || "—".into(),
+            |sample| format!("{:.3}", get(sample) as f64 / 1000.0),
+        )
+    };
+    for (total_label, peak_label, a, b) in [
+        (
+            "Memory sweep total (ms)",
+            "Memory sweep max/frame (ms)",
+            a_timing.sweep,
+            b_timing.sweep,
+        ),
+        (
+            "Checked fence wait total (ms)",
+            "Checked fence wait max/frame (ms)",
+            a_timing.fence_wait,
+            b_timing.fence_wait,
+        ),
+    ] {
+        row(
+            total_label,
+            time(a, |s| s.total_us),
+            time(b, |s| s.total_us),
+        );
+        row(peak_label, time(a, |s| s.peak_us), time(b, |s| s.peak_us));
+    }
     let a = a_memory.as_ref();
     let b = b_memory.as_ref();
     let count = |m: Option<&Memory>, get: fn(&Memory) -> u64| {
@@ -488,6 +544,8 @@ mod tests {
             frame_ms,
             urgent_sweeps: None,
             shared_texture_retired_bytes: None,
+            sweep_us: None,
+            fence_wait_us: None,
         });
         let out = timing(&frames, 90.0, 1010.0).unwrap();
         assert_eq!(
@@ -535,9 +593,43 @@ mod tests {
         )
         .unwrap();
         let out = timing(&frames, 1000.0, 1200.0).unwrap();
-        assert_eq!((out.count, out.p50, out.p95, out.p99), (3, 60.0, 100.0, 100.0));
+        assert_eq!(
+            (out.count, out.p50, out.p95, out.p99),
+            (3, 60.0, 100.0, 100.0)
+        );
         let out = timing(&frames, 1001.0, 1200.0).unwrap();
         assert_eq!((out.count, out.p50), (2, 60.0));
+    }
+
+    #[test]
+    fn timing_sums_sweep_and_fence_costs_only_in_the_selected_window() {
+        let path = Path::new("frames.csv");
+        let frames = parse_frames(
+            concat!(
+                "elapsed_ms,frame_ms,memory_sweep_us,checked_fence_wait_us\n",
+                "100,100,9999,9999\n200,100,0,1200\n300,100,700,800\n400,100,9999,9999\n"
+            ),
+            path,
+        )
+        .unwrap();
+        let out = timing(&frames, 100.0, 300.0).unwrap();
+        assert_eq!(
+            out.sweep,
+            Some(TimeSamples {
+                total_us: 700,
+                peak_us: 700
+            })
+        );
+        assert_eq!(
+            out.fence_wait,
+            Some(TimeSamples {
+                total_us: 2000,
+                peak_us: 1200
+            })
+        );
+        let legacy = parse_frames("elapsed_ms,frame_ms\n100,100\n", path).unwrap();
+        let out = timing(&legacy, 0.0, 100.0).unwrap();
+        assert_eq!((out.sweep, out.fence_wait), (None, None));
     }
 
     #[test]

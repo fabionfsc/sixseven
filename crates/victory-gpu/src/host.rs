@@ -288,12 +288,17 @@ pub(crate) fn wait_for_fence(
     // SAFETY: a live fence and its serialized event.
     unsafe { fence.SetEventOnCompletion(target, event)? };
     while completed_fence(device, fence)? < target {
+        let began = frame_log::timing_start();
         // SAFETY: the caller keeps the event live for the wait.
-        match unsafe { WaitForSingleObject(event, 250) } {
-            WAIT_OBJECT_0 | WAIT_TIMEOUT => {}
-            WAIT_FAILED => return Err(windows::core::Error::from_thread()),
-            _ => return Err(E_FAIL.into()),
+        let waited = match unsafe { WaitForSingleObject(event, 250) } {
+            WAIT_OBJECT_0 | WAIT_TIMEOUT => Ok(()),
+            WAIT_FAILED => Err(windows::core::Error::from_thread()),
+            _ => Err(E_FAIL.into()),
+        };
+        if let Some(began) = began {
+            FENCE_WAIT_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
+        waited?;
     }
     Ok(())
 }
@@ -530,6 +535,8 @@ fn sweep_enabled() -> bool {
 
 static URGENT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SWEEP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FENCE_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Once a second or after an allocation failure, before a submission starts:
 /// lets go of what nothing
@@ -548,6 +555,7 @@ fn sweep() {
     if !sweep_due(LAST_SWEEP.load(Ordering::Relaxed), now, urgent) {
         return;
     }
+    let began = frame_log::timing_start();
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
@@ -569,6 +577,9 @@ fn sweep() {
         URGENT_SWEEPS.fetch_add(1, Ordering::Relaxed);
     }
     LAST_SWEEP.store(now_ms(), Ordering::Relaxed);
+    if let Some(began) = began {
+        SWEEP_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -1139,6 +1150,8 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
     frame_log::ReclaimSample {
         urgent_sweeps: URGENT_SWEEPS.load(Ordering::Relaxed),
         shared_texture_bytes: crate::resource::SHARED_TEXTURES_RETIRED.load(Ordering::Relaxed),
+        sweep_us: SWEEP_US.load(Ordering::Relaxed),
+        fence_wait_us: FENCE_WAIT_US.load(Ordering::Relaxed),
     }
 }
 
