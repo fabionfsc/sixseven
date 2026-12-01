@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -666,8 +666,9 @@ fn bury(finished: u64) {
     // In that timeline the thread was busy 1.75 s of 2.3 s at a scene's
     // start, and in the first play with it (2026-11-28, a long cutscene) the
     // card stood at its budget with 12,000 textures waiting. So while more
-    // than [`BURY_MOST`] objects wait for it the caller drops its own, as
-    // before. (At the helpers' priority and with a bound of 40,000 the
+    // than [`BURY_MOST`] objects would wait for it the caller drops its own.
+    // Tighten the limit under pressure so completed work frees memory sooner.
+    // (At the helpers' priority and with a bound of 40,000 the
     // caller's stalls were back, three or four of 17 to 25 ms in the same
     // 60 frames, and the frame's threads stood "woken, not running" longer:
     // runs opt5-tl, opt6-w8. The bound is far now, the priority normal.)
@@ -693,10 +694,10 @@ fn bury(finished: u64) {
             .ok()
             .map(|_| Mutex::new(sender))
     });
-    match aside {
-        Some(sender) if BURY_WAITING.load(Ordering::Relaxed) < BURY_MOST => {
-            let n = done.len() as u64;
-            let waiting = BURY_WAITING.fetch_add(n, Ordering::Relaxed) + n;
+    let n = done.len() as u64;
+    let limit = bury_limit(crate::residency::pressured(), crate::residency::critical_headroom());
+    match aside.as_ref().and_then(|sender| reserve_bury(&BURY_WAITING, n, limit).map(|waiting| (sender, waiting))) {
+        Some((sender, waiting)) => {
             BURY_SEEN[0].fetch_max(waiting, Ordering::Relaxed);
             // (The thread gone, which it never is: here.)
             if let Err(back) = sender.lock().unwrap_or_else(|e| e.into_inner()).send(done) {
@@ -712,7 +713,8 @@ fn bury(finished: u64) {
                         times = n,
                         waiting = BURY_WAITING.load(Ordering::Relaxed),
                         most_waiting = BURY_SEEN[0].load(Ordering::Relaxed),
-                        "retired objects dropped by the caller: the thread that drops them is behind (VICTORY_BURY_ASIDE)"
+                        limit,
+                        "retired objects dropped by the caller to limit the deferred queue (VICTORY_BURY_ASIDE)"
                     );
                 }
             }
@@ -723,12 +725,44 @@ fn bury(finished: u64) {
 
 /// Retired objects handed to the thread that drops them and not dropped yet
 /// ([`bury`]); the most there were, and how often the caller dropped its own
-/// because more than [`BURY_MOST`] waited.
+/// because its batch would exceed the current queue limit.
 static BURY_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BURY_SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// Some fifty frames' worth of what a frame retires (some 20,000 slot
 /// references).
 const BURY_MOST: u64 = 1_000_000;
+
+fn bury_limit(pressured: bool, critical: bool) -> u64 {
+    if critical {
+        0
+    } else if pressured {
+        BURY_MOST / 8
+    } else {
+        BURY_MOST
+    }
+}
+
+fn reserve_bury(waiting: &AtomicU64, count: u64, limit: u64) -> Option<u64> {
+    waiting
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
+            queued.checked_add(count).filter(|&total| total <= limit)
+        })
+        .ok()
+        .map(|queued| queued + count)
+}
+
+#[test]
+fn deferred_retirement_admits_only_batches_that_fit() {
+    let waiting = AtomicU64::new(8);
+    assert_eq!(reserve_bury(&waiting, 3, 10), None);
+    assert_eq!(waiting.load(Ordering::Relaxed), 8);
+    assert_eq!(reserve_bury(&waiting, 2, 10), Some(10));
+    waiting.fetch_sub(9, Ordering::Relaxed);
+    assert_eq!(reserve_bury(&waiting, 2, 10), Some(3));
+    assert_eq!(reserve_bury(&waiting, 1, bury_limit(true, true)), None);
+    assert_eq!(bury_limit(true, false), BURY_MOST / 8);
+    assert_eq!(bury_limit(false, false), BURY_MOST);
+}
 
 /// Diagnostics: drops `gone` one by one and counts them by what they are (a
 /// slot's reference, anything else) and by how long each took (under 1 us,
