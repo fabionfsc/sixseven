@@ -3240,7 +3240,10 @@ pub(crate) fn allocate_with_reclaim<T>(
     operation: &str,
     make: impl Fn() -> windows::core::Result<T>,
 ) -> windows::core::Result<T> {
-    let (result, outcome) = retry_allocation(make, |error| reclaim_for_allocation(error, operation));
+    static RECLAIM_GENERATION: AtomicU64 = AtomicU64::new(0);
+    let (result, outcome) = retry_allocation(&RECLAIM_GENERATION, make, |error| {
+        reclaim_for_allocation(error, operation)
+    });
     if let Some(index) = outcome {
         ALLOCATION_OOM[index as usize].fetch_add(1, Ordering::Relaxed);
     }
@@ -3257,16 +3260,21 @@ enum AllocationOom {
 static ALLOCATION_OOM: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 fn retry_allocation<T>(
+    reclaim_generation: &AtomicU64,
     make: impl Fn() -> windows::core::Result<T>,
     reclaim: impl FnOnce(&windows::core::Error) -> bool,
 ) -> (windows::core::Result<T>, Option<AllocationOom>) {
+    let before = reclaim_generation.load(Ordering::Acquire);
     let first = make();
     if let Err(e) = &first
         && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
     {
-        if !reclaim(e) {
+        if reclaim(e) {
+            reclaim_generation.fetch_add(1, Ordering::Release);
+        } else if reclaim_generation.load(Ordering::Acquire) == before {
             return (first, Some(AllocationOom::NoRetry));
         }
+        // A different allocation may have drained the pools during this one.
         let retry = make();
         let outcome = if retry.is_ok() { AllocationOom::Recovered } else { AllocationOom::RetryFailed };
         return (retry, Some(outcome));
@@ -3278,6 +3286,8 @@ fn retry_allocation<T>(
 mod allocation_tests {
     use super::{AllocationOom, retry_allocation};
     use std::cell::Cell;
+    use std::sync::{atomic::AtomicU64, mpsc::channel};
+    use std::time::Duration;
     use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
 
     #[test]
@@ -3290,6 +3300,7 @@ mod allocation_tests {
             let calls = Cell::new(0);
             let reclaim_calls = Cell::new(0);
             let (made, got) = retry_allocation::<()>(
+                &AtomicU64::new(10),
                 || { calls.set(calls.get() + 1); Err(error.into()) },
                 |_| { reclaim_calls.set(reclaim_calls.get() + 1); freed },
             );
@@ -3304,11 +3315,51 @@ mod allocation_tests {
     fn creation_can_succeed_after_reclaim() {
         let reclaimed = Cell::new(false);
         let (made, outcome) = retry_allocation(
+            &AtomicU64::new(0),
             || reclaimed.get().then_some(42).ok_or_else(|| E_OUTOFMEMORY.into()),
             |_| { reclaimed.set(true); true },
         );
         assert_eq!(made.unwrap(), 42);
         assert_eq!(outcome, Some(AllocationOom::Recovered));
+    }
+
+    #[test]
+    fn allocation_can_retry_after_another_thread_drains_the_pools() {
+        let generation = AtomicU64::new(0);
+        let (started, first_attempt) = channel();
+        let (finished, reclaim_finished) = channel();
+        let timeout = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let generation = &generation;
+            let other = scope.spawn(move || {
+                let calls = Cell::new(0);
+                let result = retry_allocation(
+                    generation,
+                    || {
+                        let call = calls.get();
+                        calls.set(call + 1);
+                        if call == 0 {
+                            started.send(()).unwrap();
+                            reclaim_finished.recv_timeout(timeout).unwrap();
+                            Err(E_OUTOFMEMORY.into())
+                        } else {
+                            Ok(42)
+                        }
+                    },
+                    |_| false,
+                );
+                assert_eq!(calls.get(), 2);
+                result
+            });
+            first_attempt.recv_timeout(timeout).unwrap();
+            let (_, outcome) = retry_allocation::<()>(generation, || Err(E_OUTOFMEMORY.into()), |_| true);
+            assert_eq!(outcome, Some(AllocationOom::RetryFailed));
+            finished.send(()).unwrap();
+
+            let (result, outcome) = other.join().unwrap();
+            assert_eq!(result.unwrap(), 42);
+            assert_eq!(outcome, Some(AllocationOom::Recovered));
+        });
     }
 }
 
