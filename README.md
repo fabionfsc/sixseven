@@ -39,7 +39,7 @@ Compare captures of the same route and settings.
 .\sixseven.exe bench-report baseline.csv candidate.csv --from 30 --to 180
 ```
 
-The report compares the time covered by both captures and reads any matching memory CSVs. See the [architecture notes](docs/architecture.md) for the compatibility layer's layout.
+The report compares the time covered by both captures and reads any matching memory CSVs. It shows bytes retired under shared texture pressure alongside actual DXGI usage. See the [architecture notes](docs/architecture.md) for the compatibility layer's layout.
 
 ## Report a problem
 

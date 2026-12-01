@@ -1077,6 +1077,13 @@ fn sample_frame_memory() -> frame_log::MemorySample {
     }
 }
 
+fn sample_frame_reclaim() -> frame_log::ReclaimSample {
+    frame_log::ReclaimSample {
+        urgent_sweeps: URGENT_SWEEPS.load(Ordering::Relaxed),
+        shared_texture_bytes: crate::resource::SHARED_TEXTURES_RETIRED.load(Ordering::Relaxed),
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn frame_memory_sample_reads_windows_process_and_commit_counters() {
@@ -11259,7 +11266,7 @@ impl Meter {
             last: now,
             intervals: Vec::with_capacity(512),
             caption: None,
-            frame_log: frame_log::FrameLog::open(now, drawn, URGENT_SWEEPS.load(Ordering::Relaxed)),
+            frame_log: frame_log::FrameLog::open(now, drawn, sample_frame_reclaim()),
         }
     }
 
@@ -11282,7 +11289,7 @@ impl Meter {
         }
         let now = std::time::Instant::now();
         if let Some(log) = &mut self.frame_log
-            && let Err(error) = log.present(now, crate::draw::drawn(), URGENT_SWEEPS.load(Ordering::Relaxed), sample_frame_memory)
+            && let Err(error) = log.present(now, crate::draw::drawn(), sample_frame_reclaim(), sample_frame_memory)
         {
             tracing::warn!(%error, "stopped writing frame CSV");
             self.frame_log = None;

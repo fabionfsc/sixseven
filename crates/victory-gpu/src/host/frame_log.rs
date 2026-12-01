@@ -68,25 +68,34 @@ pub(super) struct FrameLog {
     start: Instant,
     last: Instant,
     drawn: u64,
-    urgent_sweeps: u64,
+    reclaim: ReclaimSample,
     frame: u64,
     memory: Option<MemoryLog>,
 }
 
+#[derive(Default)]
+pub(super) struct ReclaimSample {
+    pub(super) urgent_sweeps: u64,
+    pub(super) shared_texture_bytes: u64,
+}
+
 impl FrameLog {
-    pub(super) fn open(now: Instant, drawn: u64, urgent_sweeps: u64) -> Option<Self> {
+    pub(super) fn open(now: Instant, drawn: u64, reclaim: ReclaimSample) -> Option<Self> {
         let path = std::env::var_os("VICTORY_BENCH_CSV")?;
         let path = Path::new(&path);
-        Self::create(path, now, drawn, urgent_sweeps)
+        Self::create(path, now, drawn, reclaim)
             .inspect_err(|error| {
                 tracing::warn!(path = %path.display(), %error, "cannot create frame CSV");
             })
             .ok()
     }
 
-    fn create(path: &Path, now: Instant, drawn: u64, urgent_sweeps: u64) -> io::Result<Self> {
+    fn create(path: &Path, now: Instant, drawn: u64, reclaim: ReclaimSample) -> io::Result<Self> {
         let mut file = BufWriter::new(File::create_new(path)?);
-        writeln!(file, "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps")?;
+        writeln!(
+            file,
+            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes"
+        )?;
         let memory = MemoryLog::create(path, now)
             .inspect_err(
                 |error| tracing::warn!(%error, "cannot create memory CSV next to frame CSV"),
@@ -97,7 +106,7 @@ impl FrameLog {
             start: now,
             last: now,
             drawn,
-            urgent_sweeps,
+            reclaim,
             frame: 0,
             memory,
         })
@@ -107,16 +116,21 @@ impl FrameLog {
         &mut self,
         now: Instant,
         drawn: u64,
-        urgent_sweeps: u64,
+        reclaim: ReclaimSample,
         memory_sample: impl FnOnce() -> MemorySample,
     ) -> io::Result<()> {
         self.frame += 1;
         let elapsed = now.duration_since(self.start).as_secs_f64() * 1000.0;
         let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
-        let completed_sweeps = urgent_sweeps.saturating_sub(self.urgent_sweeps);
+        let completed_sweeps = reclaim
+            .urgent_sweeps
+            .saturating_sub(self.reclaim.urgent_sweeps);
+        let retired_bytes = reclaim
+            .shared_texture_bytes
+            .saturating_sub(self.reclaim.shared_texture_bytes);
         writeln!(
             self.file,
-            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps}",
+            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes}",
             self.frame,
             drawn.saturating_sub(self.drawn)
         )?;
@@ -124,7 +138,11 @@ impl FrameLog {
             .memory
             .as_ref()
             .is_some_and(|memory| now >= memory.next_sample);
-        if sample_due || completed_sweeps != 0 || self.frame.is_multiple_of(16) {
+        if sample_due
+            || completed_sweeps != 0
+            || retired_bytes != 0
+            || self.frame.is_multiple_of(16)
+        {
             self.file.flush()?;
         }
         if let Some(memory) = &mut self.memory
@@ -138,7 +156,7 @@ impl FrameLog {
         }
         self.last = now;
         self.drawn = drawn;
-        self.urgent_sweeps = urgent_sweeps;
+        self.reclaim = reclaim;
         Ok(())
     }
 }
@@ -153,29 +171,62 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frames.csv");
         let start = Instant::now();
-        let mut log = FrameLog::create(&path, start, 10, 4).unwrap();
+        let mut log = FrameLog::create(
+            &path,
+            start,
+            10,
+            ReclaimSample {
+                urgent_sweeps: 4,
+                shared_texture_bytes: 10,
+            },
+        )
+        .unwrap();
         log.present(
             start + Duration::from_millis(12),
             14,
-            4,
+            ReclaimSample {
+                urgent_sweeps: 4,
+                shared_texture_bytes: 10,
+            },
             MemorySample::default,
         )
         .unwrap();
-        log.present(start + Duration::from_millis(27), 19, 6, || {
-            panic!("sampled before the interval")
-        })
+        log.present(
+            start + Duration::from_millis(27),
+            19,
+            ReclaimSample {
+                urgent_sweeps: 6,
+                shared_texture_bytes: 10,
+            },
+            || panic!("sampled before the interval"),
+        )
         .unwrap();
         assert!(
             std::fs::read_to_string(&path)
                 .unwrap()
-                .contains("2,27.000,15.000,5,2")
+                .contains("2,27.000,15.000,5,2,0")
+        );
+        log.present(
+            start + Duration::from_millis(30),
+            19,
+            ReclaimSample {
+                urgent_sweeps: 6,
+                shared_texture_bytes: 73,
+            },
+            || panic!("sampled before the interval"),
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("3,30.000,3.000,0,0,63")
         );
         drop(log);
-        assert!(FrameLog::create(&path, start, 10, 0).is_err());
+        assert!(FrameLog::create(&path, start, 10, ReclaimSample::default()).is_err());
         let csv = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             csv,
-            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps\n1,12.000,12.000,4,0\n2,27.000,15.000,5,2\n"
+            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes\n1,12.000,12.000,4,0,0\n2,27.000,15.000,5,2,0\n3,30.000,3.000,0,0,63\n"
         );
     }
 
@@ -184,8 +235,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frames.csv");
         let start = Instant::now();
-        let mut log = FrameLog::create(&path, start, 0, 0).unwrap();
-        log.present(start, 0, 0, || MemorySample {
+        let mut log = FrameLog::create(&path, start, 0, ReclaimSample::default()).unwrap();
+        log.present(start, 0, ReclaimSample::default(), || MemorySample {
             ram_and_commit: Some([10, 20]),
             process_memory: [Some(5), None],
             video_memory: [Some(100), Some(0), None, None, Some(90)],
@@ -199,12 +250,20 @@ mod tests {
                 .unwrap()
                 .contains("1,0.000,0.000,0")
         );
-        log.present(start + Duration::from_millis(999), 0, 0, || {
-            panic!("sampled early")
-        })
+        log.present(
+            start + Duration::from_millis(999),
+            0,
+            ReclaimSample::default(),
+            || panic!("sampled early"),
+        )
         .unwrap();
-        log.present(start + Duration::from_secs(1), 0, 0, MemorySample::default)
-            .unwrap();
+        log.present(
+            start + Duration::from_secs(1),
+            0,
+            ReclaimSample::default(),
+            MemorySample::default,
+        )
+        .unwrap();
         drop(log);
         let text = std::fs::read_to_string(dir.path().join("frames-memory.csv")).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
@@ -222,9 +281,11 @@ mod tests {
         let memory = dir.path().join("frames-memory.csv");
         std::fs::write(&memory, "prior").unwrap();
         let start = Instant::now();
-        let mut log = FrameLog::create(&path, start, 0, 0).unwrap();
-        log.present(start, 0, 0, || panic!("memory output was unavailable"))
-            .unwrap();
+        let mut log = FrameLog::create(&path, start, 0, ReclaimSample::default()).unwrap();
+        log.present(start, 0, ReclaimSample::default(), || {
+            panic!("memory output was unavailable")
+        })
+        .unwrap();
         drop(log);
         assert_eq!(std::fs::read_to_string(memory).unwrap(), "prior");
         assert!(

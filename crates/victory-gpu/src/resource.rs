@@ -2630,6 +2630,7 @@ fn trim_shared_textures(
     // Back with those added meanwhile.
     IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).extend(list);
     if went > 0 && pressure != 0 {
+        SHARED_TEXTURES_RETIRED.fetch_add(bytes, Relaxed);
         tracing::info!(went, mib = bytes >> 20, "released idle textures under DXGI shared memory pressure");
     } else if went > 0 {
         let n = IN_PC_BACK[0].fetch_add(went, Relaxed) + went;
@@ -2644,6 +2645,11 @@ fn trim_shared_textures(
         }
     }
 }
+
+/// Texture bytes retired by shared memory pressure since startup.
+#[cfg(windows)]
+pub(crate) static SHARED_TEXTURES_RETIRED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(any(windows, test))]
 fn shared_reclaim_budget(memory: Option<[u64; 2]>) -> u64 {
