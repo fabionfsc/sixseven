@@ -1485,6 +1485,45 @@ namespace SixSeven
         public void Refill() { panel.Fill(); Count(); }
     }
 
+    sealed class PreparationProcess
+    {
+        readonly object gate = new object();
+        volatile bool cancelled;
+        bool skipWarm;
+        Process current;
+
+        public bool Cancelled { get { return cancelled; } }
+
+        public bool Start(Process process, bool warming)
+        {
+            lock (gate)
+            {
+                if (cancelled || (warming && skipWarm)) return false;
+                if (!process.Start()) return false;
+                current = process;
+                return true;
+            }
+        }
+
+        public void Finished()
+        {
+            lock (gate) { current = null; }
+        }
+
+        public void Stop(bool cancel)
+        {
+            lock (gate)
+            {
+                if (cancel) cancelled = true;
+                else skipWarm = true;
+                if (current == null) return;
+                try { current.Kill(); }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
+        }
+    }
+
     class MainForm : ScaledForm
     {
         readonly Store store = Store.Load();
@@ -1498,8 +1537,7 @@ namespace SixSeven
         LoadingForm loading;
         MenuForm menu;
         Process game;          // the running title
-        Process tool;          // a preparing tool
-        volatile bool cancelled;
+        PreparationProcess preparation;
         StreamWriter log;
         string logPath = "";
         IntPtr window = IntPtr.Zero;
@@ -1803,10 +1841,10 @@ namespace SixSeven
             Dictionary<string, string> env = Settings.Environment_(store, card);
             env["VICTORY_GAME_DIR"] = Path.GetDirectoryName(exe);
             string console = Settings.SeriesS(store) ? "series-s" : "series-x";
-            cancelled = false;
+            preparation = new PreparationProcess();
             loading = new LoadingForm();
-            loading.Skipped += delegate { EndProcess(tool); };
-            loading.Cancelled += delegate { cancelled = true; EndProcess(tool); EndProcess(game); };
+            loading.Skipped += delegate { preparation.Stop(cancel: false); };
+            loading.Cancelled += delegate { preparation.Stop(cancel: true); EndProcess(game); };
             loading.Show();
             Hide();
             Thread t = new Thread(delegate() { Prepare(exe, console, env, fetchD3d12); });
@@ -1835,7 +1873,7 @@ namespace SixSeven
                 {
                     Stage("Fetching Microsoft's Direct3D 12 runtime", "Windows 10 needs it: about 20 MB from nuget.org, once.", -1, 0);
                     int got = RunTool("get-d3d12", env, Path.Combine(Store.LogDir, "get-d3d12.log"), delegate(string line) { });
-                    if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
+                    if (preparation.Cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
                     if (got != 0 || D3d12Check.Missing(here)) { Ui(delegate { BackToLauncher("Microsoft's Direct3D 12 runtime could not be fetched (see get-d3d12.log under Logs)."); }); return; }
                 }
                 Dictionary<string, string> toolEnv = new Dictionary<string, string>(env, StringComparer.OrdinalIgnoreCase);
@@ -1868,7 +1906,7 @@ namespace SixSeven
                         last = int.Parse(m.Groups[1].Value);
                         Stage("Translating the title's shaders", string.Format("{0:N0} shaders done, {1:0} s. Once per version of SixSeven and set of switches.", last, (DateTime.Now - began).TotalSeconds), last, total);
                     });
-                    if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
+                    if (preparation.Cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
                     if (code != 0) { Ui(delegate { BackToLauncher("The shaders could not be translated (see prepare.log under Logs). Is the game folder right?"); }); return; }
                     File.WriteAllText(stampFile, stamp);
                     if (last > 0) { int t = last; Ui(delegate { store.Set("shader_total", t.ToString()); store.Save(); }); }
@@ -1889,9 +1927,9 @@ namespace SixSeven
                     string rest = left >= 90 ? string.Format("about {0:0} minutes left", left / 60) : string.Format("about {0:0} s left", left);
                     string slow = left >= 600 ? " The graphics driver is compiling them anew (after an update, or the first time from this folder). Skip starts the game now; they are then compiled as scenes need them, with a slow picture at first." : "";
                     Stage("Compiling pipelines", string.Format("{0:N0} of {1:N0}, {2}.", done, all, rest) + slow, done, all);
-                });
+                }, warming: true);
                 Ui(delegate { if (loading != null) loading.CanSkip(false); });
-                if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
+                if (preparation.Cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
                 if (prepareOnly)
                 {
                     Ui(delegate { if (loading != null) { loading.Close(); loading = null; } Application.Exit(); });
@@ -1925,7 +1963,7 @@ namespace SixSeven
             return i;
         }
 
-        int RunTool(string arguments, Dictionary<string, string> env, string logFile, Action<string> line)
+        int RunTool(string arguments, Dictionary<string, string> env, string logFile, Action<string> line, bool warming = false)
         {
             object gate = new object();
             using (StreamWriter w = new StreamWriter(logFile, true, new UTF8Encoding(false)))
@@ -1942,12 +1980,14 @@ namespace SixSeven
                 p.OutputDataReceived += on;
                 p.ErrorDataReceived += on;
                 lock (gate) { w.WriteLine("> " + Path.GetFileName(p.StartInfo.FileName) + " " + arguments); }
-                p.Start();
-                tool = p;
-                p.BeginOutputReadLine(); p.BeginErrorReadLine();
-                p.WaitForExit();
-                tool = null;
-                return p.ExitCode;
+                if (!preparation.Start(p, warming)) return -1;
+                try
+                {
+                    p.BeginOutputReadLine(); p.BeginErrorReadLine();
+                    p.WaitForExit();
+                    return p.ExitCode;
+                }
+                finally { preparation.Finished(); }
             }
         }
 
@@ -1967,7 +2007,7 @@ namespace SixSeven
 
         void Start(string exe, string console, Dictionary<string, string> env)
         {
-            if (cancelled) { BackToLauncher("Cancelled."); return; }
+            if (preparation.Cancelled) { BackToLauncher("Cancelled."); return; }
             try
             {
                 // The last 8 logs are kept.

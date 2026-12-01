@@ -1,10 +1,11 @@
 # Builds the launcher (launcher\Launcher.cs) into target\launcher\sixlauncher.exe with the C# compiler of the
 # .NET Framework that Windows 10 and 11 have; nothing to install.
 #   .\scripts\build-launcher.ps1
+#   .\scripts\build-launcher.ps1 -Test       runs the launcher preparation tests
 #   .\scripts\build-launcher.ps1 -Package     also builds victory.exe (profile dist: one optimized unit, x86-64-v3; without this PC's paths in it)
 #                                             and puts both, a README.txt and the licence into
 #                                             target\sixseven-windows-x64 and its .zip
-param([switch]$Package)
+param([switch]$Package, [switch]$Test)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -15,6 +16,13 @@ $exe = Join-Path $out 'sixlauncher.exe'
 & $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Xml.dll (Join-Path $repo 'launcher\Launcher.cs')
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"
+if ($Test) {
+    $testExe = Join-Path $out 'launcher-tests.exe'
+    & $csc -nologo -target:exe -platform:x64 -optimize+ "-out:$testExe" -main:SixSeven.PreparationProcessTests -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Xml.dll (Join-Path $repo 'launcher\Launcher.cs') (Join-Path $repo 'launcher\PreparationProcessTests.cs')
+    if ($LASTEXITCODE -ne 0) { throw 'the launcher tests did not compile' }
+    & $testExe
+    if ($LASTEXITCODE -ne 0) { throw 'the launcher tests failed' }
+}
 if ($Package) {
     # The layer, built here so that no path of this PC is left in the program (the compiler writes source paths
     # into it for its error messages): into a target folder of its own, so the usual one keeps its build.

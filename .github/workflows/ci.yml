@@ -21,9 +21,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-      - name: Build launcher
+      - name: Build and test launcher
         shell: powershell
-        run: .\scripts\build-launcher.ps1
+        run: .\scripts\build-launcher.ps1 -Test
       - name: Test Agility SDK installer
         shell: powershell
         run: .\scripts\test-get-d3d12.ps1
