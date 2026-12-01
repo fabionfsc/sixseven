@@ -6672,6 +6672,23 @@ impl ExactStore {
         }
     }
 
+    fn take_idle(&self, now_frame: u64, minimum: usize) -> (Vec<Arc<Shadow>>, usize) {
+        let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+        if map.len() < minimum {
+            return (Vec::new(), map.len());
+        }
+        let keys: Vec<_> = map
+            .iter()
+            .filter_map(|(&key, (shadow, last_frame))| {
+                let idle = now_frame >= last_frame.load(Ordering::Relaxed).saturating_add(EXACT_IDLE_FRAMES);
+                (idle && Arc::strong_count(shadow) == 1 && crate::host::references(&shadow.buffer) == 1).then_some(key)
+            })
+            .collect();
+        let removed = keys.into_iter().filter_map(|key| map.remove(&key).map(|(shadow, _)| shadow)).collect();
+        self.count.store(map.len(), Ordering::Relaxed);
+        (removed, map.len())
+    }
+
     /// Evicts idle, unreferenced entries from `map` (at most one thread at a
     /// time, throttled by `next_prune`), sampling the GPU retirement watermark
     /// after removal so submissions begun before eviction are covered, then
@@ -6694,35 +6711,9 @@ impl ExactStore {
             return;
         }
         let _guard = PruneGuard(&self.pruning);
-        let dead: Vec<Arc<Shadow>> = {
-            let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
-            if map.len() < policy.many {
-                self.count.store(map.len(), Ordering::Relaxed);
-                return;
-            }
-            let keys: Vec<(u64, u64)> = map
-                .iter()
-                .filter_map(|(&key, (shadow, last_frame))| {
-                    let idle = now_frame
-                        >= last_frame.load(Ordering::Relaxed).saturating_add(EXACT_IDLE_FRAMES);
-                    (idle
-                        && Arc::strong_count(shadow) == 1
-                        && crate::host::references(&shadow.buffer) == 1)
-                        .then_some(key)
-                })
-                .collect();
-            let mut removed = Vec::with_capacity(keys.len());
-            for key in keys {
-                if let Some((shadow, _)) = map.remove(&key) {
-                    removed.push(shadow);
-                }
-            }
-            let remaining = map.len();
-            self.count.store(remaining, Ordering::Relaxed);
-            let step = (remaining as u64 / 2).max(policy.many as u64);
-            self.next_prune.store(now_tick.saturating_add(step), Ordering::Relaxed);
-            removed
-        };
+        let (dead, remaining) = self.take_idle(now_frame, policy.many);
+        let step = (remaining as u64 / 2).max(policy.many as u64);
+        self.next_prune.store(now_tick.saturating_add(step), Ordering::Relaxed);
         if dead.is_empty() {
             return;
         }
@@ -6872,9 +6863,15 @@ impl ExactStore {
         Some(out)
     }
 
-    /// Graduates retired entries and, under host memory pressure, drops ready
-    /// pooled buffers outside the lock to return RAM to the OS.
+    /// Graduates retired entries. Under host memory pressure, also retires
+    /// idle cached views and drops ready pooled buffers outside the locks.
     fn trim(&self, now_frame: u64, finished_sub: u64, pressured: bool) {
+        if pressured && self.count.load(Ordering::Relaxed) != 0 {
+            let (idle, _) = self.take_idle(now_frame, 0);
+            for shadow in idle {
+                crate::host::retire(shadow);
+            }
+        }
         let drained = {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             pool.graduate(now_frame, finished_sub);
@@ -7308,6 +7305,34 @@ mod exact_tests {
         };
         let s = store.get_or_create(0x20_0000, 128, 1, disabled, || 0, || 0).unwrap();
         assert_eq!(s.width(), 256, "pool_limit=0 must not round small views up to 64 KiB");
+    }
+
+    #[test]
+    fn pressure_sweep_evicts_idle_exact_views_without_new_misses() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let store = ExactStore::new();
+        let policy = ExactPolicy { many: 64, pool_limit: 4 * EXACT_MIN_ALLOC, count_global: false };
+        let make = |address, frame| store.get_or_create(address, 256, frame, policy, || 0, || 0).unwrap();
+        let idle = make(0x10_0000, 1);
+        let held = make(0x20_0000, 1);
+        let descriptor = make(0x30_0000, 1).buffer.clone();
+        let now = 1 + EXACT_IDLE_FRAMES;
+        drop(idle);
+        drop(make(0x40_0000, now));
+
+        store.trim(now, 0, false);
+        assert_eq!(store.snapshot(), (4, 0, 0));
+        store.trim(now, 0, true);
+        let map = store.map.read().unwrap();
+        assert!(!map.contains_key(&(0x10_0000, 256)));
+        assert!(map.contains_key(&(0x20_0000, 256)));
+        assert!(map.contains_key(&(0x30_0000, 256)));
+        assert!(map.contains_key(&(0x40_0000, 256)));
+        drop(map);
+        assert_eq!(store.snapshot(), (3, 0, 0));
+        drop((held, descriptor));
     }
 
     #[test]
