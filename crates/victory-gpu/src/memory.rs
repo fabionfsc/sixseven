@@ -173,9 +173,6 @@ struct Memory {
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
     faulted: usize,
-    /// Per host view heap (by address): the first slot of its run, and how
-    /// many copies have their view there.
-    heaps: HashMap<usize, (u32, u32)>,
     /// The frame the faults were last read in.
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
@@ -225,6 +222,29 @@ static MEMORY: Mutex<MemoryState> = Mutex::new(MemoryState {
 struct AllocationRetry {
     at: u64,
     failures: u64,
+}
+
+/// The base slot and number of populated views of one live host heap.
+#[derive(Default)]
+pub(crate) struct AddressMirrorSlots(Option<(u32, usize)>);
+
+impl AddressMirrorSlots {
+    fn sync(
+        &mut self,
+        copies: usize,
+        initialize: impl FnOnce() -> Option<u32>,
+        mut write: impl FnMut(usize, u32),
+    ) -> Option<u32> {
+        let (base, made) = match self.0 {
+            Some(run) => run,
+            None => (initialize()?, 0),
+        };
+        for n in made..copies {
+            write(n, base + 1 + n as u32);
+        }
+        self.0 = Some((base, copies));
+        Some(base)
+    }
 }
 
 impl AllocationRetry {
@@ -281,7 +301,6 @@ impl Memory {
             free: Vec::new(),
             open: Default::default(),
             faulted: 0,
-            heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
             stats: Stats::default(),
@@ -1082,24 +1101,26 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
-    let key = std::ptr::from_ref(heap) as usize;
-    let (base, made) = match m.heaps.get(&key) {
-        Some(&run) => run,
-        None => {
-            // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
-            // Every slot of the run: a number shows no view of another kind.
-            for n in 0..=COPIES {
-                heap.null_raw_uav_at(base + n);
-            }
-            (base, 0)
-        }
+    let base = {
+        let mut slots = heap.address_mirror_slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.sync(
+            m.copies.len(),
+            || {
+                // Held for the heap's life: not given back with a list's slots.
+                let base = heap.dynamic(COPIES + 1)?;
+                // Every slot of the run: a number shows no view of another kind.
+                for n in 0..=COPIES {
+                    heap.null_raw_uav_at(base + n);
+                }
+                Some(base)
+            },
+            |n, slot| {
+                let shadow = &m.copies[n];
+                let (_, len) = shadow.span();
+                heap.raw_uav_at(slot, &shadow.buffer, 0, len);
+            },
+        )?
     };
-    for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
-        let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
-    }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which
@@ -1333,6 +1354,28 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_mirror_slots_start_fresh_when_heap_storage_is_reused() {
+        let mut slots = Box::<AddressMirrorSlots>::default();
+        let address = std::ptr::from_ref(slots.as_ref());
+        let mut writes = Vec::new();
+        assert_eq!(slots.sync(2, || None, |_, _| panic!("no slot run")), None);
+        assert_eq!(slots.sync(2, || Some(40), |n, slot| writes.push((n, slot))), Some(40));
+        assert_eq!(writes, [(0, 41), (1, 42)]);
+        writes.clear();
+        assert_eq!(
+            slots.sync(3, || panic!("the run is already reserved"), |n, slot| writes.push((n, slot))),
+            Some(40)
+        );
+        assert_eq!(writes, [(2, 43)]);
+
+        *slots = AddressMirrorSlots::default();
+        assert_eq!(std::ptr::from_ref(slots.as_ref()), address);
+        writes.clear();
+        assert_eq!(slots.sync(3, || Some(80), |n, slot| writes.push((n, slot))), Some(80));
+        assert_eq!(writes, [(0, 81), (1, 82), (2, 83)]);
+    }
 
     #[test]
     fn mirror_allocation_retries_after_a_delay_even_within_the_same_frame() {
