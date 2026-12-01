@@ -82,6 +82,7 @@ pub(super) struct ReclaimSample {
     pub(super) urgent_sweeps: u64,
     pub(super) shared_texture_bytes: u64,
     pub(super) sweep_us: u64,
+    pub(super) sweep_settle_us: u64,
     pub(super) fence_wait_us: u64,
     // No retry, local success/failure, then concurrent success/failure.
     pub(super) allocation_oom: [u64; 5],
@@ -113,7 +114,7 @@ impl FrameLog {
         let mut file = BufWriter::new(File::create_new(path)?);
         writeln!(
             file,
-            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed"
+            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us"
         )?;
         let memory = MemoryLog::create(path, now)
             .inspect_err(
@@ -148,6 +149,9 @@ impl FrameLog {
             .shared_texture_bytes
             .saturating_sub(self.reclaim.shared_texture_bytes);
         let sweep_us = reclaim.sweep_us.saturating_sub(self.reclaim.sweep_us);
+        let sweep_settle_us = reclaim
+            .sweep_settle_us
+            .saturating_sub(self.reclaim.sweep_settle_us);
         let fence_wait_us = reclaim
             .fence_wait_us
             .saturating_sub(self.reclaim.fence_wait_us);
@@ -170,7 +174,7 @@ impl FrameLog {
             .saturating_sub(self.reclaim.oom_copy_pool_bytes);
         writeln!(
             self.file,
-            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes},{sweep_us},{fence_wait_us},{no_retry},{recovered},{retry_failed},{sweep_idle_bytes},{oom_idle_bytes},{sweep_copy_bytes},{oom_copy_bytes},{concurrent_recovered},{concurrent_failed}",
+            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes},{sweep_us},{fence_wait_us},{no_retry},{recovered},{retry_failed},{sweep_idle_bytes},{oom_idle_bytes},{sweep_copy_bytes},{oom_copy_bytes},{concurrent_recovered},{concurrent_failed},{sweep_settle_us}",
             self.frame,
             drawn.saturating_sub(self.drawn)
         )?;
@@ -222,6 +226,7 @@ mod tests {
                 shared_texture_bytes: 10,
                 sweep_us: 1000,
                 fence_wait_us: 1000,
+                sweep_settle_us: 100,
                 allocation_oom: [1, 1, 1, 5, 7],
                 sweep_idle_pool_bytes: 200,
                 oom_idle_pool_bytes: 100,
@@ -238,6 +243,7 @@ mod tests {
                 shared_texture_bytes: 10,
                 sweep_us: 1000,
                 fence_wait_us: 1100,
+                sweep_settle_us: 100,
                 allocation_oom: [1, 1, 1, 5, 7],
                 sweep_idle_pool_bytes: 200,
                 oom_idle_pool_bytes: 100,
@@ -255,6 +261,7 @@ mod tests {
                 shared_texture_bytes: 10,
                 sweep_us: 1320,
                 fence_wait_us: 1600,
+                sweep_settle_us: 180,
                 allocation_oom: [1, 2, 1, 6, 7],
                 sweep_idle_pool_bytes: 1200,
                 oom_idle_pool_bytes: 110,
@@ -277,6 +284,7 @@ mod tests {
                 shared_texture_bytes: 73,
                 sweep_us: 1320,
                 fence_wait_us: 1600,
+                sweep_settle_us: 180,
                 allocation_oom: [3, 2, 2, 6, 8],
                 sweep_idle_pool_bytes: 1200,
                 oom_idle_pool_bytes: 610,
@@ -297,10 +305,10 @@ mod tests {
         assert_eq!(
             csv,
             concat!(
-                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed\n",
-                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0,0,0\n",
-                "2,27.000,15.000,5,2,0,320,500,0,2,0,1000,10,50,0,1,0\n",
-                "3,30.000,3.000,0,0,63,0,0,2,0,2,0,500,0,210,0,1\n"
+                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us\n",
+                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0,0,0,0\n",
+                "2,27.000,15.000,5,2,0,320,500,0,2,0,1000,10,50,0,1,0,80\n",
+                "3,30.000,3.000,0,0,63,0,0,2,0,2,0,500,0,210,0,1,0\n"
             )
         );
     }

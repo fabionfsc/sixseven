@@ -535,6 +535,7 @@ fn sweep_enabled() -> bool {
 
 static URGENT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SWEEP_SETTLE_US: AtomicU64 = AtomicU64::new(0);
 static SWEEP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SWEEP_IDLE_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static OOM_IDLE_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1159,6 +1160,7 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
         urgent_sweeps: URGENT_SWEEPS.load(Ordering::Relaxed),
         shared_texture_bytes: crate::resource::SHARED_TEXTURES_RETIRED.load(Ordering::Relaxed),
         sweep_us: SWEEP_US.load(Ordering::Relaxed),
+        sweep_settle_us: SWEEP_SETTLE_US.load(Ordering::Relaxed),
         fence_wait_us: FENCE_WAIT_US.load(Ordering::Relaxed),
         allocation_oom: ALLOCATION_OOM.each_ref().map(|count| count.load(Ordering::Relaxed)),
         sweep_idle_pool_bytes: SWEEP_IDLE_POOL_BYTES.load(Ordering::Relaxed),
@@ -7501,7 +7503,11 @@ impl Host {
         if sweep_behind {
             // Make a safe point for urgent reclaim, or for periodic reclaim
             // when presents no longer settle the flights.
+            let began = frame_log::timing_start();
             self.settle(&mut submitted, WHY_SYNC);
+            if let Some(began) = began {
+                SWEEP_SETTLE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             settled_for_sweep = true;
         }
         if !behind || settled_for_sweep {

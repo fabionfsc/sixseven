@@ -33,7 +33,7 @@ The script writes `target\sixseven-windows-x64.zip` and an unpacked folder of th
 
 Use **Logs** in the launcher to open `%LOCALAPPDATA%\sixseven\logs`. Enable **Frame timing CSV** to record frame intervals, draw counts and urgent memory sweeps. The companion `-memory.csv` samples RAM, commit, DXGI usage and idle buffers about once a second. The launcher gives the log and both CSVs the same run identifier.
 
-The frame CSV records elapsed time for completed memory sweeps and completed waits on checked D3D12 fence events. Fence time sums the waits across threads, so overlapping waits can exceed the frame interval.
+The frame CSV records elapsed time for completed memory sweeps and completed waits on checked D3D12 fence events. It also records how long the submission thread takes to settle in-flight work specifically for a sweep. This time can overlap with checked fence waits, which are summed across threads.
 
 The frame CSV also tracks initial D3D12 out-of-memory errors handled by the allocation-reclaim helper and records whether the operation skipped, recovered on, or failed its retry.
 Retries that proceeded because another thread completed reclaim are listed separately within the recovered and failed totals.

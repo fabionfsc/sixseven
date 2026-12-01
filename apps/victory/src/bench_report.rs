@@ -55,6 +55,7 @@ struct Frame {
     urgent_sweeps: Option<u64>,
     shared_texture_retired_bytes: Option<u64>,
     sweep_us: Option<u64>,
+    sweep_settle_us: Option<u64>,
     fence_wait_us: Option<u64>,
     allocation_oom: [Option<u64>; ALLOCATION_OOM_COLUMNS.len()],
     reclaimed_bytes: [Option<u64>; 4],
@@ -114,6 +115,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
     let urgent = csv.column("urgent_memory_sweeps").ok();
     let retired = csv.column("shared_texture_retired_bytes").ok();
     let sweep = csv.column("memory_sweep_us").ok();
+    let sweep_settle = csv.column("memory_sweep_settle_us").ok();
     let fence_wait = csv.column("checked_fence_wait_us").ok();
     let allocation_oom_columns = ALLOCATION_OOM_COLUMNS.map(|(name, _)| csv.column(name).ok());
     let reclaim_bytes_columns = RECLAIM_BYTES_COLUMNS.map(|(name, _)| csv.column(name).ok());
@@ -138,6 +140,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
                     .map(|column| row[column].parse::<u64>())
                     .transpose()?,
                 sweep_us: sweep.map(|column| row[column].parse()).transpose()?,
+                sweep_settle_us: sweep_settle.map(|column| row[column].parse()).transpose()?,
                 fence_wait_us: fence_wait.map(|column| row[column].parse()).transpose()?,
                 allocation_oom,
                 reclaimed_bytes,
@@ -307,6 +310,7 @@ struct Timing {
     max_frame_with_sweep_ms: Option<f64>,
     shared_texture_retired_bytes: Option<u64>,
     sweep: Option<TimeSamples>,
+    sweep_settle: Option<TimeSamples>,
     fence_wait: Option<TimeSamples>,
     allocation_oom: [Option<u64>; ALLOCATION_OOM_COLUMNS.len()],
     reclaimed_bytes: [Option<u64>; 4],
@@ -336,7 +340,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let mut urgent_sweeps: Option<u64> = None;
     let mut max_frame_with_sweep_ms = None;
     let mut shared_texture_retired_bytes: Option<u64> = None;
-    let (mut sweep, mut fence_wait) = (None, None);
+    let (mut sweep, mut sweep_settle, mut fence_wait) = (None, None, None);
     let mut allocation_oom = [None::<u64>; ALLOCATION_OOM_COLUMNS.len()];
     let mut reclaimed_bytes = [None::<u64>; 4];
     // Both CSV times are rounded to microseconds, so their difference can
@@ -349,6 +353,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     }) {
         times.push(frame.frame_ms);
         TimeSamples::record(&mut sweep, frame.sweep_us);
+        TimeSamples::record(&mut sweep_settle, frame.sweep_settle_us);
         TimeSamples::record(&mut fence_wait, frame.fence_wait_us);
         let totals = allocation_oom.iter_mut().chain(&mut reclaimed_bytes);
         let values = frame.allocation_oom.into_iter().chain(frame.reclaimed_bytes);
@@ -394,6 +399,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
         max_frame_with_sweep_ms,
         shared_texture_retired_bytes,
         sweep,
+        sweep_settle,
         fence_wait,
         allocation_oom,
         reclaimed_bytes,
@@ -530,6 +536,12 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
             b_timing.sweep,
         ),
         (
+            "Pre-sweep settle total (ms)",
+            "Pre-sweep settle max/frame (ms)",
+            a_timing.sweep_settle,
+            b_timing.sweep_settle,
+        ),
+        (
             "Checked fence wait total (ms)",
             "Checked fence wait max/frame (ms)",
             a_timing.fence_wait,
@@ -656,6 +668,7 @@ mod tests {
             urgent_sweeps: None,
             shared_texture_retired_bytes: None,
             sweep_us: None,
+            sweep_settle_us: None,
             fence_wait_us: None,
             allocation_oom: [None; ALLOCATION_OOM_COLUMNS.len()],
             reclaimed_bytes: [None; 4],
@@ -684,6 +697,7 @@ mod tests {
                     urgent_sweeps: None,
                     shared_texture_retired_bytes: None,
                     sweep_us: None,
+                    sweep_settle_us: None,
                     fence_wait_us: None,
                     allocation_oom: [None; ALLOCATION_OOM_COLUMNS.len()],
                     reclaimed_bytes: [None; 4],
@@ -759,8 +773,8 @@ mod tests {
         let path = Path::new("frames.csv");
         let frames = parse_frames(
             concat!(
-                "elapsed_ms,frame_ms,memory_sweep_us,checked_fence_wait_us\n",
-                "100,100,9999,9999\n200,100,0,1200\n300,100,700,800\n400,100,9999,9999\n"
+                "elapsed_ms,frame_ms,memory_sweep_us,checked_fence_wait_us,memory_sweep_settle_us\n",
+                "100,100,9999,9999,9999\n200,100,0,1200,300\n300,100,700,800,500\n400,100,9999,9999,9999\n"
             ),
             path,
         )
@@ -774,6 +788,10 @@ mod tests {
             })
         );
         assert_eq!(
+            out.sweep_settle,
+            Some(TimeSamples { total_us: 800, peak_us: 500 })
+        );
+        assert_eq!(
             out.fence_wait,
             Some(TimeSamples {
                 total_us: 2000,
@@ -782,7 +800,11 @@ mod tests {
         );
         let legacy = parse_frames("elapsed_ms,frame_ms\n100,100\n", path).unwrap();
         let out = timing(&legacy, 0.0, 100.0).unwrap();
-        assert_eq!((out.sweep, out.fence_wait), (None, None));
+        assert_eq!((out.sweep, out.sweep_settle, out.fence_wait), (None, None, None));
+        let previous = parse_frames("elapsed_ms,frame_ms,memory_sweep_us\n100,100,700\n", path).unwrap();
+        let out = timing(&previous, 0.0, 100.0).unwrap();
+        assert_eq!(out.sweep.unwrap().total_us, 700);
+        assert_eq!(out.sweep_settle, None);
     }
 
     #[test]
