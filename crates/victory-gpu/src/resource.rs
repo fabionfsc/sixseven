@@ -1319,6 +1319,8 @@ struct Hosted {
     used: std::sync::atomic::AtomicU64,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// A transient memory failure. Retry after the allocation backoff ends.
+    retry_after_oom: std::sync::atomic::AtomicBool,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
@@ -1738,6 +1740,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
+        if r.host.retry_after_oom.load(Relaxed) && crate::residency::upload_refused() {
+            defer_speculative_texture();
+            return None;
+        }
         let clear = r
             .host
             .clear
@@ -1769,7 +1775,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
-            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true) } else { None };
+            let reserved = if partly { host_texture_as(&r.desc, r.host.state, clear, true).ok() } else { None };
             let cut = reserved
                 .as_ref()
                 .zip(crate::host::host())
@@ -1794,18 +1800,27 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         MADE_IN_PC.set(false);
         let texture = match texture {
-            Some(texture) => Some(texture),
+            Some(texture) => Ok(texture),
             None => host_texture(&r.desc.level_from(base), r.host.state, clear),
         };
         if MADE_IN_PC.replace(false) {
             IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
         }
-        let Some(texture) = texture else {
-            if !speculative_texture_deferred() {
+        let texture = match texture {
+            Ok(texture) => texture,
+            Err(TextureCreationFailure::Refused) => {
                 r.host.refused.store(true, Relaxed);
+                return None;
             }
-            return None;
+            Err(failure) => {
+                if failure == TextureCreationFailure::OutOfMemory {
+                    r.host.retry_after_oom.store(true, Relaxed);
+                }
+                defer_speculative_texture();
+                return None;
+            }
         };
+        r.host.retry_after_oom.store(false, Relaxed);
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -3021,8 +3036,27 @@ fn host_texture(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Result<windows::Win32::Graphics::Direct3D12::ID3D12Resource, TextureCreationFailure> {
     host_texture_as(desc, state, clear, false)
+}
+
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum TextureCreationFailure {
+    Refused,
+    Deferred,
+    OutOfMemory,
+}
+
+#[cfg(windows)]
+impl From<&windows::core::Error> for TextureCreationFailure {
+    fn from(error: &windows::core::Error) -> Self {
+        if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+            Self::OutOfMemory
+        } else {
+            Self::Refused
+        }
+    }
 }
 
 /// [`host_texture`]; `reserved`: without memory of its own, to be given
@@ -3033,13 +3067,13 @@ fn host_texture_as(
     state: u32,
     clear: *const c_void,
     reserved: bool,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Result<windows::Win32::Graphics::Direct3D12::ID3D12Resource, TextureCreationFailure> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     if desc.dimension == BUFFER {
-        return None;
+        return Err(TextureCreationFailure::Refused);
     }
-    let host = crate::host::host()?;
+    let host = crate::host::host().ok_or(TextureCreationFailure::Refused)?;
     let mut d = *desc;
     d.layout = 0;
     d.alignment = 0;
@@ -3126,13 +3160,12 @@ fn host_texture_as(
                 if pc { "in a PC block" } else { "in a block" }
             )
         });
-        return Some(t);
+        return Ok(t);
     }
     let speculative = sampled && speculative_texture_active();
     let allocation_bytes = if speculative {
         if crate::residency::upload_refused() {
-            defer_speculative_texture();
-            return None;
+            return Err(TextureCreationFailure::Deferred);
         }
         // Pool hits above use an existing heap. A committed resource needs
         // a fresh allocation of its actual D3D12 size instead.
@@ -3144,12 +3177,11 @@ fn host_texture_as(
             if !texture_allocation_fits(memory, bytes) {
                 let shared = memory.map(|[_, _, budget, used]| [budget, used]);
                 if !pc_room(memory) || !shared_texture_allocation_fits(shared, bytes) {
-                    defer_speculative_texture();
                     let n = TEXTURE_GROWTH_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if n.is_power_of_two() {
                         tracing::info!(count = n, bytes, "texture allocation deferred by the video memory budget");
                     }
-                    return None;
+                    return Err(TextureCreationFailure::Deferred);
                 }
                 pc = true;
             }
@@ -3208,12 +3240,8 @@ fn host_texture_as(
                 && let Some(t) = &texture
                 && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
             {
-                crate::residency::allocation_error(&e);
-                if sampled && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
-                    defer_speculative_texture();
-                }
-                tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
                 texture = None;
+                return Err(e);
             }
             made
         };
@@ -3221,14 +3249,12 @@ fn host_texture_as(
             let Some(made) = crate::residency::with_host_growth_budget(allocation_bytes, || {
                 shared_texture_allocation_fits(host.shared_video_memory(), allocation_bytes).then(&mut make)
             }) else {
-                defer_speculative_texture();
-                return None;
+                return Err(TextureCreationFailure::Deferred);
             };
             made
         } else if speculative {
             let Some(made) = with_local_texture_growth_budget(Some(host), allocation_bytes, &mut make) else {
-                defer_speculative_texture();
-                return None;
+                return Err(TextureCreationFailure::Deferred);
             };
             made
         } else {
@@ -3237,11 +3263,8 @@ fn host_texture_as(
     };
     if let Err(e) = &made {
         crate::residency::allocation_error(e);
-        if sampled && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
-            defer_speculative_texture();
-        }
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
-        return None;
+        return Err(e.into());
     }
     if let Some(t) = &texture {
         if pc {
@@ -3251,7 +3274,7 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x}{}", d.width, d.height, d.format, d.flags, if pc { " (PC memory)" } else { "" })
         });
     }
-    texture
+    texture.ok_or(TextureCreationFailure::Refused)
 }
 
 /// Updates PC-memory texture flags, counters, and periodic totals.
@@ -3420,6 +3443,7 @@ fn hand_out_resource(
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
+            retry_after_oom: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -4060,6 +4084,16 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn texture_allocation_failure_distinguishes_memory_pressure_from_invalid_descriptions() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        use windows::core::Error;
+
+        assert_eq!(TextureCreationFailure::from(&Error::from(E_OUTOFMEMORY)), TextureCreationFailure::OutOfMemory);
+        assert_eq!(TextureCreationFailure::from(&Error::from(E_INVALIDARG)), TextureCreationFailure::Refused);
+    }
 
     /// A mipped BC texture in the PC's memory that the card reads
     /// ([`textures_in_pc`]): the runtime takes the heap (custom, no CPU
