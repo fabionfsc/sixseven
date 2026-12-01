@@ -132,6 +132,19 @@ fn has_growth_reserve(total: u64, physical: u64, commit: u64, bytes: u64) -> boo
     charge <= physical.saturating_sub(physical_reserve).min(commit.saturating_sub(commit_reserve))
 }
 
+/// Reserve room in a reported non-local DXGI segment for required uploads.
+/// An unavailable segment leaves the RAM and commit checks in charge.
+pub(crate) fn staging_fits_shared_budget(memory: Option<[u64; 2]>, bytes: u64) -> bool {
+    let Some([budget, used]) = memory.filter(|&[budget, _]| budget != 0) else {
+        return true;
+    };
+    let Some(charge) = bytes.checked_next_multiple_of(64 << 10) else {
+        return false;
+    };
+    let ceiling = u128::from(budget) * 85 / 100;
+    u128::from(used) + u128::from(charge) <= ceiling
+}
+
 /// Leave commit for game allocations and submissions already in flight while
 /// still letting bindless textures and one-shot material bakes upload.
 pub(crate) fn admit_texture_pass(bake: bool) -> bool {
@@ -322,6 +335,19 @@ mod tests {
         assert!(has_growth_reserve(ram, 4 * GIB, 544 * MIB, 32 * MIB));
         assert!(!has_growth_reserve(ram, 106 * MIB, 14 * GIB, MIB));
         assert!(!has_growth_reserve(ram, u64::MAX, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn staging_growth_leaves_room_in_the_shared_segment() {
+        let budget = 8_000 * MIB;
+        let used = 6_736 * MIB;
+        assert!(staging_fits_shared_budget(Some([budget, used]), 64 * MIB));
+        assert!(!staging_fits_shared_budget(Some([budget, used]), 64 * MIB + 1));
+        assert!(!staging_fits_shared_budget(Some([budget, used + MIB]), 64 * MIB));
+        assert!(!staging_fits_shared_budget(Some([budget, budget]), MIB));
+        assert!(!staging_fits_shared_budget(Some([budget, 0]), u64::MAX));
+        assert!(staging_fits_shared_budget(Some([0, 0]), 64 * MIB));
+        assert!(staging_fits_shared_budget(None, 64 * MIB));
     }
 
     #[test]
