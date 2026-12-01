@@ -744,15 +744,8 @@ pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
 }
 
 fn made_now(texture: &ID3D12Resource) {
-    let now = now();
     let raw = texture.as_raw() as usize;
-    {
-        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
-        while recent.front().is_some_and(|r| r.1 + 1000 < now) {
-            recent.pop_front();
-        }
-        recent.push_back((raw, now));
-    }
+    record_recent(&RECENT, raw, now);
     if !crate::descriptor::host::show_new_later() {
         return;
     }
@@ -764,6 +757,17 @@ fn made_now(texture: &ID3D12Resource) {
     // one's concern any more (and a raw pointer may come again).
     unseen.retain(|_, b| *b > finished);
     unseen.insert(raw, begun);
+}
+
+fn record_recent(recent: &Mutex<VecDeque<(usize, u64)>>, raw: usize, clock: impl FnOnce() -> u64) {
+    let mut recent = recent.lock().unwrap_or_else(|e| e.into_inner());
+    // Both pruning and reverse lookup depend on chronological insertion.
+    let now = clock();
+    let since = now.saturating_sub(1000);
+    while recent.front().is_some_and(|r| r.1 < since) {
+        recent.pop_front();
+    }
+    recent.push_back((raw, now));
 }
 
 /// Pooled textures made while submissions begun before them may still run:
@@ -1067,6 +1071,17 @@ unsafe fn texture_in_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_texture_clock_is_read_under_the_insertion_lock() {
+        let recent = Mutex::new(VecDeque::from([(1, 41), (2, 42)]));
+        record_recent(&recent, 3, || {
+            assert!(matches!(recent.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+            1_042
+        });
+        record_recent(&recent, 4, || 1_043);
+        assert_eq!(*recent.lock().unwrap(), VecDeque::from([(3, 1_042), (4, 1_043)]));
+    }
 
     #[test]
     fn cancelled_placement_is_reusable_without_releasing_published_pieces() {
