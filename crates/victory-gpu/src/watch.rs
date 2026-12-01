@@ -4554,12 +4554,15 @@ mod tests {
                 std::ptr::null(),
             );
             assert!(!section.is_null());
+            let _changing = title_memory_remapping();
             let one = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
             let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, bytes).Value as usize;
             assert_ne!(one, 0);
             assert_ne!(two, 0);
-            crate::inplace::title_memory_view(one, bytes, section as usize, 0);
-            crate::inplace::title_memory_view(two, bytes, section as usize, 0);
+            for view in [one, two] {
+                title_memory_remapped(view, bytes);
+                crate::inplace::title_memory_view(view, bytes, section as usize, 0);
+            }
             (section as usize, one, two)
         }
     }
@@ -4569,14 +4572,15 @@ mod tests {
     fn drop_views(section: usize, views: &[usize], bytes: usize) {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        let _changing = title_memory_remapping();
         for &view in views {
-            title_memory_remapped(view, bytes);
+            title_memory_unmapping(view, bytes);
             // SAFETY: a view of the section mapped by `two_views`.
-            unsafe {
+            assert_ne!(unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
                     Value: view as *mut _,
                 })
-            };
+            }, 0);
         }
         // SAFETY: the section's last reference.
         unsafe { CloseHandle(section as *mut std::ffi::c_void) };
