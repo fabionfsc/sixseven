@@ -141,9 +141,6 @@ fn permlane_fetch_inactive_outside_the_host_branch_is_rejected() {
 
 #[test]
 fn permlane_rows_and_inactive_sources() {
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for (backend, warp) in [("hardware", false), ("WARP", true)] {
         let Ok(host) = Host::new(warp) else {

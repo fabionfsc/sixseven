@@ -111,9 +111,6 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
     // One GPU test at a time, with the VALU tests: in parallel on the
     // hardware adapter and WARP the test process sometimes died of an
     // access violation (7 of 24 runs of these four tests).
-    let _one = super::valu_tests::ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let host = match Host::new(warp) {
             Ok(host) => host,
@@ -394,9 +391,6 @@ fn immediate_sampler_chosen_by_control_flow() {
             v.validate(&mut copy).expect("DXIL validation failed");
         }
 
-        let _one = super::valu_tests::ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         for (label, warp) in [("hardware", false), ("warp", true)] {
             let Ok(host) = Host::new(warp) else {
                 continue;

@@ -15,7 +15,14 @@ use crate::dxbc::{Container, FourCC};
 
 pub struct Host {
     pub device: ID3D12Device,
+    // Keep the test lock through device teardown. Fields drop in order.
+    #[cfg(test)]
+    _test_guard: std::sync::MutexGuard<'static, ()>,
 }
+
+// Concurrent hardware and WARP tests have hung or crashed the test process.
+#[cfg(test)]
+static GPU_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
@@ -172,6 +179,8 @@ impl Host {
     /// The card `hardware_adapter` takes (else the default adapter), or WARP
     /// with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
+        #[cfg(test)]
+        let test_guard = GPU_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let warp = warp || std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
@@ -231,7 +240,11 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
-            Ok(Host { device })
+            Ok(Self {
+                device,
+                #[cfg(test)]
+                _test_guard: test_guard,
+            })
         }
     }
 

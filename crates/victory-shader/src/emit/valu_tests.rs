@@ -193,13 +193,6 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
     shader
 }
 
-/// One GPU test at a time. With these tests on the hardware adapter and WARP
-/// from several test threads at once, now and then none of their dispatches
-/// ever completes and the test binary hangs; and two GPU tests at once on
-/// WARP can end the test process with an access violation. Other GPU test
-/// modules take this lock too.
-pub(super) static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// Runs `shader` on every available SM 6.6 host (hardware GPU and WARP) for
 /// each 4-dword input set and invokes `check(backend, case_index, inputs, result_dword)`.
 fn run_cases(
@@ -216,7 +209,6 @@ fn run_cases_on(
     devices: &[(&str, bool)],
     mut check: impl FnMut(&str, usize, [u32; 4], u32),
 ) {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for &(label, warp) in devices {
         let host = match Host::new(warp) {
@@ -1925,7 +1917,6 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
     }
 
     let cases: &[(f64, f32)] = &[(1.25, 5.0), (-0.75, -3.0)];
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for (label, warp) in [("hardware", false), ("warp", true)] {
         let Ok(host) = Host::new(warp) else {
             continue;
@@ -2224,7 +2215,6 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
         DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_SINT,
         DXGI_FORMAT_R16G16B16A16_UINT,
     };
-    let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut body = Vec::new();
     // s[8:11] = table[0] (src typed UAV), s[12:15] = table[1] (dst typed UAV),
     // s[16:19] = table[2] (raw UAV dump of loaded v[2:3]).
@@ -2360,7 +2350,6 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_R16_SINT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT,
     };
-    let _serial = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut body = Vec::new();
     // s[8:11] = table[0] (src typed SRV), s[12:15] = table[1] (raw UAV out)
     body.extend_from_slice(&s_load_dwordx4_off(8, 4, 0));
