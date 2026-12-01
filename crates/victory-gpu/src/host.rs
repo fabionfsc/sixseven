@@ -3219,8 +3219,7 @@ fn trim_list_uploads(limit: u64) -> u64 {
     bytes
 }
 
-fn reclaim_for_allocation(error: &windows::core::Error, operation: &str) -> bool {
-    crate::residency::allocation_error(error);
+fn reclaim_for_allocation(operation: &str) -> bool {
     let bytes = trim_spare_chunks(0) + trim_list_uploads(0);
     let preludes = trim_preludes(0);
     let idle_lists = crate::list::trim_idle_lists(true);
@@ -3241,9 +3240,12 @@ pub(crate) fn allocate_with_reclaim<T>(
     make: impl Fn() -> windows::core::Result<T>,
 ) -> windows::core::Result<T> {
     static RECLAIM_GENERATION: AtomicU64 = AtomicU64::new(0);
-    let (result, outcome) = retry_allocation(&RECLAIM_GENERATION, make, |error| {
-        reclaim_for_allocation(error, operation)
-    });
+    let (result, outcome) = retry_allocation(
+        &RECLAIM_GENERATION,
+        make,
+        || reclaim_for_allocation(operation),
+        crate::residency::allocation_oom,
+    );
     if let Some(index) = outcome {
         ALLOCATION_OOM[index as usize].fetch_add(1, Ordering::Relaxed);
     }
@@ -3264,21 +3266,28 @@ static ALLOCATION_OOM: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 fn retry_allocation<T>(
     reclaim_generation: &AtomicU64,
     make: impl Fn() -> windows::core::Result<T>,
-    reclaim: impl FnOnce(&windows::core::Error) -> bool,
+    reclaim: impl FnOnce() -> bool,
+    notify_oom: impl Fn(),
 ) -> (windows::core::Result<T>, Option<AllocationOom>) {
+    let attempt = || {
+        let result = make();
+        let oom = result.as_ref().is_err_and(|e| e.code() == windows::Win32::Foundation::E_OUTOFMEMORY);
+        if oom {
+            notify_oom();
+        }
+        (result, oom)
+    };
     let before = reclaim_generation.load(Ordering::Acquire);
-    let first = make();
-    if let Err(e) = &first
-        && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
-    {
-        let released_here = reclaim(e);
+    let (first, oom) = attempt();
+    if oom {
+        let released_here = reclaim();
         if released_here {
             reclaim_generation.fetch_add(1, Ordering::Release);
         } else if reclaim_generation.load(Ordering::Acquire) == before {
             return (first, Some(AllocationOom::NoRetry));
         }
         // A different allocation may have drained the pools during this one.
-        let retry = make();
+        let (retry, _) = attempt();
         let outcome = match (released_here, retry.is_ok()) {
             (true, true) => AllocationOom::Recovered,
             (true, false) => AllocationOom::RetryFailed,
@@ -3307,13 +3316,20 @@ mod allocation_tests {
         ] {
             let calls = Cell::new(0);
             let reclaim_calls = Cell::new(0);
+            let signals = Cell::new(0);
             let (made, got) = retry_allocation::<()>(
                 &AtomicU64::new(10),
                 || { calls.set(calls.get() + 1); Err(error.into()) },
-                |_| { reclaim_calls.set(reclaim_calls.get() + 1); freed },
+                || {
+                    assert_eq!(signals.get(), 1, "pressure must be signaled before reclaim");
+                    reclaim_calls.set(reclaim_calls.get() + 1);
+                    freed
+                },
+                || signals.set(signals.get() + 1),
             );
             assert_eq!(calls.get(), expected_calls);
             assert_eq!(reclaim_calls.get(), u32::from(error == E_OUTOFMEMORY));
+            assert_eq!(signals.get(), expected_calls * u32::from(error == E_OUTOFMEMORY));
             assert_eq!(made.unwrap_err().code(), error);
             assert_eq!(got, outcome);
         }
@@ -3322,13 +3338,16 @@ mod allocation_tests {
     #[test]
     fn creation_can_succeed_after_reclaim() {
         let reclaimed = Cell::new(false);
+        let signals = Cell::new(0);
         let (made, outcome) = retry_allocation(
             &AtomicU64::new(0),
             || reclaimed.get().then_some(42).ok_or_else(|| E_OUTOFMEMORY.into()),
-            |_| { reclaimed.set(true); true },
+            || { reclaimed.set(true); true },
+            || signals.set(signals.get() + 1),
         );
         assert_eq!(made.unwrap(), 42);
         assert_eq!(outcome, Some(AllocationOom::Recovered));
+        assert_eq!(signals.get(), 1);
     }
 
     #[test]
@@ -3354,13 +3373,14 @@ mod allocation_tests {
                             Ok(42)
                         }
                     },
-                    |_| false,
+                    || false,
+                    || {},
                 );
                 assert_eq!(calls.get(), 2);
                 result
             });
             first_attempt.recv_timeout(timeout).unwrap();
-            let (_, outcome) = retry_allocation::<()>(generation, || Err(E_OUTOFMEMORY.into()), |_| true);
+            let (_, outcome) = retry_allocation::<()>(generation, || Err(E_OUTOFMEMORY.into()), || true, || {});
             assert_eq!(outcome, Some(AllocationOom::RetryFailed));
             finished.send(()).unwrap();
 
@@ -3375,6 +3395,7 @@ mod allocation_tests {
         use std::sync::atomic::Ordering;
 
         let generation = AtomicU64::new(0);
+        let signals = Cell::new(0);
         let (result, outcome) = retry_allocation::<()>(
             &generation,
             || {
@@ -3386,10 +3407,12 @@ mod allocation_tests {
                     Err(E_INVALIDARG.into())
                 }
             },
-            |_| false,
+            || false,
+            || signals.set(signals.get() + 1),
         );
         assert_eq!(result.unwrap_err().code(), E_INVALIDARG);
         assert_eq!(outcome, Some(AllocationOom::ConcurrentRetryFailed));
+        assert_eq!(signals.get(), 1);
     }
 }
 
@@ -11232,7 +11255,9 @@ impl Host {
         match made {
             Ok(buffer) => Some(buffer),
             Err(e) => {
-                crate::residency::allocation_error(&e);
+                if !reclaim {
+                    crate::residency::allocation_error(&e);
+                }
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
             }
@@ -11291,7 +11316,9 @@ impl Host {
                 Some((buffer, data))
             }
             Err(e) => {
-                crate::residency::allocation_error(&e);
+                if !reclaim {
+                    crate::residency::allocation_error(&e);
+                }
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
             }

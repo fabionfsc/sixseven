@@ -93,10 +93,14 @@ impl ReclaimRequests {
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
-        let now = crate::host::coarse_ms();
-        RETRY_UPLOAD_AT.fetch_max(now.saturating_add(500), Ordering::Relaxed);
-        RECLAIM.request();
+        allocation_oom();
     }
+}
+
+pub(crate) fn allocation_oom() {
+    let now = crate::host::coarse_ms();
+    RETRY_UPLOAD_AT.fetch_max(now.saturating_add(500), Ordering::Relaxed);
+    RECLAIM.request();
 }
 
 pub(crate) fn take_reclaim_request(now: u64) -> bool {
