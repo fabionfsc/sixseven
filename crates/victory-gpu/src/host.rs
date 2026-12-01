@@ -3084,7 +3084,7 @@ fn trim_list_uploads(limit: u64) -> u64 {
     bytes
 }
 
-fn reclaim_for_list_allocation(error: &windows::core::Error) -> bool {
+fn reclaim_for_allocation(error: &windows::core::Error, operation: &str) -> bool {
     crate::residency::allocation_error(error);
     let bytes = trim_spare_chunks(0) + trim_list_uploads(0);
     let preludes = trim_preludes(0);
@@ -3093,11 +3093,18 @@ fn reclaim_for_list_allocation(error: &windows::core::Error) -> bool {
     if bytes == 0 && preludes == 0 && idle_lists == 0 {
         return false;
     }
-    tracing::info!(bytes, preludes, idle_lists, "released idle resources before retrying a command list allocation");
+    tracing::info!(operation, bytes, preludes, idle_lists, "released idle resources before retrying a D3D12 allocation");
     true
 }
 
-fn retry_list_allocation<T>(
+pub(crate) fn allocate_with_reclaim<T>(
+    operation: &str,
+    make: impl Fn() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    retry_allocation(make, |error| reclaim_for_allocation(error, operation))
+}
+
+fn retry_allocation<T>(
     make: impl Fn() -> windows::core::Result<T>,
     reclaim: impl FnOnce(&windows::core::Error) -> bool,
 ) -> windows::core::Result<T> {
@@ -3108,8 +3115,8 @@ fn retry_list_allocation<T>(
 }
 
 #[cfg(test)]
-mod list_allocation_tests {
-    use super::retry_list_allocation;
+mod allocation_tests {
+    use super::retry_allocation;
     use std::cell::Cell;
     use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
 
@@ -3118,7 +3125,7 @@ mod list_allocation_tests {
         for (error, freed, expected_calls) in [(E_OUTOFMEMORY, true, 2), (E_OUTOFMEMORY, false, 1), (E_INVALIDARG, true, 1)] {
             let calls = Cell::new(0);
             let reclaim_calls = Cell::new(0);
-            let made = retry_list_allocation::<()>(
+            let made = retry_allocation::<()>(
                 || { calls.set(calls.get() + 1); Err(error.into()) },
                 |_| { reclaim_calls.set(reclaim_calls.get() + 1); freed },
             );
@@ -3131,7 +3138,7 @@ mod list_allocation_tests {
     #[test]
     fn creation_can_succeed_after_reclaim() {
         let reclaimed = Cell::new(false);
-        let made = retry_list_allocation(
+        let made = retry_allocation(
             || reclaimed.get().then_some(42).ok_or_else(|| E_OUTOFMEMORY.into()),
             |_| { reclaimed.set(true); true },
         );
@@ -5285,7 +5292,8 @@ impl Host {
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
         // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = retry_list_allocation(
+        let made: windows::core::Result<Prelude> = allocate_with_reclaim(
+            "prelude command list",
             || unsafe {
                 let allocator: ID3D12CommandAllocator =
                     self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
@@ -5295,7 +5303,6 @@ impl Host {
                 list.Close()?;
                 Ok((allocator, list))
             },
-            reclaim_for_list_allocation,
         );
         LISTS[1].fetch_add(1, Ordering::Relaxed);
         match made {
@@ -5313,13 +5320,13 @@ impl Host {
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let (allocator, list): Prelude = retry_list_allocation(
+            let (allocator, list): Prelude = allocate_with_reclaim(
+                "host command list",
                 || {
                     let allocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                     let list = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                     Ok((allocator, list))
                 },
-                reclaim_for_list_allocation,
             )?;
             let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
             let prelude = Mutex::new(None);
