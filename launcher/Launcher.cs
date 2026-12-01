@@ -29,6 +29,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
+using System.Xml;
 using Microsoft.Win32;
 
 [assembly: AssemblyTitle("SixSeven launcher")]
@@ -656,16 +657,23 @@ namespace SixSeven
         }
 
         // The title's executable in a folder (or one folder below it); null: none or several.
-        public static string FindExecutable(string folder)
+        public static string FindExecutable(string folder, out string missingExecutable)
         {
+            missingExecutable = null;
             try
             {
-                string found = OneExecutable(folder);
-                if (found != null) return found;
+                string found = OneExecutable(folder, out missingExecutable);
+                if (found != null || missingExecutable != null) return found;
                 foreach (string sub in Directory.GetDirectories(folder))
                 {
-                    found = OneExecutable(sub);
-                    if (found != null) return found;
+                    string missing;
+                    found = OneExecutable(sub, out missing);
+                    if (found != null)
+                    {
+                        missingExecutable = null;
+                        return found;
+                    }
+                    if (missingExecutable == null) missingExecutable = missing;
                 }
             }
             catch (IOException) { }
@@ -673,8 +681,45 @@ namespace SixSeven
             return null;
         }
 
-        static string OneExecutable(string folder)
+        static string ManifestExecutable(string folder)
         {
+            string path = Path.Combine(folder, "appxmanifest.xml");
+            if (!File.Exists(path)) return null;
+            try
+            {
+                var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 1024 * 1024 };
+                using (XmlReader xml = XmlReader.Create(path, settings))
+                {
+                    string expected = null;
+                    while (xml.Read())
+                    {
+                        if (xml.NodeType != XmlNodeType.Element || xml.LocalName != "Application") continue;
+                        string exe = xml.GetAttribute("Executable");
+                        if (String.IsNullOrEmpty(exe) || !exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                            || exe.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || exe.IndexOfAny(new[] { '/', '\\', ':' }) >= 0) continue;
+                        if (expected != null && !String.Equals(expected, exe, StringComparison.OrdinalIgnoreCase)) return null;
+                        expected = exe;
+                    }
+                    return expected;
+                }
+            }
+            catch (XmlException) { }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return null;
+        }
+
+        static string OneExecutable(string folder, out string missingExecutable)
+        {
+            missingExecutable = null;
+            string expected = ManifestExecutable(folder);
+            if (expected != null)
+            {
+                string path = Path.Combine(folder, expected);
+                if (File.Exists(path)) return path;
+                missingExecutable = path;
+                return null;
+            }
             string[] exes;
             try { exes = Directory.GetFiles(folder, "*.exe"); }
             catch (IOException) { return null; }
@@ -1471,6 +1516,7 @@ namespace SixSeven
         // the game.
         public MainForm(string[] args)
         {
+            string gameSelectionError = null;
             for (int n = 0; n < args.Length; n++)
             {
                 if (args[n] == "--play") playAtOnce = true;
@@ -1478,8 +1524,10 @@ namespace SixSeven
                 else if (args[n] == "--game" && n + 1 < args.Length)
                 {
                     string given = args[++n];
-                    string exe = File.Exists(given) ? given : Directory.Exists(given) ? Settings.FindExecutable(given) : null;
+                    string missing = null;
+                    string exe = File.Exists(given) ? given : Directory.Exists(given) ? Settings.FindExecutable(given, out missing) : null;
                     if (exe != null) { store.Set("game_exe", Path.GetFullPath(exe)); store.Save(); }
+                    gameSelectionError = exe != null ? null : GameSelectionError(given, missing);
                 }
             }
             Text = "SixSeven";
@@ -1548,7 +1596,11 @@ namespace SixSeven
             AcceptButton = play;
             watch.Interval = 40;
             watch.Tick += delegate { Watch(); };
-            Shown += delegate { FirstStart(); };
+            Shown += delegate
+            {
+                if (gameSelectionError == null) FirstStart();
+                else MessageBox.Show(this, gameSelectionError, "SixSeven", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
                 store.Set("extra", extraBox.Text.Replace("\r", ""));
@@ -1625,7 +1677,8 @@ namespace SixSeven
                     string now = store.Get("game_exe", "");
                     if (now.Length > 0) d.SelectedPath = Path.GetDirectoryName(now);
                     if (d.ShowDialog(this) != DialogResult.OK) return;
-                    string exe = Settings.FindExecutable(d.SelectedPath);
+                    string missing;
+                    string exe = Settings.FindExecutable(d.SelectedPath, out missing);
                     if (exe != null)
                     {
                         store.Set("game_exe", exe);
@@ -1634,9 +1687,16 @@ namespace SixSeven
                         status.Text = "";
                         return;
                     }
-                    if (MessageBox.Show(this, "The title's executable was not found in\n" + d.SelectedPath + "\n(nor one folder below). Choose another folder?", "SixSeven", MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning) != DialogResult.Retry) return;
+                    if (MessageBox.Show(this, GameSelectionError(d.SelectedPath, missing) + "\n\nChoose another folder?", "SixSeven", MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning) != DialogResult.Retry) return;
                 }
             }
+        }
+
+        static string GameSelectionError(string path, string missingExecutable)
+        {
+            return missingExecutable != null
+                ? "The game manifest names an executable that is missing:\n" + missingExecutable
+                : "The title's executable was not found at:\n" + path;
         }
 
         // The folder of sl.interposer.dll: the folder given, or below it (an SDK's bin\x64).
