@@ -72,9 +72,10 @@ static HOST_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Trim empty blocks against the applicable DXGI segment and host pressure.
 /// Called once per second with the local and non-local budgets and usage.
-pub(crate) fn room(segments: [Option<[u64; 2]>; 2]) {
-    let pressure = crate::residency::pressured();
-    let [limit, host_limit] = spare_limits(segments, crate::host::keep_freed(), pressure, crate::residency::critical_memory());
+pub(crate) fn room(segments: [Option<[u64; 2]>; 2], urgent: bool) {
+    let pressure = urgent || crate::residency::pressured();
+    let critical = urgent || crate::residency::critical_memory();
+    let [limit, host_limit] = spare_limits(segments, crate::host::keep_freed(), pressure, critical);
     SPARES.store(limit, Ordering::Relaxed);
     HOST_SPARES.store(host_limit, Ordering::Relaxed);
     let tick = now();

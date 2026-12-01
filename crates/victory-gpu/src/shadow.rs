@@ -1694,9 +1694,10 @@ pub(crate) fn idle_snapshot_bytes() -> u64 {
     POOL.lock().unwrap_or_else(|e| e.into_inner()).usage().1
 }
 
-fn trim_snapshot_pool() {
+fn trim_snapshot_pool(urgent: bool) {
+    let limit = if urgent { 0 } else { snapshot_pool_limit() };
     let gone = POOL.lock().unwrap_or_else(|e| e.into_inner())
-        .trim(snapshot_pool_limit(), snapshots_kept());
+        .trim(limit, snapshots_kept());
     drop(gone);
 }
 
@@ -3613,10 +3614,10 @@ pub(crate) fn window_use() -> [u64; 8] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
-pub(crate) fn let_go_idle() {
+pub(crate) fn let_go_idle(urgent: bool) {
     const IDLE_FRAMES: u64 = 4;
-    trim_snapshot_pool();
-    trim_exact_pool(crate::residency::pressured());
+    trim_snapshot_pool(urgent);
+    trim_exact_pool(urgent || crate::residency::pressured());
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.

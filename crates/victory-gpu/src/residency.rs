@@ -23,11 +23,19 @@ pub(crate) fn available_memory() -> Option<[u64; 2]> {
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
+static RECLAIM_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
-        RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+        let now = crate::host::coarse_ms();
+        if RETRY_UPLOAD_AT.fetch_max(now.saturating_add(500), Ordering::Relaxed) <= now {
+            RECLAIM_REQUESTED.store(true, Ordering::Release);
+        }
     }
+}
+
+pub(crate) fn take_reclaim_request() -> bool {
+    RECLAIM_REQUESTED.swap(false, Ordering::AcqRel)
 }
 
 thread_local! {

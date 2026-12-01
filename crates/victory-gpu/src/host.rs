@@ -497,7 +497,21 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
+fn sweep_due(last: u64, now: u64, urgent: bool) -> bool {
+    urgent || now.saturating_sub(last) >= 1000
+}
+
+#[cfg(test)]
+#[test]
+fn an_allocation_failure_can_run_a_sweep_before_the_next_periodic_tick() {
+    assert!(!sweep_due(1000, 1250, false));
+    assert!(sweep_due(1000, 1250, true));
+    assert!(!sweep_due(1250, 2000, false));
+    assert!(sweep_due(1250, 2250, false));
+}
+
+/// Once a second or after an allocation failure, before a submission starts:
+/// lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
@@ -508,27 +522,28 @@ fn sweep() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    // The submission lock serializes sweeps.
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
-        || LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
+    let urgent = crate::residency::take_reclaim_request();
+    if !sweep_due(LAST.load(Ordering::Relaxed), now, urgent) {
         return;
     }
+    LAST.store(now, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    trim_spare_chunks(spare_limit());
-    trim_list_uploads(list_upload_limit());
-    trim_preludes(prelude_limit());
-    crate::list::trim_idle_lists(false);
+    trim_spare_chunks(if urgent { 0 } else { spare_limit() });
+    trim_list_uploads(if urgent { 0 } else { list_upload_limit() });
+    trim_preludes(if urgent { 0 } else { prelude_limit() });
+    crate::list::trim_idle_lists(urgent);
+    if urgent {
+        crate::ahead::discard_idle_buffers();
+    }
     let segments = host().map_or([None; 2], |host| [host.local_video_memory(), host.shared_video_memory()]);
-    crate::pool::room(segments);
+    crate::pool::room(segments, urgent);
     crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
+    crate::shadow::let_go_idle(urgent);
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
 }
