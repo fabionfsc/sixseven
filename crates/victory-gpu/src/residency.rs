@@ -38,6 +38,10 @@ pub(crate) fn take_reclaim_request() -> bool {
     RECLAIM_REQUESTED.swap(false, Ordering::AcqRel)
 }
 
+pub(crate) fn reclaim_requested() -> bool {
+    RECLAIM_REQUESTED.load(Ordering::Acquire)
+}
+
 thread_local! {
     static STAGING_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

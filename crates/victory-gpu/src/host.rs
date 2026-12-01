@@ -501,6 +501,10 @@ fn sweep_due(last: u64, now: u64, urgent: bool) -> bool {
     urgent || now.saturating_sub(last) >= 1000
 }
 
+fn sweep_due_behind_flights(present_ahead: bool, last: u64, now: u64, urgent: bool) -> bool {
+    urgent || (present_ahead && now.saturating_sub(last) > 1500)
+}
+
 #[cfg(test)]
 #[test]
 fn an_allocation_failure_can_run_a_sweep_before_the_next_periodic_tick() {
@@ -508,6 +512,21 @@ fn an_allocation_failure_can_run_a_sweep_before_the_next_periodic_tick() {
     assert!(sweep_due(1000, 1250, true));
     assert!(!sweep_due(1250, 2000, false));
     assert!(sweep_due(1250, 2250, false));
+}
+
+#[cfg(test)]
+#[test]
+fn urgent_reclaim_settles_flights_without_waiting_for_a_present() {
+    assert!(sweep_due_behind_flights(false, 1000, 1250, true));
+    assert!(sweep_due_behind_flights(true, 1000, 1250, true));
+    assert!(!sweep_due_behind_flights(true, 1000, 2500, false));
+    assert!(sweep_due_behind_flights(true, 1000, 2501, false));
+    assert!(!sweep_due_behind_flights(false, 1000, 2501, false));
+}
+
+fn sweep_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0"))
 }
 
 /// Once a second or after an allocation failure, before a submission starts:
@@ -518,8 +537,7 @@ fn an_allocation_failure_can_run_a_sweep_before_the_next_periodic_tick() {
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
+    if !sweep_enabled() {
         return;
     }
     // The submission lock serializes sweeps.
@@ -7193,17 +7211,15 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
-            if upcheck::on() {
-                upcheck::at_rest(self);
-            }
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
+        if behind && sweep_enabled() && sweep_due_behind_flights(
+            late_free_present(), SWEPT.load(Ordering::Relaxed), now_ms(), crate::residency::reclaim_requested(),
+        ) {
+            // Make a safe point for urgent reclaim, or for periodic reclaim
+            // when presents no longer settle the flights.
             self.settle(&mut submitted, WHY_SYNC);
             settled_for_sweep = true;
+        }
+        if !behind || settled_for_sweep {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
