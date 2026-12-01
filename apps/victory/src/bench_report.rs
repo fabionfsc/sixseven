@@ -105,14 +105,29 @@ struct Memory {
     samples: u64,
     pressured: u64,
     critical: u64,
-    above_budget: u64,
-    samples_with_budget: u64,
+    local_budget: BudgetSamples,
+    shared_budget: BudgetSamples,
     min_ram: Option<u64>,
     min_commit: Option<u64>,
     peak_private: Option<u64>,
     peak_local: Option<u64>,
     peak_shared: Option<u64>,
     peak_pools: [Option<u64>; 4],
+}
+
+#[derive(Default)]
+struct BudgetSamples {
+    above_budget: u64,
+    count: u64,
+}
+
+impl BudgetSamples {
+    fn record(&mut self, used: Option<u64>, limit: Option<u64>) {
+        if let (Some(used), Some(limit)) = (used, limit) {
+            self.count += 1;
+            self.above_budget += u64::from(used > limit);
+        }
+    }
 }
 
 fn read_memory(path: &Path, start: f64, end: f64) -> Result<Option<Memory>> {
@@ -140,7 +155,8 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
     let private = csv.column("process_private_commit_bytes")?;
     let local = csv.column("dxgi_local_used_bytes")?;
     let shared = csv.column("dxgi_shared_used_bytes")?;
-    let budget = csv.column("effective_local_budget_bytes")?;
+    let local_budget = csv.column("effective_local_budget_bytes")?;
+    let shared_budget = csv.column("dxgi_shared_budget_bytes").ok();
     let pools = [
         "texture_staging_bytes",
         "idle_snapshots_bytes",
@@ -174,6 +190,7 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
         let min = |old: Option<u64>, next| old.into_iter().chain(next).min();
         let max = |old: Option<u64>, next| old.into_iter().chain(next).max();
         let local_used = bytes(local)?;
+        let shared_used = bytes(shared)?;
         out.samples += 1;
         out.pressured += flag(pressure)?;
         out.critical += flag(critical)?;
@@ -181,15 +198,19 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
         out.min_commit = min(out.min_commit, bytes(commit)?);
         out.peak_private = max(out.peak_private, bytes(private)?);
         out.peak_local = max(out.peak_local, local_used);
-        out.peak_shared = max(out.peak_shared, bytes(shared)?);
+        out.peak_shared = max(out.peak_shared, shared_used);
         for (peak, column) in out.peak_pools.iter_mut().zip(pools) {
             if let Some(column) = column {
                 *peak = max(*peak, bytes(column)?);
             }
         }
-        if let (Some(used), Some(limit)) = (local_used, bytes(budget)?) {
-            out.samples_with_budget += 1;
-            out.above_budget += u64::from(used > limit);
+        out.local_budget.record(local_used, bytes(local_budget)?);
+        if let Some(column) = shared_budget {
+            let limit = bytes(column)?;
+            // A zero budget and usage on a UMA adapter indicate no non-local segment.
+            if (shared_used, limit) != (Some(0), Some(0)) {
+                out.shared_budget.record(shared_used, limit);
+            }
         }
     }
     Ok(out)
@@ -327,11 +348,10 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         m.and_then(get)
             .map_or_else(|| "—".into(), |bytes| format!("{:.1}", bytes as f64 / MIB))
     };
-    let pressure = |m: Option<&Memory>| {
-        m.filter(|m| m.samples_with_budget > 0).map_or_else(
-            || "—".into(),
-            |m| format!("{}/{}", m.above_budget, m.samples_with_budget),
-        )
+    let pressure = |m: Option<&Memory>, get: fn(&Memory) -> &BudgetSamples| {
+        m.map(get)
+            .filter(|m| m.count > 0)
+            .map_or_else(|| "—".into(), |m| format!("{}/{}", m.above_budget, m.count))
     };
     row(
         "Memory samples",
@@ -373,7 +393,16 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         mib(a, |m| m.peak_shared),
         mib(b, |m| m.peak_shared),
     );
-    row("DXGI over budget / sampled", pressure(a), pressure(b));
+    row(
+        "DXGI local over budget / sampled",
+        pressure(a, |m| &m.local_budget),
+        pressure(b, |m| &m.local_budget),
+    );
+    row(
+        "DXGI shared over budget / sampled",
+        pressure(a, |m| &m.shared_budget),
+        pressure(b, |m| &m.shared_budget),
+    );
     row(
         "Peak texture staging (MiB)",
         mib(a, |m| m.peak_pools[0]),
@@ -452,7 +481,11 @@ mod tests {
         );
         let out = parse_memory(text, 1000.0, 2000.0).unwrap();
         assert_eq!((out.samples, out.pressured, out.critical), (2, 2, 1));
-        assert_eq!((out.above_budget, out.samples_with_budget), (1, 1));
+        assert_eq!(
+            (out.local_budget.above_budget, out.local_budget.count),
+            (1, 1)
+        );
+        assert_eq!(out.shared_budget.count, 0);
         assert_eq!(
             (out.min_ram, out.min_commit, out.peak_private),
             (Some(200), Some(99), None)
@@ -462,6 +495,29 @@ mod tests {
         assert_eq!(
             parse_memory(text, 1000.0, 1000.0).unwrap().peak_shared,
             Some(0)
+        );
+    }
+
+    #[test]
+    fn shared_budget_uses_only_paired_samples_in_the_interval() {
+        let capture = concat!(
+            "elapsed_ms,physical_available_bytes,commit_available_bytes,process_private_commit_bytes,dxgi_local_used_bytes,dxgi_shared_used_bytes,dxgi_shared_budget_bytes,effective_local_budget_bytes,pressure,critical\n",
+            "0,,,,1,12,10,2,0,0\n",
+            "1000,,,,1,12,10,2,0,0\n",
+            "2000,,,,3,8,8,2,0,0\n",
+            "3000,,,,1,0,0,2,0,0\n",
+            "4000,,,,1,8,,2,0,0\n",
+            "5000,,,,1,,8,2,0,0\n",
+            "6000,,,,1,9,8,2,0,0\n",
+        );
+        let out = parse_memory(capture, 1000.0, 5000.0).unwrap();
+        assert_eq!(
+            (out.shared_budget.above_budget, out.shared_budget.count),
+            (1, 2)
+        );
+        assert_eq!(
+            (out.local_budget.above_budget, out.local_budget.count),
+            (1, 5)
         );
     }
 
