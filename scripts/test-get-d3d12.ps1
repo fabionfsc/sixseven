@@ -51,7 +51,7 @@ try {
     New-Item -ItemType Directory -Path $payload | Out-Null
     [IO.File]::WriteAllText((Join-Path $payload 'D3D12Core.dll'), 'new runtime')
     [IO.File]::WriteAllText((Join-Path $payload 'LICENSE.txt'), 'new license')
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::Open($fixturePackage, [IO.Compression.ZipArchiveMode]::Create)
     try {
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $payload 'D3D12Core.dll'), 'build/native/bin/x64/D3D12Core.dll') | Out-Null
