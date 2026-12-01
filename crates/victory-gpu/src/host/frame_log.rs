@@ -85,6 +85,8 @@ pub(super) struct ReclaimSample {
     pub(super) fence_wait_us: u64,
     // Initial OOM with no retry, a successful retry, or a failed retry.
     pub(super) allocation_oom: [u64; 3],
+    pub(super) sweep_idle_pool_bytes: u64,
+    pub(super) oom_idle_pool_bytes: u64,
 }
 
 pub(super) fn timing_start() -> Option<Instant> {
@@ -109,7 +111,7 @@ impl FrameLog {
         let mut file = BufWriter::new(File::create_new(path)?);
         writeln!(
             file,
-            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed"
+            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes"
         )?;
         let memory = MemoryLog::create(path, now)
             .inspect_err(
@@ -150,9 +152,15 @@ impl FrameLog {
         let [no_retry, recovered, retry_failed] = std::array::from_fn(|i| {
             reclaim.allocation_oom[i].saturating_sub(self.reclaim.allocation_oom[i])
         });
+        let sweep_idle_bytes = reclaim
+            .sweep_idle_pool_bytes
+            .saturating_sub(self.reclaim.sweep_idle_pool_bytes);
+        let oom_idle_bytes = reclaim
+            .oom_idle_pool_bytes
+            .saturating_sub(self.reclaim.oom_idle_pool_bytes);
         writeln!(
             self.file,
-            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes},{sweep_us},{fence_wait_us},{no_retry},{recovered},{retry_failed}",
+            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes},{sweep_us},{fence_wait_us},{no_retry},{recovered},{retry_failed},{sweep_idle_bytes},{oom_idle_bytes}",
             self.frame,
             drawn.saturating_sub(self.drawn)
         )?;
@@ -205,6 +213,8 @@ mod tests {
                 sweep_us: 1000,
                 fence_wait_us: 1000,
                 allocation_oom: [1, 1, 1],
+                sweep_idle_pool_bytes: 200,
+                oom_idle_pool_bytes: 100,
             },
         )
         .unwrap();
@@ -217,6 +227,8 @@ mod tests {
                 sweep_us: 1000,
                 fence_wait_us: 1100,
                 allocation_oom: [1, 1, 1],
+                sweep_idle_pool_bytes: 200,
+                oom_idle_pool_bytes: 100,
             },
             MemorySample::default,
         )
@@ -230,6 +242,8 @@ mod tests {
                 sweep_us: 1320,
                 fence_wait_us: 1600,
                 allocation_oom: [1, 2, 1],
+                sweep_idle_pool_bytes: 1200,
+                oom_idle_pool_bytes: 110,
             },
             || panic!("sampled before the interval"),
         )
@@ -248,6 +262,8 @@ mod tests {
                 sweep_us: 1320,
                 fence_wait_us: 1600,
                 allocation_oom: [3, 2, 2],
+                sweep_idle_pool_bytes: 1200,
+                oom_idle_pool_bytes: 610,
             },
             || panic!("sampled before the interval"),
         )
@@ -263,10 +279,10 @@ mod tests {
         assert_eq!(
             csv,
             concat!(
-                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed\n",
-                "1,12.000,12.000,4,0,0,0,100,0,0,0\n",
-                "2,27.000,15.000,5,2,0,320,500,0,1,0\n",
-                "3,30.000,3.000,0,0,63,0,0,2,0,1\n"
+                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes\n",
+                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0\n",
+                "2,27.000,15.000,5,2,0,320,500,0,1,0,1000,10\n",
+                "3,30.000,3.000,0,0,63,0,0,2,0,1,0,500\n"
             )
         );
     }

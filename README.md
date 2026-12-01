@@ -37,6 +37,8 @@ The frame CSV records elapsed time for completed memory sweeps and completed wai
 
 The frame CSV also tracks initial D3D12 out-of-memory errors handled by the allocation-reclaim helper and records whether the operation skipped, recovered on, or failed its retry.
 
+Reclaimed pool bytes are reported separately for sweeps and immediate out-of-memory recovery. These counters include idle scratch, list upload and preallocated buffers, plus texture and staging pool blocks. Compare them with the DXGI usage samples to see how reported memory usage changed.
+
 Compare captures of the same route and settings.
 
 ```powershell

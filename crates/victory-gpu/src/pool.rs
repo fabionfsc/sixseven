@@ -73,7 +73,7 @@ static HOST_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Trim empty blocks against the applicable DXGI segment and host pressure.
 /// Called once per second with the local and non-local budgets and usage.
-pub(crate) fn room(segments: [Option<[u64; 2]>; 2], urgent: bool) {
+pub(crate) fn room(segments: [Option<[u64; 2]>; 2], urgent: bool) -> u64 {
     let limits = if urgent {
         EMERGENCY_SPARES
     } else {
@@ -82,7 +82,7 @@ pub(crate) fn room(segments: [Option<[u64; 2]>; 2], urgent: bool) {
     let [limit, host_limit] = limits;
     SPARES.store(limit, Ordering::Relaxed);
     HOST_SPARES.store(host_limit, Ordering::Relaxed);
-    trim_idle_blocks(limits);
+    trim_idle_blocks(limits)
 }
 
 /// Apply the emergency spare limits before retrying a failed allocation.

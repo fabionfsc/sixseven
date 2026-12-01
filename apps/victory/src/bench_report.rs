@@ -57,7 +57,13 @@ struct Frame {
     sweep_us: Option<u64>,
     fence_wait_us: Option<u64>,
     allocation_oom: [Option<u64>; 3],
+    idle_pool_bytes: [Option<u64>; 2],
 }
+
+const IDLE_POOL_COLUMNS: [(&str, &str); 2] = [
+    ("sweep_idle_pool_bytes", "Idle pool released by sweeps (MiB)"),
+    ("oom_idle_pool_bytes", "Idle pool released on OOM (MiB)"),
+];
 
 const ALLOCATION_OOM_COLUMNS: [(&str, &str); 3] = [
     ("allocation_oom_no_retry", "Allocation OOMs without retry"),
@@ -100,11 +106,16 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
     let sweep = csv.column("memory_sweep_us").ok();
     let fence_wait = csv.column("checked_fence_wait_us").ok();
     let allocation_oom_columns = ALLOCATION_OOM_COLUMNS.map(|(name, _)| csv.column(name).ok());
+    let idle_pool_columns = IDLE_POOL_COLUMNS.map(|(name, _)| csv.column(name).ok());
     let mut frames = Vec::new();
     for (index, row) in csv.rows.iter().enumerate() {
         let parse = || -> Result<_> {
             let mut allocation_oom = [None; 3];
             for (value, column) in allocation_oom.iter_mut().zip(allocation_oom_columns) {
+                *value = column.map(|column| row[column].parse()).transpose()?;
+            }
+            let mut idle_pool_bytes = [None; 2];
+            for (value, column) in idle_pool_bytes.iter_mut().zip(idle_pool_columns) {
                 *value = column.map(|column| row[column].parse()).transpose()?;
             }
             Ok(Frame {
@@ -119,6 +130,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
                 sweep_us: sweep.map(|column| row[column].parse()).transpose()?,
                 fence_wait_us: fence_wait.map(|column| row[column].parse()).transpose()?,
                 allocation_oom,
+                idle_pool_bytes,
             })
         };
         let next =
@@ -287,6 +299,7 @@ struct Timing {
     sweep: Option<TimeSamples>,
     fence_wait: Option<TimeSamples>,
     allocation_oom: [Option<u64>; 3],
+    idle_pool_bytes: [Option<u64>; 2],
 }
 
 struct FpsLow {
@@ -315,6 +328,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let mut shared_texture_retired_bytes: Option<u64> = None;
     let (mut sweep, mut fence_wait) = (None, None);
     let mut allocation_oom = [None::<u64>; 3];
+    let mut idle_pool_bytes = [None::<u64>; 2];
     // Both CSV times are rounded to microseconds, so their difference can
     // be one microsecond below the written time of the previous present.
     const START_ROUNDING_MS: f64 = 0.001_001;
@@ -326,7 +340,9 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
         times.push(frame.frame_ms);
         TimeSamples::record(&mut sweep, frame.sweep_us);
         TimeSamples::record(&mut fence_wait, frame.fence_wait_us);
-        for (total, value) in allocation_oom.iter_mut().zip(frame.allocation_oom) {
+        let totals = allocation_oom.iter_mut().chain(&mut idle_pool_bytes);
+        let values = frame.allocation_oom.into_iter().chain(frame.idle_pool_bytes);
+        for (total, value) in totals.zip(values) {
             if let Some(value) = value {
                 *total = Some(total.unwrap_or(0).saturating_add(value));
             }
@@ -370,6 +386,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
         sweep,
         fence_wait,
         allocation_oom,
+        idle_pool_bytes,
     })
 }
 
@@ -468,15 +485,16 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
             optional_count(b_timing.allocation_oom[i]),
         );
     }
-    let retired_mib = |timing: &Timing| {
-        timing
-            .shared_texture_retired_bytes
-            .map_or_else(|| "—".into(), |bytes| format!("{:.1}", bytes as f64 / MIB))
+    let mib = |value: Option<u64>| {
+        value.map_or_else(|| "—".into(), |bytes| format!("{:.1}", bytes as f64 / MIB))
     };
+    for (i, (_, label)) in IDLE_POOL_COLUMNS.iter().enumerate() {
+        row(label, mib(a_timing.idle_pool_bytes[i]), mib(b_timing.idle_pool_bytes[i]));
+    }
     row(
         "Shared textures retired (MiB)",
-        retired_mib(&a_timing),
-        retired_mib(&b_timing),
+        mib(a_timing.shared_texture_retired_bytes),
+        mib(b_timing.shared_texture_retired_bytes),
     );
     let slowest_sweep = |timing: &Timing| {
         timing
@@ -630,6 +648,7 @@ mod tests {
             sweep_us: None,
             fence_wait_us: None,
             allocation_oom: [None; 3],
+            idle_pool_bytes: [None; 2],
         });
         let out = timing(&frames, 90.0, 1010.0).unwrap();
         assert_eq!(
@@ -657,6 +676,7 @@ mod tests {
                     sweep_us: None,
                     fence_wait_us: None,
                     allocation_oom: [None; 3],
+                    idle_pool_bytes: [None; 2],
                 }
             })
             .collect();
@@ -756,23 +776,23 @@ mod tests {
     }
 
     #[test]
-    fn timing_totals_allocation_oom_outcomes_in_the_selected_window() {
+    fn timing_totals_reclaim_activity_in_the_selected_window() {
         let path = Path::new("frames.csv");
         let frames = parse_frames(
             concat!(
-                "elapsed_ms,frame_ms,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed\n",
-                "100,100,5,5,5\n200,100,0,2,1\n300,100,0,1,4\n400,100,5,5,5\n"
+                "elapsed_ms,frame_ms,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes\n",
+                "100,100,5,5,5,9999,9999\n200,100,0,2,1,100,0\n300,100,0,1,4,200,0\n400,100,5,5,5,9999,9999\n"
             ),
             path,
         ).unwrap();
         let out = timing(&frames, 100.0, 300.0).unwrap();
         assert_eq!(out.allocation_oom, [Some(0), Some(3), Some(5)]);
+        assert_eq!(out.idle_pool_bytes, [Some(300), Some(0)]);
 
         let legacy = parse_frames("elapsed_ms,frame_ms\n100,100\n", path).unwrap();
-        assert_eq!(
-            timing(&legacy, 0.0, 100.0).unwrap().allocation_oom,
-            [None; 3]
-        );
+        let out = timing(&legacy, 0.0, 100.0).unwrap();
+        assert_eq!(out.allocation_oom, [None; 3]);
+        assert_eq!(out.idle_pool_bytes, [None; 2]);
     }
 
     #[test]

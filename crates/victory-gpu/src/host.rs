@@ -536,6 +536,8 @@ fn sweep_enabled() -> bool {
 static URGENT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SWEEP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SWEEP_IDLE_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OOM_IDLE_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FENCE_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Once a second or after an allocation failure, before a submission starts:
@@ -561,14 +563,14 @@ fn sweep() {
     crate::residency::refresh();
     let segments = host().map_or([None; 2], |host| [host.local_video_memory(), host.shared_video_memory()]);
     crate::residency::refresh_host_buffer_pressure(segments);
-    trim_spare_chunks(if urgent { 0 } else { spare_limit() });
-    trim_list_uploads(if urgent { 0 } else { list_upload_limit() });
+    let mut pool_bytes = trim_spare_chunks(if urgent { 0 } else { spare_limit() });
+    pool_bytes += trim_list_uploads(if urgent { 0 } else { list_upload_limit() });
     trim_preludes(if urgent { 0 } else { prelude_limit() });
     crate::list::trim_idle_lists(urgent);
     if urgent {
-        crate::ahead::discard_idle_buffers();
+        pool_bytes += crate::ahead::discard_idle_buffers() as u64 * crate::ahead::SIZE;
     }
-    crate::pool::room(segments, urgent);
+    pool_bytes += crate::pool::room(segments, urgent);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle(urgent, segments[1]);
     crate::texture::let_go_idle(segments[1]);
@@ -578,7 +580,9 @@ fn sweep() {
     }
     LAST_SWEEP.store(now_ms(), Ordering::Relaxed);
     if let Some(began) = began {
-        SWEEP_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let elapsed_us = began.elapsed().as_micros() as u64;
+        SWEEP_IDLE_POOL_BYTES.fetch_add(pool_bytes, Ordering::Relaxed);
+        SWEEP_US.fetch_add(elapsed_us, Ordering::Relaxed);
     }
 }
 
@@ -1153,6 +1157,8 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
         sweep_us: SWEEP_US.load(Ordering::Relaxed),
         fence_wait_us: FENCE_WAIT_US.load(Ordering::Relaxed),
         allocation_oom: ALLOCATION_OOM.each_ref().map(|count| count.load(Ordering::Relaxed)),
+        sweep_idle_pool_bytes: SWEEP_IDLE_POOL_BYTES.load(Ordering::Relaxed),
+        oom_idle_pool_bytes: OOM_IDLE_POOL_BYTES.load(Ordering::Relaxed),
     }
 }
 
@@ -3215,6 +3221,7 @@ fn reclaim_for_allocation(error: &windows::core::Error, operation: &str) -> bool
     let bytes = bytes + crate::ahead::discard_idle_buffers() as u64 * crate::ahead::SIZE;
     let idle_copies_bytes = crate::shadow::reclaim_idle_copies();
     let idle_heap_bytes = crate::pool::reclaim_idle_blocks();
+    OOM_IDLE_POOL_BYTES.fetch_add(bytes + idle_heap_bytes, Ordering::Relaxed);
     if bytes == 0 && idle_copies_bytes == 0 && idle_heap_bytes == 0 && preludes == 0 && idle_lists == 0 {
         return false;
     }
