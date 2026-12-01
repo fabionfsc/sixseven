@@ -3722,11 +3722,23 @@ impl State {
             // A failed or deferred staging allocation leaves this slot due.
             // Publishing it or marking it served would lose the only retry for
             // some materials.
-            if ahead.is_none()
-                && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
-            {
-                served = false;
-                break;
+            if ahead.is_none() {
+                let deferred = crate::residency::take_staging_deferred();
+                if crate::residency::upload_refused() {
+                    served = false;
+                    break;
+                }
+                if deferred {
+                    served = false;
+                    if required || baking || sync.is_some() {
+                        break;
+                    }
+                    // This upload may need more backing than the next one.
+                    // Keep its slot due for a retry without blocking the pass.
+                    outcome(slot_outcome::HELD);
+                    tells.tell(index, write, Told::Later(frame, most));
+                    continue;
+                }
             }
             if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
                 if let Some(copy) = crate::resource::host_copy(resource) {

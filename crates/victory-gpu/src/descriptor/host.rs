@@ -7271,6 +7271,20 @@ mod tests {
         assert_eq!((order.len(), known.len()), (1, 1));
     }
 
+    #[test]
+    fn deferring_one_upload_leaves_later_slots_due() {
+        let mut q = TextureQueue::default();
+        q.written(30, 1, 0, false);
+        q.written(31, 1, 0, false);
+        let due = q.due(1, 2);
+        let &[first, next] = due.as_slice() else { panic!("expected both slots") };
+        q.later(first.0, first.1, 1, 4);
+        assert_eq!(q.due(1, 2), [next]);
+        let retry = q.due(2, 2);
+        assert!(retry.contains(&first));
+        assert!(retry.contains(&next));
+    }
+
     /// What the pass tells of several slots under one take of the lock ends
     /// as told slot by slot.
     #[test]
