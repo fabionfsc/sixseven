@@ -148,6 +148,40 @@ impl Heap {
 /// the card (a texture names its heaps by place).
 static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 
+/// Releases idle tile backing without waiting for a thread allocating tiles.
+pub(crate) fn reclaim_idle_heaps() -> u64 {
+    let Ok(mut pool) = POOL.try_lock() else {
+        return 0;
+    };
+    let idle = take_idle_heaps(&mut pool, |heap| heap.free_tiles() == HEAP_TILES);
+    let count = idle.len() as u64;
+    let bytes = count * u64::from(HEAP_TILES) * TILE;
+    STATS[3].fetch_sub(bytes, Ordering::Relaxed);
+    STATS[8].fetch_add(count, Ordering::Relaxed);
+    drop(pool);
+    drop(idle);
+    bytes
+}
+
+fn take_idle_heaps<T>(pool: &mut [Option<T>], is_idle: impl Fn(&T) -> bool) -> Vec<T> {
+    let mut idle = Vec::new();
+    for slot in pool {
+        if slot.as_ref().is_some_and(&is_idle) {
+            idle.extend(slot.take());
+        }
+    }
+    idle
+}
+
+#[cfg(test)]
+#[test]
+fn urgent_tile_heap_reclaim_preserves_live_slots() {
+    let mut pool = [Some(HEAP_TILES), None, Some(HEAP_TILES - 1)];
+    assert_eq!(take_idle_heaps(&mut pool, |&free| free == HEAP_TILES), [HEAP_TILES]);
+    assert_eq!(pool, [None, None, Some(HEAP_TILES - 1)]);
+    assert!(take_idle_heaps(&mut pool, |&free| free == HEAP_TILES).is_empty());
+}
+
 /// `count` tiles of one heap, in as many runs as it takes, the lowest free
 /// tiles first (single free tiles are used up before a long run is cut):
 /// the heap, its place in the pool and the runs (first tile, tiles). A new

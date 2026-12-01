@@ -97,7 +97,8 @@ fn trim_idle_blocks([local_limit, host_limit]: [usize; 2]) -> u64 {
     let textures = TEXTURES.try_lock().map_or(0, |mut pool| pool.reclaim(tick, local_limit, true));
     let staging = STAGING.try_lock().map_or(0, |mut pool| pool.reclaim(tick, host_limit, true));
     let pc_textures = PC_TEXTURES.try_lock().map_or(0, |mut pool| pool.reclaim(tick, host_limit, true));
-    textures + staging + pc_textures
+    let tiles = if local_limit == 0 { crate::tiles::reclaim_idle_heaps() } else { 0 };
+    textures + staging + pc_textures + tiles
 }
 
 fn spare_limits(segments: [Option<[u64; 2]>; 2], keep: bool, pressure: bool, critical: bool) -> [usize; 2] {
