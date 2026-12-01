@@ -1712,8 +1712,9 @@ pub(crate) fn reclaim_idle_copies() -> u64 {
         drop(snapshots);
     }
     if let Ok(mut pool) = EXACT.pool.try_lock() {
+        let (_, finished_sub) = crate::host::submissions();
         let before = pool.bytes;
-        let buffers = pool.drain_ready();
+        let buffers = pool.drain_ready(crate::frame::current(), finished_sub);
         bytes += before - pool.bytes;
         drop(pool);
         drop(buffers);
@@ -6628,9 +6629,9 @@ impl<B> ExactPool<B> {
         Some(item)
     }
 
-    /// Drains all already-retired ready buffers (used under host memory
-    /// pressure), leaving still-quarantined entries safely untouched.
-    fn drain_ready(&mut self) -> Vec<B> {
+    /// Drains buffers whose frame delay and GPU retirement have both ended.
+    fn drain_ready(&mut self, now_frame: u64, finished_sub: u64) -> Vec<B> {
+        self.graduate(now_frame, finished_sub);
         let mut drained = Vec::new();
         for (bucket, items) in std::mem::take(&mut self.ready) {
             self.bytes = self.bytes.saturating_sub(bucket.saturating_mul(items.len() as u64));
@@ -6904,10 +6905,10 @@ impl ExactStore {
         }
         let drained = {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-            pool.graduate(now_frame, finished_sub);
             if pressured {
-                pool.drain_ready()
+                pool.drain_ready(now_frame, finished_sub)
             } else {
+                pool.graduate(now_frame, finished_sub);
                 Vec::new()
             }
         };
@@ -7232,17 +7233,26 @@ mod exact_tests {
     }
 
     #[test]
-    fn drain_ready_frees_retired_buffers_without_touching_quarantine() {
+    fn drain_ready_reclaims_newly_eligible_buffers_and_preserves_quarantine() {
         let mut pool: ExactPool<u32> = ExactPool::new();
         let b = EXACT_MIN_ALLOC;
-        assert!(pool.push_ready(b, 10, 3 * b).is_ok());
-        assert!(pool.push_quarantine(5, 20, b, 20, 3 * b).is_ok());
-        assert_eq!(pool.bytes, 2 * b);
+        let limit = 4 * b;
+        assert!(pool.push_ready(b, 10, limit).is_ok());
+        assert!(pool.push_quarantine(5, 20, b, 20, limit).is_ok());
+        assert!(pool.push_quarantine(5, 21, b, 21, limit).is_ok());
+        assert!(pool.push_quarantine(6, 21, b, 22, limit).is_ok());
+        assert_eq!(pool.bytes, limit);
 
-        let drained = pool.drain_ready();
-        assert_eq!(drained, vec![10]);
+        let now = 5 + EXACT_QUARANTINE_FRAMES;
+        assert_eq!(pool.drain_ready(now, 20), vec![10, 20]);
+        assert_eq!(pool.quarantined_count(), 2);
+        assert_eq!(pool.bytes, 2 * b);
+        assert_eq!(pool.drain_ready(now, 21), vec![21]);
         assert_eq!(pool.quarantined_count(), 1);
         assert_eq!(pool.bytes, b);
+        assert_eq!(pool.drain_ready(now + 1, 21), vec![22]);
+        assert_eq!(pool.quarantined_count(), 0);
+        assert_eq!(pool.bytes, 0);
     }
 
     #[test]
