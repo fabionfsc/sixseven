@@ -29,7 +29,8 @@ Start
 4. Choose your settings and press Play.
    "Frame timing CSV" records game frame intervals and draw counts in a new
    file under Logs. The companion -memory.csv records RAM, commit, DXGI usage
-   and idle buffers on the same timeline. Both recordings are off by default.
+   and idle buffers on the same timeline. The log and both CSVs share a run
+   identifier. Both recordings are off by default.
    Use the command below to compare captures of the same route and settings.
      sixseven.exe bench-report baseline.csv candidate.csv --from 30 --to 180
    The report compares the elapsed time covered by both files. Memory data is

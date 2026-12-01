@@ -1980,13 +1980,11 @@ namespace SixSeven
                 // Let the launcher own priority for both startup and live changes.
                 if (!env.ContainsKey("VICTORY_PROCESS_PRIORITY"))
                     env["VICTORY_PROCESS_PRIORITY"] = "normal";
-                logPath = Path.Combine(Store.LogDir, "sixseven-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
+                string run = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N");
+                logPath = Path.Combine(Store.LogDir, "sixseven-" + run + ".log");
                 if (store.Get("frame_csv", "off") == "on" && !env.ContainsKey("VICTORY_BENCH_CSV"))
-                {
-                    string capture = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N");
-                    env["VICTORY_BENCH_CSV"] = Path.Combine(Store.LogDir, "frames-" + capture + ".csv");
-                }
-                log = new StreamWriter(logPath, false, new UTF8Encoding(false));
+                    env["VICTORY_BENCH_CSV"] = Path.Combine(Store.LogDir, "frames-" + run + ".csv");
+                log = new StreamWriter(new FileStream(logPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read), new UTF8Encoding(false));
                 log.AutoFlush = true;
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in env) if (p.Key != "VICTORY_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
