@@ -228,8 +228,10 @@ pub(super) fn rumble(kind: Kind, bt: bool, left: u8, right: u8, seq: u8) -> Vec<
 /// The pads' device side: enumeration, one reader thread per pad, rumble.
 #[cfg(windows)]
 pub(super) mod devices {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
     use std::time::Instant;
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -243,7 +245,7 @@ pub(super) mod devices {
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
     };
-    use windows_sys::Win32::System::IO::CancelIoEx;
+    use windows_sys::Win32::System::IO::{CancelIoEx, CancelSynchronousIo};
 
     use super::{Kind, PadState, kind, parse, rumble};
 
@@ -253,9 +255,8 @@ pub(super) mod devices {
     /// gone): the slot reads empty until a fresh one arrives.
     const STALE_MS: u128 = 500;
 
-    /// One pad: its reader thread's latest reading, and the handle rumble
-    /// writes to. The thread owns the reading loop; the handle stays open
-    /// until the thread has been cancelled and joined.
+    /// One pad and the latest state from its reader. Its input handle stays
+    /// open until the reader stops. The writer owns a separate handle.
     struct Pad {
         kind: Kind,
         bt: bool,
@@ -265,12 +266,87 @@ pub(super) mod devices {
         state: Arc<Mutex<Option<(PadState, Instant)>>>,
         alive: Arc<AtomicBool>,
         reader: Option<std::thread::JoinHandle<()>>,
-        seq: u8,
+        writer: Option<RumbleWriter>,
+    }
+
+    /// At most one pair of motor speeds waits behind a driver call.
+    struct RumbleWriter {
+        pending: Arc<AtomicU32>,
+        thread: JoinHandle<()>,
+    }
+
+    impl RumbleWriter {
+        const READY: u32 = 1 << 16;
+        const STOP: u32 = 1 << 17;
+
+        fn start(run: impl FnOnce(&AtomicU32) + Send + 'static) -> std::io::Result<Self> {
+            let pending = Arc::new(AtomicU32::new(0));
+            let mailbox = Arc::clone(&pending);
+            let thread = thread::Builder::new().name("hid-rumble".into()).spawn(move || run(&mailbox))?;
+            Ok(Self { pending, thread })
+        }
+
+        fn send(&self, left: u8, right: u8) {
+            self.pending.store(Self::READY | u32::from(u16::from_le_bytes([left, right])), Ordering::Release);
+            self.thread.thread().unpark();
+        }
+
+        fn write_pending(pending: &AtomicU32, mut write: impl FnMut(u8, u8)) {
+            loop {
+                match pending.swap(0, Ordering::AcqRel) {
+                    0 => thread::park(),
+                    Self::STOP => break,
+                    speeds => {
+                        let [left, right] = (speeds as u16).to_le_bytes();
+                        write(left, right);
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for RumbleWriter {
+        fn drop(&mut self) {
+            self.pending.store(Self::STOP, Ordering::Release);
+            self.thread.thread().unpark();
+            // SAFETY: the join handle owns a live Windows thread handle.
+            // The worker closes its device handle after the call returns.
+            unsafe { CancelSynchronousIo(self.thread.as_raw_handle()) };
+        }
+    }
+
+    fn open_writer(path: &str, kind: Kind, bt: bool) -> std::io::Result<RumbleWriter> {
+        let path = path.to_owned();
+        RumbleWriter::start(move |pending| {
+            let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+            // SAFETY: a terminated path and plain arguments. Use a distinct
+            // file handle so a blocking ReadFile cannot serialize output.
+            let handle = unsafe {
+                CreateFileW(wide.as_ptr(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                tracing::warn!(error = %std::io::Error::last_os_error(), path, "could not open the HID rumble handle");
+                return;
+            }
+            // SAFETY: this thread owns the successful CreateFileW handle.
+            let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+            let mut seq = 0;
+            RumbleWriter::write_pending(pending, |left, right| {
+                let data = rumble(kind, bt, left, right, seq);
+                seq = (seq + 1) & 0xF;
+                // SAFETY: our handle and a report of the pad's own size.
+                let ok = unsafe { HidD_SetOutputReport(handle.as_raw_handle(), data.as_ptr().cast(), data.len() as u32) };
+                if !ok {
+                    tracing::debug!(path, "a Sony pad took no rumble report");
+                }
+            });
+        })
     }
 
     impl Drop for Pad {
         fn drop(&mut self) {
             self.alive.store(false, Ordering::Relaxed);
+            drop(self.writer.take());
             // SAFETY: our handle; unblocks the reader's ReadFile.
             unsafe { CancelIoEx(self.handle as HANDLE, std::ptr::null()) };
             if let Some(reader) = self.reader.take() {
@@ -302,15 +378,12 @@ pub(super) mod devices {
         }
 
         /// Motor speeds (0 to 255 each) to the pad in `slot`.
-        pub(in crate::modules::gameinput) fn rumble(&mut self, slot: usize, left: u8, right: u8) {
-            self.enumerate();
-            let Some(pad) = self.pads.get_mut(slot) else { return };
-            let data = rumble(pad.kind, pad.bt, left, right, pad.seq);
-            pad.seq = (pad.seq + 1) & 0xF;
-            // SAFETY: our handle and a report of the pad's own size.
-            let ok = unsafe { HidD_SetOutputReport(pad.handle as HANDLE, data.as_ptr().cast(), data.len() as u32) };
-            if !ok {
-                tracing::debug!(path = %pad.path, "a Sony pad took no rumble report");
+        pub(in crate::modules::gameinput) fn rumble(&self, slot: usize, left: u8, right: u8) {
+            if let Some(pad) = self.pads.get(slot)
+                && pad.alive.load(Ordering::Relaxed)
+                && let Some(writer) = &pad.writer
+            {
+                writer.send(left, right);
             }
         }
 
@@ -450,7 +523,44 @@ pub(super) mod devices {
                 }
             }
         };
-        Some(Pad { kind, bt, path: path.to_string(), handle: handle as usize, state, alive, reader: Some(reader), seq: 0 })
+        let writer = match open_writer(path, kind, bt) {
+            Ok(writer) => Some(writer),
+            Err(e) => {
+                tracing::warn!(error = %e, path, "no writer thread for a Sony pad");
+                None
+            }
+        };
+        Some(Pad { kind, bt, path: path.to_string(), handle: handle as usize, state, alive, reader: Some(reader), writer })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn blocked_rumble_keeps_only_the_latest_command() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let (emitted, heard) = channel();
+        let (release, wait) = channel();
+        let (finished, exited) = channel();
+        let timeout = Duration::from_secs(5);
+        let writer = RumbleWriter::start(move |pending| {
+            RumbleWriter::write_pending(pending, |left, right| {
+                emitted.send((left, right)).unwrap();
+                if (left, right) == (1, 2) {
+                    wait.recv_timeout(timeout).unwrap();
+                }
+            });
+            finished.send(()).unwrap();
+        }).unwrap();
+
+        writer.send(1, 2);
+        assert_eq!(heard.recv_timeout(timeout).unwrap(), (1, 2));
+        writer.send(3, 4);
+        writer.send(0, 0);
+        release.send(()).unwrap();
+        assert_eq!(heard.recv_timeout(timeout).unwrap(), (0, 0));
+        drop(writer);
+        exited.recv_timeout(timeout).unwrap();
     }
 }
 
