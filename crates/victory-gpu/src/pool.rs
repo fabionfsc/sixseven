@@ -78,18 +78,22 @@ pub(crate) fn room(segments: [Option<[u64; 2]>; 2], urgent: bool) {
     let [limit, host_limit] = spare_limits(segments, crate::host::keep_freed(), pressure, critical);
     SPARES.store(limit, Ordering::Relaxed);
     HOST_SPARES.store(host_limit, Ordering::Relaxed);
+    trim_idle_blocks(limit, host_limit);
+}
+
+/// Apply the emergency spare limits before retrying a failed allocation.
+pub(crate) fn reclaim_idle_blocks() -> u64 {
+    trim_idle_blocks(SPARE, 0)
+}
+
+fn trim_idle_blocks(local_limit: usize, host_limit: usize) -> u64 {
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
-    if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
-    }
-    if let Ok(mut pool) = STAGING.try_lock() {
-        pool.reclaim(tick, host_limit, true);
-    }
-    if let Ok(mut pool) = PC_TEXTURES.try_lock() {
-        pool.reclaim(tick, host_limit, true);
-    }
+    let textures = TEXTURES.try_lock().map_or(0, |mut pool| pool.reclaim(tick, local_limit, true));
+    let staging = STAGING.try_lock().map_or(0, |mut pool| pool.reclaim(tick, host_limit, true));
+    let pc_textures = PC_TEXTURES.try_lock().map_or(0, |mut pool| pool.reclaim(tick, host_limit, true));
+    textures + staging + pc_textures
 }
 
 fn spare_limits(segments: [Option<[u64; 2]>; 2], keep: bool, pressure: bool, critical: bool) -> [usize; 2] {
@@ -413,7 +417,7 @@ impl<B: Clone> Pool<B> {
         self.reclaim(now, limit.load(Ordering::Relaxed), false);
     }
 
-    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
+    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> u64 {
         let block_size = self.size();
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
@@ -429,6 +433,7 @@ impl<B: Clone> Pool<B> {
         // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
         let previous = std::mem::replace(&mut self.spare, most);
+        let mut released = 0;
         if sweep || any || most < previous {
             let mut spare = 0;
             for block in &mut self.blocks {
@@ -436,10 +441,12 @@ impl<B: Clone> Pool<B> {
                     spare += 1;
                     if spare > most {
                         *block = None;
+                        released += block_size;
                     }
                 }
             }
         }
+        released
     }
 
     /// Free ranges exclude both live pieces and pieces still resting.
@@ -1174,16 +1181,16 @@ mod tests {
         for i in 0..12 {
             pool.add(i, 0);
         }
-        pool.reclaim(0, SPARE_KEPT, true);
+        assert_eq!(pool.reclaim(0, SPARE_KEPT, true), (12 - STAGING_KEPT as u64) * BLOCK);
         assert_eq!(pool.blocks(), STAGING_KEPT + 1);
-        pool.reclaim(REST - 1, SPARE, true);
+        assert_eq!(pool.reclaim(REST - 1, SPARE, true), (STAGING_KEPT - SPARE) as u64 * BLOCK);
         assert_eq!(pool.blocks(), SPARE + 1);
         assert_eq!(pool.resting.len(), 1);
-        pool.reclaim(REST, 0, true);
+        assert_eq!(pool.reclaim(REST, 0, true), SPARE as u64 * BLOCK);
         assert_eq!(pool.blocks(), 1);
         assert!(pool.resting.is_empty());
         pool.give(held, REST);
-        pool.reclaim(2 * REST, 0, true);
+        assert_eq!(pool.reclaim(2 * REST, 0, true), BLOCK);
         assert_eq!(pool.blocks(), 0);
     }
 

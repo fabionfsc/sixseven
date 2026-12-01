@@ -3091,10 +3091,11 @@ fn reclaim_for_allocation(error: &windows::core::Error, operation: &str) -> bool
     let idle_lists = crate::list::trim_idle_lists(true);
     let bytes = bytes + crate::ahead::discard_idle_buffers() as u64 * crate::ahead::SIZE;
     let idle_copies_bytes = crate::shadow::reclaim_idle_copies();
-    if bytes == 0 && idle_copies_bytes == 0 && preludes == 0 && idle_lists == 0 {
+    let idle_heap_bytes = crate::pool::reclaim_idle_blocks();
+    if bytes == 0 && idle_copies_bytes == 0 && idle_heap_bytes == 0 && preludes == 0 && idle_lists == 0 {
         return false;
     }
-    tracing::info!(operation, bytes, idle_copies_bytes, preludes, idle_lists, "released idle resources before retrying a D3D12 allocation");
+    tracing::info!(operation, bytes, idle_copies_bytes, idle_heap_bytes, preludes, idle_lists, "released idle resources before retrying a D3D12 allocation");
     true
 }
 
