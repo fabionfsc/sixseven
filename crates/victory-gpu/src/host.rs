@@ -268,7 +268,7 @@ fn checked_fence_value(
     Ok(completed)
 }
 
-fn completed_fence(device: &ID3D12Device, fence: &ID3D12Fence) -> windows::core::Result<u64> {
+pub(crate) fn completed_fence(device: &ID3D12Device, fence: &ID3D12Fence) -> windows::core::Result<u64> {
     // SAFETY: both queries only read live D3D12 objects.
     unsafe { checked_fence_value(fence.GetCompletedValue(), || device.GetDeviceRemovedReason()) }
 }

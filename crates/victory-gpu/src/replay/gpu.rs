@@ -1,9 +1,11 @@
 //! Small D3D12 helpers the recorder and the replayer share.
 
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::CreateEventW;
 use windows::core::{Interface, Result};
 
 use super::wire;
@@ -13,15 +15,11 @@ pub(super) struct Worker {
     pub(super) device: ID3D12Device,
     pub(super) queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
-    event: HANDLE,
+    event: OwnedHandle,
     value: u64,
     /// Allocator, list, and the fence value its last run ends with.
     lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64)>,
 }
-
-// SAFETY: D3D12 objects are free-threaded; a worker is used by one thread
-// at a time (`&mut self`).
-unsafe impl Send for Worker {}
 
 impl Worker {
     pub(super) fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Worker> {
@@ -31,7 +29,7 @@ impl Worker {
                 device: device.clone(),
                 queue: queue.clone(),
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                event: CreateEventW(None, false, false, None)?,
+                event: OwnedHandle::from_raw_handle(CreateEventW(None, false, false, None)?.0),
                 value: 0,
                 lists: Vec::new(),
             })
@@ -40,9 +38,9 @@ impl Worker {
 
     /// Records a list and sends it; the value [`Worker::wait`] takes.
     pub(super) fn send(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<u64> {
+        let done = crate::host::completed_fence(&self.device, &self.fence)?;
         // SAFETY: lists and allocators of ours whose last run has finished.
         unsafe {
-            let done = self.fence.GetCompletedValue();
             let i = match self.lists.iter().position(|l| l.2 <= done) {
                 Some(i) => i,
                 None => {
@@ -81,15 +79,10 @@ impl Worker {
         self.wait(self.value)
     }
 
-    pub(super) fn wait(&self, value: u64) -> Result<()> {
-        // SAFETY: our fence and event.
-        unsafe {
-            if self.fence.GetCompletedValue() < value {
-                self.fence.SetEventOnCompletion(value, self.event)?;
-                WaitForSingleObject(self.event, INFINITE);
-            }
-            self.device.GetDeviceRemovedReason()
-        }
+    pub(super) fn wait(&mut self, value: u64) -> Result<()> {
+        crate::host::wait_for_fence(&self.device, &self.fence, value, HANDLE(self.event.as_raw_handle()))?;
+        // SAFETY: a plain query of our live device.
+        unsafe { self.device.GetDeviceRemovedReason() }
     }
 
     /// Sends and waits.
