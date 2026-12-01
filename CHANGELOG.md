@@ -2,6 +2,15 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.6
+
+- Apply local DXGI budget pressure to speculative staging and idle upload caches on unified-memory GPUs (`924d43`, `77e6ba`).
+- Recover fully idle texture and tile heaps, reuse larger free regions at zero spare capacity, and return cancelled placements immediately (`630494`, `98c2df`, `33bad6`, `a089d7`).
+- Retry allocations after concurrent reclaim, refresh pressure when a retry also runs out of memory, and reclaim completed exact-view buffers before retrying (`b981d1`, `3f28d4`, `d6717d`).
+- Track shared texture reclaim by the current host copy and fix stale descriptor metadata and concurrent prefetch timestamps (`e9a105`, `5b564e`, `120b34`).
+- Validate pipeline stream records, verify the Agility SDK before replacing installed files, and move Sony controller rumble off the input thread (`515a16`, `707f9b`, `814999`).
+- Expand benchmark reporting with frame-time tails, system commit, DXGI budgets, pre-sweep waits, retry results, and tile heap usage (`f01fcc`, `3e4469`, `6957a2`, `e3cda1`, `e2db5a`, `6e3e2b`).
+
 ## v0.1.0-preview.5
 
 - Trim idle texture uploads against the DXGI shared memory budget and reserve space for uploads required by the current frame (`ee95e2`, `9741f3`).
