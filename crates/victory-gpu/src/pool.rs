@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -420,6 +420,12 @@ impl<B: Clone> Pool<B> {
         self.resting.push_back((now + REST, piece));
     }
 
+    /// Returns a reservation after an unpublished resource was dropped.
+    fn cancel(&mut self, piece: Piece) {
+        let block = self.blocks[piece.block].as_mut().expect("a reserved piece keeps its block");
+        block.free.give(piece.start, piece.len);
+    }
+
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
@@ -579,6 +585,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
 struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
+    published: AtomicBool,
     piece: Piece,
     pc: bool,
 }
@@ -617,10 +624,12 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            if gone.pc {
-                lock(&PC_TEXTURES).give(gone.piece, now());
+            let pool = if gone.pc { &PC_TEXTURES } else { &TEXTURES };
+            let mut pool = lock(pool);
+            if gone.published.load(Ordering::Acquire) {
+                pool.give(gone.piece, now());
             } else {
-                lock(&TEXTURES).give(gone.piece, now());
+                pool.cancel(gone.piece);
             }
         }
         left
@@ -807,13 +816,23 @@ fn give_back_with(
     piece: Piece,
     pc: bool,
 ) -> windows::core::Result<ID3D12Resource> {
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, pc }));
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        published: AtomicBool::new(false),
+        piece,
+        pc,
+    }));
     // SAFETY: this owns the initial reference to our COM object. On success
     // the texture keeps a separate reference.
     let object = unsafe { IUnknown::from_raw(made.cast()) };
     let result = unsafe { texture.SetPrivateDataInterface(&KEY, &object) };
     match result {
-        Ok(()) => Ok(texture),
+        Ok(()) => {
+            // SAFETY: object still owns the initial reference here.
+            unsafe { (*made).published.store(true, Ordering::Release) };
+            Ok(texture)
+        }
         Err(error) => {
             drop(texture);
             Err(error)
@@ -1039,7 +1058,7 @@ unsafe fn texture_in_with(
                     "CreatePlacedResource failed in pool"
                 );
             }
-            lock(pool).give(piece, now());
+            lock(pool).cancel(piece);
             None
         }
     }
@@ -1048,6 +1067,28 @@ unsafe fn texture_in_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_placement_is_reusable_without_releasing_published_pieces() {
+        let mut pool = Pool::new(SPARE, BLOCK);
+        let (published, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1u32)).unwrap();
+        let (cancelled, _, _) = pool
+            .take(BLOCK / 2, 1, 0, || panic!("the original block has space"))
+            .unwrap();
+        pool.give(published, 0);
+        pool.cancel(cancelled);
+        assert_eq!(pool.free_bytes(), BLOCK / 2);
+        assert_eq!(pool.resting_bytes, BLOCK / 2);
+        let (reused, _, again) = pool
+            .take(BLOCK / 2, 1, 0, || panic!("the cancelled range is reusable"))
+            .unwrap();
+        assert_eq!(reused, cancelled);
+        assert!(again);
+        assert_eq!(pool.reclaim(REST - 1, 0, true), 0);
+        assert_eq!(pool.free_bytes(), 0);
+        assert_eq!(pool.reclaim(REST, 0, true), 0);
+        assert_eq!(pool.free_bytes(), BLOCK / 2);
+    }
 
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
