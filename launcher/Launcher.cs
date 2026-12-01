@@ -1899,7 +1899,7 @@ namespace SixSeven
                     if (total == 0) total = 25758;
                     int last = 0;
                     Stage("Translating the title's shaders", "Once per version of SixSeven and set of switches: a few minutes.", -1, 0);
-                    int code = RunTool("shaders \"" + Path.GetDirectoryName(exe) + "\"", toolEnv, prepLog, delegate(string line)
+                    int code = RunTool("shaders " + QuotePath(Path.GetDirectoryName(exe)), toolEnv, prepLog, delegate(string line)
                     {
                         Match m = Regex.Match(line, @"^(\d+) shaders in the cache");
                         if (!m.Success) return;
@@ -1945,6 +1945,13 @@ namespace SixSeven
                 string text = e.Message;
                 Ui(delegate { BackToLauncher("Could not prepare: " + text); });
             }
+        }
+
+        internal static string QuotePath(string path)
+        {
+            // A trailing backslash must be escaped so it cannot escape the closing quote.
+            int trailing = path.Length - path.TrimEnd('\\').Length;
+            return "\"" + path + new string('\\', trailing) + "\"";
         }
 
         static ProcessStartInfo Info(string exe, string arguments, string folder, Dictionary<string, string> env)
@@ -2031,7 +2038,7 @@ namespace SixSeven
                 parts.Sort(StringComparer.Ordinal);
                 log.WriteLine("# launcher " + Application.ProductVersion + "; card: " + card.Name + string.Format(" {0:0.#} GB", card.Gb) + "; console=" + console + "; display=" + store.Get("display", "fullscreen") + "; switches: " + string.Join(" ", parts.ToArray()));
                 Process p2 = new Process();
-                p2.StartInfo = Info(Victory, "run \"" + exe + "\" --console " + console + " --execute", here, env);
+                p2.StartInfo = Info(Victory, "run " + QuotePath(exe) + " --console " + console + " --execute", here, env);
                 StreamWriter w = log;
                 DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
                 {
