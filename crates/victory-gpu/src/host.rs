@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{HRESULT, Interface, PCWSTR, w};
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -1058,10 +1058,10 @@ fn frame_memory_sample_reads_windows_process_and_commit_counters() {
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
 /// draws nothing at seconds per frame.
-static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
+static ON_FAILURE: OnceLock<fn(&str, u32) -> !> = OnceLock::new();
 
 /// Sets what a host GPU failure does (the runtime's crash report).
-pub fn on_failure(report: fn(&str) -> !) {
+pub fn on_failure(report: fn(&str, u32) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
@@ -1069,11 +1069,30 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    report_failure(what, None)
+}
+
+pub(crate) fn fail_with_code(what: std::fmt::Arguments, code: HRESULT) -> ! {
+    report_failure(what, Some(code))
+}
+
+fn failure_exit_code(operation: Option<HRESULT>, removal: Option<HRESULT>) -> u32 {
+    // A removal reason can be more specific than DXGI_ERROR_DEVICE_REMOVED.
+    let code = match operation {
+        None | Some(DXGI_ERROR_DEVICE_REMOVED) => removal.or(operation),
+        _ => operation,
+    };
+    code.unwrap_or(windows::Win32::Foundation::E_FAIL).0 as u32
+}
+
+fn report_failure(what: std::fmt::Arguments, operation: Option<HRESULT>) -> ! {
     let mut text = what.to_string();
+    let mut removal = None;
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             text.push_str(&format!("; device removed: {e}"));
+            removal = Some(e.code());
             log_removal_context();
         }
         match host.log_messages() {
@@ -1084,14 +1103,29 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             None => {}
         }
     }
+    let code = failure_exit_code(operation, removal);
+    text.push_str(&format!("; exit code 0x{code:08X}"));
     tracing::error!("{text}");
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
     eprintln!("host GPU failure: {text}");
     match ON_FAILURE.get() {
-        Some(report) => report(&text),
+        Some(report) => report(&text, code),
         None => std::process::abort(),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn failure_exit_code_keeps_the_operation_error_or_a_specific_removal_reason() {
+    use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
+
+    assert_eq!(failure_exit_code(Some(E_OUTOFMEMORY), None), E_OUTOFMEMORY.0 as u32);
+    assert_eq!(failure_exit_code(Some(E_OUTOFMEMORY), Some(DXGI_ERROR_DEVICE_HUNG)), E_OUTOFMEMORY.0 as u32);
+    assert_eq!(failure_exit_code(Some(DXGI_ERROR_DEVICE_REMOVED), Some(DXGI_ERROR_DEVICE_HUNG)), DXGI_ERROR_DEVICE_HUNG.0 as u32);
+    assert_eq!(failure_exit_code(Some(DXGI_ERROR_DEVICE_REMOVED), None), DXGI_ERROR_DEVICE_REMOVED.0 as u32);
+    assert_eq!(failure_exit_code(None, Some(DXGI_ERROR_DEVICE_HUNG)), DXGI_ERROR_DEVICE_HUNG.0 as u32);
+    assert_eq!(failure_exit_code(None, None), E_FAIL.0 as u32);
 }
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
@@ -4597,7 +4631,7 @@ fn relay_worker() {
                     Ok(value) => value,
                     Err(e) => {
                         drop(line);
-                        fail(format_args!("relay could not confirm GPU completion ({e})"));
+                        fail_with_code(format_args!("relay could not confirm GPU completion ({e})"), e.code());
                     }
                 };
                 let n = landable(&fences, completed);
@@ -4627,7 +4661,7 @@ fn relay_worker() {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 if let Err(e) = wait_for_fence(&host.device, &host.fence, target, event) {
-                    fail(format_args!("relay could not wait for GPU fence {target} ({e})"));
+                    fail_with_code(format_args!("relay could not wait for GPU fence {target} ({e})"), e.code());
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -5705,7 +5739,7 @@ impl Host {
                 })()
             };
             if let Err(e) = recorded {
-                fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+                fail_with_code(format_args!("host copies in the card's memory could not be brought up to date ({e})"), e.code());
             }
             used.push((false, sync));
         }
@@ -5909,7 +5943,10 @@ impl Host {
             };
             match recorded {
                 Ok(list) => plan.check = Some(list),
-                Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
+                Err(e) => fail_with_code(
+                    format_args!("the compare of host copies in the card's memory could not be recorded ({e})"),
+                    e.code(),
+                ),
             }
             plan.lists.push((true, check));
         }
@@ -6193,7 +6230,10 @@ impl Host {
         };
         let after = match ran {
             Ok(after) => after,
-            Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)")),
+            Err(e) => fail_with_code(
+                format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)"),
+                e.code(),
+            ),
         };
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
@@ -6497,7 +6537,7 @@ impl Host {
                 })()
             };
             if let Err(e) = ran {
-                fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e})"));
+                fail_with_code(format_args!("what shaders wrote to the card's memory could not be fetched ({e})"), e.code());
             }
             {
                 use crate::shadow::CARD_STATS;
@@ -6806,7 +6846,7 @@ impl Host {
         crate::timeline::sent(sending, h.fence, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
         self.card_sent();
         if let Err(e) = signalled {
-            fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+            fail_with_code(format_args!("a submission sent ahead could not be followed by a signal ({e})"), e.code());
         }
         split.part(5);
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -6891,12 +6931,12 @@ impl Host {
                         })
                         .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
                         .collect();
-                    fail(format_args!(
+                    fail_with_code(format_args!(
                         "host GPU could not confirm {flights} submissions sent ahead (VICTORY_LATE_WAIT=1) of {} lists ({e}){}{}",
                         runs.len(),
                         self.removal_data(&runs),
                         last_notes(&runs)
-                    ));
+                    ), e.code());
                 }
                 submitting(3, flights);
                 let copying = std::time::Instant::now();
@@ -7401,7 +7441,7 @@ impl Host {
             self.card_sent();
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
-                fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+                fail_with_code(format_args!("a submission sent ahead could not be followed by a signal ({e})"), e.code());
             }
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
@@ -7473,8 +7513,8 @@ impl Host {
                 stood(started);
                 working(true);
                 if let Err(e) = waited {
-                    fail(format_args!("host GPU could not confirm fence {} for {} lists ({e}){}{}",
-                        *submitted, runs.len(), self.removal_data(runs), last_notes(runs)));
+                    fail_with_code(format_args!("host GPU could not confirm fence {} for {} lists ({e}){}{}",
+                        *submitted, runs.len(), self.removal_data(runs), last_notes(runs)), e.code());
                 }
             }
             // With timing on each group is one of `runs` (and the compare
@@ -7985,7 +8025,7 @@ impl HostList {
                 tracing::error!(?ram_and_commit, ?video_memory,
                     "out of memory while recording a host command list (bytes)");
             }
-            fail(format_args!("a host command list did not close ({e})"));
+            fail_with_code(format_args!("a host command list did not close ({e})"), e.code());
         }
     }
 
@@ -8084,7 +8124,7 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         if let Err(e) = self.try_reset() {
-            fail(format_args!("a host command list did not reset ({e})"));
+            fail_with_code(format_args!("a host command list did not reset ({e})"), e.code());
         }
     }
 
@@ -8098,7 +8138,7 @@ impl HostList {
                 tracing::warn!(error = %e, "discarding a completed command list after an out-of-memory reset");
                 false
             }
-            Err(e) => fail(format_args!("a completed host command list did not reset ({e})")),
+            Err(e) => fail_with_code(format_args!("a completed host command list did not reset ({e})"), e.code()),
         }
     }
 
@@ -8627,7 +8667,7 @@ impl HostList {
             })
         };
         if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
+            fail_with_code(format_args!("a host state prelude did not record ({e})"), e.code());
         }
         list.cast().ok()
     }

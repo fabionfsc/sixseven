@@ -321,7 +321,7 @@ impl Worker {
             }
             value += 1;
             if let Err(e) = self.copy(&jobs, value) {
-                crate::host::fail(format_args!("asynchronous texture upload failed: {e}"));
+                crate::host::fail_with_code(format_args!("asynchronous texture upload failed: {e}"), e.code());
             }
             finish(jobs);
         }
