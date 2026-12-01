@@ -3141,7 +3141,7 @@ const LIST_UPLOAD_POOL_PRESSURED: u64 = 16 << 20;
 static LIST_UPLOAD_POOL: Mutex<(Vec<ListUpload>, u64)> = Mutex::new((Vec::new(), 0));
 
 fn take_list_upload(host: &Host, size: u64, shared: bool) -> Option<ListUpload> {
-    let alloc_size = size.max(64 << 10).next_power_of_two();
+    let alloc_size = size.max(64 << 10).checked_next_power_of_two()?;
     if alloc_size <= LIST_UPLOAD_MAX_BUCKET {
         let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = pool.0.iter().position(|u| u.shared == shared && u.size == alloc_size) {
@@ -3151,7 +3151,7 @@ fn take_list_upload(host: &Host, size: u64, shared: bool) -> Option<ListUpload> 
         }
     }
     let make_size = if alloc_size <= LIST_UPLOAD_MAX_BUCKET { alloc_size } else { size };
-    let (buffer, data) = if shared { host.shared_buffer(make_size)? } else { host.upload_buffer(make_size)? };
+    let (buffer, data) = if shared { host.shared_buffer(make_size)? } else { host.make_upload_buffer(make_size, true)? };
     name(&buffer, || format!("list upload {make_size:#x}"));
     Some(ListUpload { buffer, data: data as usize, size: make_size, shared })
 }
@@ -11047,10 +11047,18 @@ impl Host {
         &self.queue
     }
 
-    /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        self.make_read_back_buffer(size, false)
+    }
+
+    /// A read-back buffer needed by a live title command list.
+    pub(crate) fn read_back_buffer_for_list(&self, size: u64) -> Option<ID3D12Resource> {
+        self.make_read_back_buffer(size, true)
+    }
+
+    fn make_read_back_buffer(&self, size: u64, reclaim: bool) -> Option<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -11068,28 +11076,38 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
+        let make = || {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a read-back buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )?;
+            }
+            buffer.ok_or_else(windows::core::Error::empty)
         };
+        let made = if reclaim { allocate_with_reclaim("list read-back buffer", make) } else { make() };
         match made {
-            Ok(()) => buffer,
+            Ok(buffer) => Some(buffer),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
             }
         }
     }
 
+    /// A buffer in the upload heap, mapped for writing.
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.make_upload_buffer(size, false)
+    }
+
+    fn make_upload_buffer(&self, size: u64, reclaim: bool) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -11109,33 +11127,32 @@ impl Host {
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
+        let make = || {
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of an upload buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
                     &heap,
                     not_resident(),
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
                     &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    b.Map(0, None, Some(&mut data))
-                })
+                )?;
+                let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+                resident(&self.device, &buffer)?;
+                buffer.Map(0, None, Some(&mut data))?;
+                Ok((buffer, data.cast()))
+            }
         };
-        #[cfg(feature = "diagnostics")]
-        if made.is_ok()
-            && let Some(b) = &buffer
-        {
-            crate::book::made(b, || "an upload buffer".into());
-        }
+        let made = if reclaim { allocate_with_reclaim("list upload buffer", make) } else { make() };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok((buffer, data)) => {
+                #[cfg(feature = "diagnostics")]
+                crate::book::made(&buffer, || "an upload buffer".into());
+                Some((buffer, data))
+            }
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
