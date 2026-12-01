@@ -70,13 +70,11 @@ const STAGING_KEPT: usize = 8;
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 static HOST_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
-/// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
-/// Asked once a second.
-pub(crate) fn room(memory: Option<[u64; 4]>) {
+/// Trim empty blocks against the applicable DXGI segment and host pressure.
+/// Called once per second with the local and non-local budgets and usage.
+pub(crate) fn room(segments: [Option<[u64; 2]>; 2]) {
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
-    let host_limit = host_spares(limit, pressure, crate::residency::critical_memory());
+    let [limit, host_limit] = spare_limits(segments, crate::host::keep_freed(), pressure, crate::residency::critical_memory());
     SPARES.store(limit, Ordering::Relaxed);
     HOST_SPARES.store(host_limit, Ordering::Relaxed);
     let tick = now();
@@ -93,19 +91,24 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-fn host_spares(normal: usize, pressure: bool, critical: bool) -> usize {
-    if critical {
+fn spare_limits(segments: [Option<[u64; 2]>; 2], keep: bool, pressure: bool, critical: bool) -> [usize; 2] {
+    let [local, shared] = segments;
+    // Unified-memory adapters report zero for the non-local segment.
+    let host_memory = if shared == Some([0, 0]) { local } else { shared };
+    let keep = keep && !pressure;
+    let host_limit = if critical || host_memory.is_some_and(|[budget, used]| budget != 0 && used >= budget) {
         0
     } else if pressure {
         1
     } else {
-        normal
-    }
+        spares(host_memory, keep)
+    };
+    [spares(local, keep), host_limit]
 }
 
-fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+fn spares(memory: Option<[u64; 2]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
         _ => SPARE,
     }
 }
@@ -1111,15 +1114,20 @@ mod tests {
     }
 
     #[test]
-    fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
-        assert_eq!(spares(None, true), SPARE);
-        assert_eq!(host_spares(SPARE_KEPT, false, false), SPARE_KEPT);
-        assert_eq!(host_spares(SPARE_KEPT, true, false), 1);
-        assert_eq!(host_spares(SPARE_KEPT, false, true), 0);
-        assert_eq!(host_spares(SPARE_KEPT, true, true), 0);
+    fn empty_blocks_follow_their_segment_budget_and_host_pressure() {
+        let roomy = Some([100, 84]);
+        let tight = Some([100, 85]);
+        let full = Some([100, 100]);
+        assert_eq!(spare_limits([roomy, tight], true, false, false), [SPARE_KEPT, SPARE]);
+        assert_eq!(spare_limits([tight, roomy], true, false, false), [SPARE, SPARE_KEPT]);
+        assert_eq!(spare_limits([roomy, full], true, false, false), [SPARE_KEPT, 0]);
+        assert_eq!(spare_limits([roomy, None], true, false, false), [SPARE_KEPT, SPARE]);
+        assert_eq!(spare_limits([roomy, Some([0, 0])], true, false, false), [SPARE_KEPT, SPARE_KEPT]);
+        assert_eq!(spare_limits([full, Some([0, 0])], true, false, false), [SPARE, 0]);
+        assert_eq!(spare_limits([roomy, roomy], false, false, false), [SPARE, SPARE]);
+        assert_eq!(spare_limits([roomy, roomy], true, true, false), [SPARE, 1]);
+        assert_eq!(spare_limits([roomy, roomy], true, true, true), [SPARE, 0]);
+        assert_eq!(spare_limits([roomy, roomy], true, false, true), [SPARE_KEPT, 0]);
     }
 
     #[test]

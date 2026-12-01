@@ -525,7 +525,8 @@ fn sweep() {
     trim_list_uploads(list_upload_limit());
     trim_preludes(prelude_limit());
     crate::list::trim_idle_lists(false);
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let segments = host().map_or([None; 2], |host| [host.local_video_memory(), host.shared_video_memory()]);
+    crate::pool::room(segments);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
