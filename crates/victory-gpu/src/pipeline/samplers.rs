@@ -122,7 +122,7 @@ fn aniso_point_mip(device: &ID3D12Device) -> bool {
     *SUPPORTED.get_or_init(|| {
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
         // SAFETY: the feature query writes the structure of the given size
-        // (as `host::HostPipeline::new` asks it).
+        // (as `host::HostPipeline::build` asks it).
         unsafe {
             device.CheckFeatureSupport(
                 D3D12_FEATURE_D3D12_OPTIONS19,

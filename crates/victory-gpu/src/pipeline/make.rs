@@ -27,7 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
-use super::host::{GraphicsState, HostPipeline};
+use super::host::{BuildError, GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -37,6 +37,9 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    build_lock: Mutex<()>,
+    /// The next eligible time after the first out-of-memory failure, or zero.
+    retry_at: AtomicU64,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -150,6 +153,8 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            build_lock: Mutex::new(()),
+            retry_at: AtomicU64::new(0),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -159,16 +164,36 @@ impl Pending {
         &self.key
     }
 
+    fn retry_delayed(&self) -> bool {
+        let retry = self.retry_at.load(Ordering::Acquire);
+        retry != 0 && (crate::host::coarse_ms() < retry || crate::residency::upload_refused())
+    }
+
     fn make(&self) {
-        self.made.get_or_init(|| {
+        let _build = self.build_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.made.get().is_none() && !self.retry_delayed() {
             let began = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+            let made = HostPipeline::build(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-            made
-        });
+            self.complete_attempt(made, crate::host::coarse_ms());
+        }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
+    }
+
+    fn complete_attempt(&self, made: Result<HostPipeline, BuildError>, now: u64) {
+        if matches!(made, Err(BuildError::OutOfMemory)) && self.retry_at.load(Ordering::Relaxed) == 0 {
+            self.retry_at.store(now.saturating_add(500), Ordering::Release);
+        } else {
+            let _ = self.made.set(made.ok());
+        }
+    }
+
+    fn reopen_retry(&self) {
+        if self.retry_at.load(Ordering::Acquire) != 0 && self.made.get().is_none() {
+            self.queue_state.store(NOT_QUEUED, Ordering::Release);
+        }
     }
 }
 
@@ -184,6 +209,7 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     }
     match p.made.get() {
         Some(Some(_)) => None,
+        None if p.retry_at.load(Ordering::Acquire) != 0 => Some("retrying after an out-of-memory failure".into()),
         None => Some("being made".into()),
         Some(None) => {
             let failed: Vec<String> = p
@@ -267,7 +293,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
     }
-    if p.made.get().is_none() {
+    if p.made.get().is_none() && !p.retry_delayed() {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
     }
@@ -339,7 +365,7 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.retry_delayed() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -473,12 +499,15 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    if p.queue_state.load(Ordering::Relaxed) >= priority {
+    if p.queue_state.load(Ordering::Acquire) >= priority
+        || (priority != REQUESTED && p.retry_at.load(Ordering::Acquire) != 0)
+    {
         return;
     }
     if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+        if p.queue_state.compare_exchange(NOT_QUEUED, MAKING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             p.make();
+            p.reopen_retry();
         }
         return;
     }
@@ -552,12 +581,14 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only);
+                        let was_slow = p.was_slow.swap(false, Ordering::Relaxed);
                         p.make();
-                        if p.was_slow.load(Ordering::Relaxed) {
+                        if was_slow {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
                             AVAILABLE.notify_all();
                         }
+                        p.reopen_retry();
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {
@@ -596,6 +627,28 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn out_of_memory_reopens_the_pipeline_for_one_demand_retry() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&p, EARLY, true), Some(true));
+        assert_eq!(queue.push_as(&p, REQUESTED, true), Some(false));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &p));
+
+        p.complete_attempt(Err(BuildError::OutOfMemory), 100);
+        assert_eq!(p.retry_at.load(Ordering::Relaxed), 600);
+        assert!(p.made.get().is_none());
+        p.reopen_retry();
+        assert_eq!(queue.push_as(&p, REQUESTED, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &p));
+        assert!(queue.pop(false, 1).is_none());
+
+        p.complete_attempt(Err(BuildError::OutOfMemory), 600);
+        p.reopen_retry();
+        assert!(matches!(p.made.get(), Some(None)));
+        assert_eq!(queue.push_as(&p, REQUESTED, false), None);
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
