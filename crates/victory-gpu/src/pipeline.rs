@@ -497,7 +497,9 @@ pub(crate) fn hold_present() -> bool {
         return false;
     }
     let waiting = make::waiting();
-    let hold = waiting >= MANY && SINCE.get().is_none_or(|since| since.elapsed() < MOST);
+    let hold = waiting >= MANY
+        && SINCE.get().is_none_or(|since| since.elapsed() < MOST)
+        && !crate::residency::pipeline_memory_pressure().1;
     if hold {
         let _ = SINCE.get_or_init(std::time::Instant::now);
         HELD.fetch_add(1, Relaxed);

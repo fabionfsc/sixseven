@@ -22,6 +22,7 @@ pub(crate) fn available_memory() -> Option<[u64; 2]> {
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 static RECLAIM_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -66,6 +67,7 @@ fn sample_commit(now: u64) -> u64 {
             .is_ok()
         && let Some(status) = memory_status()
     {
+        AVAILABLE_PHYSICAL.store(status.ullAvailPhys, Ordering::Relaxed);
         AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
@@ -202,6 +204,15 @@ pub(crate) fn critical_headroom() -> bool {
 /// Include a fresh commit sample when deciding whether to start a batch of work.
 pub(crate) fn critical_memory() -> bool {
     critical_headroom() || sample_commit(crate::host::coarse_ms()) < 1536 * MIB
+}
+
+/// Pipeline workers may run before the first submission sweep.
+pub(crate) fn pipeline_memory_pressure() -> (bool, bool) {
+    let commit = sample_commit(crate::host::coarse_ms());
+    let physical = AVAILABLE_PHYSICAL.load(Ordering::Relaxed);
+    let pressure = next_pressure(pressured(), physical, commit);
+    let critical = upload_refused() || physical.min(commit) < 1536 * MIB;
+    (pressure, critical)
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The

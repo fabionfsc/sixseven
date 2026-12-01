@@ -34,6 +34,7 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    was_early: AtomicBool,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
@@ -151,6 +152,7 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            was_early: AtomicBool::new(false),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
             build_lock: Mutex::new(()),
@@ -429,6 +431,7 @@ struct Queue {
     /// [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
+    early_now: usize,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
@@ -441,6 +444,7 @@ impl Queue {
         Self {
             screen: VecDeque::new(),
             early: VecDeque::new(),
+            early_now: 0,
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
@@ -471,19 +475,30 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+    fn has_early(&self) -> bool {
+        !self.early.is_empty() || !self.slow.is_empty()
+    }
+
+    fn pop(&mut self, screens_only: bool, slow_limit: usize, early_limit: usize) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
-            if p.is_none() && self.slow_now < slow_limit {
-                p = unclaimed(&mut self.slow);
+            p = self.requested.pop_front();
+            if p.is_none() && self.early_now < early_limit {
+                p = unclaimed(&mut self.early);
+                if p.is_none() && self.slow_now < slow_limit {
+                    p = unclaimed(&mut self.slow);
+                    if let Some(p) = &p {
+                        p.was_slow.store(true, Ordering::Relaxed);
+                        self.slow_now += 1;
+                    }
+                }
                 if let Some(p) = &p {
-                    p.was_slow.store(true, Ordering::Relaxed);
-                    self.slow_now += 1;
+                    p.was_early.store(true, Ordering::Relaxed);
+                    self.early_now += 1;
                 }
             }
         }
@@ -525,13 +540,34 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-fn next(screens_only: bool) -> Arc<Pending> {
+fn early_worker_limit(workers: usize, pressure: bool, critical: bool) -> usize {
+    if critical {
+        0
+    } else if pressure {
+        (workers / 4).max(1)
+    } else {
+        workers
+    }
+}
+
+fn next(screens_only: bool, workers: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        let early_limit = if !screens_only && queue.has_early() {
+            let (pressure, critical) = crate::residency::pipeline_memory_pressure();
+            early_worker_limit(workers, pressure, critical)
+        } else {
+            workers
+        };
+        if let Some(p) = queue.pop(screens_only, slow_limit(), early_limit) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        queue = if early_limit < workers && queue.has_early() {
+            // Recovery need not coincide with a draw or a finished compilation.
+            AVAILABLE.wait_timeout(queue, Duration::from_millis(250)).unwrap_or_else(|e| e.into_inner()).0
+        } else {
+            AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner())
+        };
     }
 }
 
@@ -580,12 +616,14 @@ fn workers() -> bool {
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
                     loop {
-                        let p = next(screens_only);
+                        let p = next(screens_only, workers);
+                        let was_early = p.was_early.swap(false, Ordering::Relaxed);
                         let was_slow = p.was_slow.swap(false, Ordering::Relaxed);
                         p.make();
-                        if was_slow {
+                        if was_early {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
+                            queue.early_now -= 1;
+                            queue.slow_now -= usize::from(was_slow);
                             AVAILABLE.notify_all();
                         }
                         p.reopen_retry();
@@ -634,15 +672,15 @@ mod tests {
         let mut queue = Queue::new();
         assert_eq!(queue.push_as(&p, EARLY, true), Some(true));
         assert_eq!(queue.push_as(&p, REQUESTED, true), Some(false));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &p));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, usize::MAX).unwrap(), &p));
 
         p.complete_attempt(Err(BuildError::OutOfMemory), 100);
         assert_eq!(p.retry_at.load(Ordering::Relaxed), 600);
         assert!(p.made.get().is_none());
         p.reopen_retry();
         assert_eq!(queue.push_as(&p, REQUESTED, false), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &p));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, usize::MAX).unwrap(), &p));
+        assert!(queue.pop(false, 1, usize::MAX).is_none());
 
         p.complete_attempt(Err(BuildError::OutOfMemory), 600);
         p.reopen_retry();
@@ -714,6 +752,30 @@ mod tests {
     }
 
     #[test]
+    fn pressure_restricts_early_pipelines_but_preserves_requests_and_recovery() {
+        let normal = early_worker_limit(8, false, false);
+        let pressured = early_worker_limit(8, true, false);
+        let critical = early_worker_limit(8, true, true);
+        assert_eq!((normal, pressured, critical), (8, 2, 0));
+
+        let mut queue = Queue::new();
+        let early = [(); 4].map(|_| Arc::new(Pending::new(Vec::new(), None)));
+        for p in &early {
+            assert_eq!(queue.push_as(p, EARLY, false), Some(true));
+        }
+        assert!(queue.pop(false, 1, critical).is_none());
+        assert_eq!(queue.push_as(&early[3], REQUESTED, false), Some(false));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, critical).unwrap(), &early[3]));
+        assert_eq!(queue.early_now, 0);
+        for p in &early[..2] {
+            assert!(Arc::ptr_eq(&queue.pop(false, 1, pressured).unwrap(), p));
+        }
+        assert!(queue.pop(false, 1, pressured).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, normal).unwrap(), &early[2]));
+        assert!(queue.pop(false, 1, normal).is_none());
+    }
+
+    #[test]
     fn draws_promote_early_pipelines_without_claiming_them_twice() {
         let earlier = Arc::new(Pending::new(Vec::new(), None));
         let promoted = Arc::new(Pending::new(Vec::new(), None));
@@ -726,11 +788,11 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), Some(false));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
 
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &requested));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &promoted));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, usize::MAX).unwrap(), &requested));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, usize::MAX).unwrap(), &promoted));
         assert_eq!(queue.push(&promoted, REQUESTED), None);
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &earlier));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, usize::MAX).unwrap(), &earlier));
+        assert!(queue.pop(false, 1, usize::MAX).is_none());
     }
 
     #[test]
@@ -744,16 +806,16 @@ mod tests {
         assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
         // The quick one first, then one long one at a time; one a draw asks
         // for waits for nobody.
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, usize::MAX).unwrap(), &quick));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, usize::MAX).unwrap(), &long));
+        assert!(queue.pop(false, 1, usize::MAX).is_none());
         assert_eq!(queue.push_as(&asked, REQUESTED, true), Some(false));
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, usize::MAX).unwrap(), &asked));
         assert!(!asked.was_slow.load(Ordering::Relaxed));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(queue.pop(false, 1, usize::MAX).is_none());
         queue.slow_now -= 1;
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
-        assert!(queue.pop(false, 1).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, usize::MAX).unwrap(), &longer));
+        assert!(queue.pop(false, 1, usize::MAX).is_none());
     }
 
     /// Passes over the screen go before all others, and workers of their own
@@ -769,8 +831,8 @@ mod tests {
         let mut queue = Queue::new();
         assert_eq!(queue.push(&world, REQUESTED), Some(true));
         assert_eq!(queue.push(&screen, REQUESTED), Some(true));
-        assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
-        assert!(queue.pop(true, 1).is_none());
-        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+        assert!(Arc::ptr_eq(&queue.pop(true, 1, usize::MAX).unwrap(), &screen));
+        assert!(queue.pop(true, 1, usize::MAX).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(false, 1, usize::MAX).unwrap(), &world));
     }
 }
