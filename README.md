@@ -7,6 +7,7 @@ SixSeven is an experimental Windows x64 compatibility layer for an Xbox Series t
 ## Requirements
 
 - Windows 11 x64 and a Direct3D 12 GPU with Shader Model 6.6 support. On Windows 10, the launcher can offer to install the Direct3D 12 Agility SDK.
+- An x86-64-v3 CPU.
 - Your own copy of the title, with its full game folder.
 - An SSD for the title and shader cache, with the Windows page file enabled.
 

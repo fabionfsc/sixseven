@@ -2,6 +2,14 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.3
+
+- Release idle copy buffers and texture heaps before retrying failed D3D12 allocations. Retry shared buffer allocations after reclaiming idle resources (`06fc4f`, `04c644`, `59ace8`).
+- Keep urgent memory sweeps pending when allocation failures repeat during cooldown (`c7c5f6`).
+- Count indirect GPU buffers against the idle command list cache budget (`686292`).
+- Retry indirect budget buffers on the next command list recording and recreate indirect pipelines after temporary memory failures (`fd1cb9`, `6e3acb`).
+- Show DXGI shared memory budget pressure in `bench-report` comparisons (`1a166e`).
+
 ## v0.1.0-preview.2
 
 - Apply the relevant DXGI budget to texture growth, tile heaps, preallocated buffers and idle pools (`dc2013`, `d7e419`, `9f2935`, `4a2abd`, `e7c01b`).
