@@ -5,6 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -81,7 +82,7 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+static RETIRED: Mutex<BTreeMap<u64, Vec<Retired>>> = Mutex::new(BTreeMap::new());
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -590,7 +591,9 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+        .entry(started)
+        .or_default()
+        .push(Retired::Any(Box::new(object)));
 }
 
 /// [`retire`] for a resource.
@@ -603,11 +606,11 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).entry(started).or_default().push(Retired::Resource(object));
 }
 
 /// Batched [`retire_resource`]: acquires `RETIRED` once for the whole batch.
-pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
+pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
     if objects.is_empty() {
         return;
     }
@@ -620,10 +623,7 @@ pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
     }
     RETIREMENTS[1].fetch_add(objects.len() as u64, Ordering::Relaxed);
     let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-    retired.reserve(objects.len());
-    for object in objects.drain(..) {
-        retired.push_back((started, Retired::Resource(object)));
-    }
+    retired.entry(started).or_default().extend(objects.into_iter().map(Retired::Resource));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -640,19 +640,41 @@ fn bury_lag() -> u64 {
     })
 }
 
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
+fn take_retired<T>(retired: &mut BTreeMap<u64, Vec<T>>, finished: u64) -> Vec<T> {
+    let mut ready = Vec::new();
+    while retired.first_key_value().is_some_and(|(&at, _)| at <= finished) {
+        let (_, mut batch) = retired.pop_first().expect("there is a completed batch");
+        if ready.is_empty() {
+            ready = batch;
+        } else {
+            ready.append(&mut batch);
+        }
+    }
+    ready
+}
+
+#[test]
+fn unfinished_retirement_does_not_block_earlier_submissions() {
+    let mut retired = BTreeMap::<_, Vec<_>>::new();
+    for (at, object) in [(10, 'a'), (4, 'b'), (7, 'c'), (4, 'd')] {
+        retired.entry(at).or_default().push(object);
+    }
+    assert!(take_retired(&mut retired, 3).is_empty());
+    assert_eq!(take_retired(&mut retired, 7), ['b', 'd', 'c']);
+    assert_eq!(take_retired(&mut retired, 10), ['a']);
+    assert!(retired.is_empty());
+}
+
+/// Drops what waited for submissions up to `finished` ([`bury_lag`]).
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
+    let done = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
-        }
-        retired.drain(..n).collect()
+        take_retired(&mut retired, finished)
     };
+    if done.is_empty() {
+        return;
+    }
     // Dropped by a thread of their own (`VICTORY_BURY_ASIDE=0`: here, as
     // before). The caller is the thread that lands flights and tells the
     // title the card is done: in run opt2-tl's timeline its stage "read-backs,
@@ -672,12 +694,12 @@ fn bury(finished: u64) {
     // caller's stalls were back, three or four of 17 to 25 ms in the same
     // 60 frames, and the frame's threads stood "woken, not running" longer:
     // runs opt5-tl, opt6-w8. The bound is far now, the priority normal.)
-    static ASIDE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>>> = OnceLock::new();
+    static ASIDE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Vec<Retired>>>>> = OnceLock::new();
     let aside = ASIDE.get_or_init(|| {
         if std::env::var_os("VICTORY_BURY_ASIDE").is_some_and(|v| v == "0") {
             return None;
         }
-        let (sender, receiver) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<Retired>>();
         std::thread::Builder::new()
             .name("victory-bury".into())
             .spawn(move || {
@@ -771,12 +793,12 @@ fn deferred_retirement_admits_only_batches_that_fit() {
 /// nothing said whether that is 600,000 cheap releases a second or a few
 /// thousand objects whose release frees their memory.
 #[cfg(feature = "diagnostics")]
-fn bury_timed(gone: Vec<(u64, Retired)>) {
+fn bury_timed(gone: Vec<Retired>) {
     use std::sync::atomic::AtomicU64;
     // [kind][band]: count, nanoseconds.
     static SEEN: [[[AtomicU64; 2]; 5]; 2] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 5] }; 2];
     static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    for (_, object) in gone {
+    for object in gone {
         let kind = usize::from(matches!(object, Retired::Any(_)));
         let began = std::time::Instant::now();
         drop(object);
