@@ -127,6 +127,11 @@ pub(crate) fn given_total() -> u64 {
     STATS[2].load(Ordering::Relaxed)
 }
 
+/// Backing heap bytes currently held by the tile pool.
+pub(crate) fn heap_bytes() -> u64 {
+    STATS[3].load(Ordering::Relaxed)
+}
+
 /// One heap of the pool and its free runs of tiles (first tile, tiles), in
 /// order, no two touching.
 struct Heap {

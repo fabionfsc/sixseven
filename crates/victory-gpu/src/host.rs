@@ -1167,6 +1167,8 @@ fn sample_frame_memory() -> frame_log::MemorySample {
         list_uploads: idle_list_upload_bytes(),
         scratch: ALIVE[4].load(Ordering::Relaxed),
         ahead_bytes: crate::ahead::idle_bytes(),
+        tile_heap_bytes: crate::tiles::heap_bytes(),
+        mapped_tile_bytes: crate::tiles::given_total(),
         pressured: crate::residency::pressured(),
         critical: crate::residency::critical_headroom(),
     }

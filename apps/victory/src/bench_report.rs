@@ -181,6 +181,8 @@ struct Memory {
     peak_local: Option<u64>,
     peak_shared: Option<u64>,
     peak_pools: [Option<u64>; 6],
+    peak_tile_heap: Option<u64>,
+    peak_mapped_tiles: Option<u64>,
 }
 
 #[derive(Default)]
@@ -229,6 +231,8 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
     let local_budget = csv.column("effective_local_budget_bytes")?;
     let dxgi_local_budget = csv.column("dxgi_local_budget_bytes").ok();
     let shared_budget = csv.column("dxgi_shared_budget_bytes").ok();
+    let tile_heap = csv.column("tile_heap_bytes").ok();
+    let mapped_tiles = csv.column("mapped_tile_bytes").ok();
     let pools = [
         "texture_staging_bytes",
         "idle_snapshots_bytes",
@@ -289,6 +293,8 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
         out.peak_private = max(out.peak_private, bytes(private)?);
         out.peak_local = max(out.peak_local, local_used);
         out.peak_shared = max(out.peak_shared, shared_used);
+        out.peak_tile_heap = max(out.peak_tile_heap, tile_heap.map(bytes).transpose()?.flatten());
+        out.peak_mapped_tiles = max(out.peak_mapped_tiles, mapped_tiles.map(bytes).transpose()?.flatten());
         for (peak, column) in out.peak_pools.iter_mut().zip(pools) {
             if let Some(column) = column {
                 *peak = max(*peak, bytes(column)?);
@@ -688,6 +694,16 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         mib(b, |m| m.peak_pools[0]),
     );
     row(
+        "Peak tile heap backing (MiB)",
+        mib(a, |m| m.peak_tile_heap),
+        mib(b, |m| m.peak_tile_heap),
+    );
+    row(
+        "Peak mapped tiles (MiB)",
+        mib(a, |m| m.peak_mapped_tiles),
+        mib(b, |m| m.peak_mapped_tiles),
+    );
+    row(
         "Peak idle snapshots (MiB)",
         mib(a, |m| m.peak_pools[1]),
         mib(b, |m| m.peak_pools[1]),
@@ -927,6 +943,8 @@ mod tests {
         assert_eq!(out.min_effective_local_budget, Some(9));
         assert_eq!(out.min_dxgi_shared_budget, None);
         assert_eq!(out.peak_pools, [None, Some(4), None, None, None, None]);
+        assert_eq!(out.peak_tile_heap, None);
+        assert_eq!(out.peak_mapped_tiles, None);
         assert_eq!(
             parse_memory(text, 1000.0, 1000.0).unwrap().peak_shared,
             Some(0)
@@ -967,6 +985,23 @@ mod tests {
         assert_eq!(out.min_effective_local_budget, Some(250));
         assert_eq!(out.min_dxgi_shared_budget, Some(150));
         assert_eq!(out.shared_budget.count, 2);
+    }
+
+    #[test]
+    fn tile_heap_and_mapping_peaks_are_reported_separately() {
+        let capture = concat!(
+            "elapsed_ms,physical_available_bytes,commit_available_bytes,process_private_commit_bytes,dxgi_local_used_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,pressure,critical,tile_heap_bytes,mapped_tile_bytes\n",
+            "0,,,,,,,0,0,300,150\n",
+            "1000,,,,,,,0,0,0,0\n",
+            "1500,,,,,,,0,0,128,16\n",
+            "2000,,,,,,,0,0,64,32\n",
+        );
+        let out = parse_memory(capture, 1000.0, 2000.0).unwrap();
+        assert_eq!(out.peak_tile_heap, Some(128));
+        assert_eq!(out.peak_mapped_tiles, Some(32));
+        let empty = parse_memory(capture, 1000.0, 1000.0).unwrap();
+        assert_eq!(empty.peak_tile_heap, Some(0));
+        assert_eq!(empty.peak_mapped_tiles, Some(0));
     }
 
     #[test]
