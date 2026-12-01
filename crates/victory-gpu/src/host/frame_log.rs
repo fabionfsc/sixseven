@@ -1,0 +1,225 @@
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(super) struct MemorySample {
+    pub(super) ram_and_commit: Option<[u64; 2]>,
+    pub(super) process_memory: [Option<u64>; 2],
+    pub(super) video_memory: [Option<u64>; 5],
+    pub(super) staging: u64,
+    pub(super) snapshots: u64,
+    pub(super) list_uploads: u64,
+    pub(super) scratch: u64,
+    pub(super) pressured: bool,
+    pub(super) critical: bool,
+}
+
+struct MemoryLog {
+    file: BufWriter<File>,
+    next_sample: Instant,
+}
+
+impl MemoryLog {
+    fn create(frame_path: &Path, start: Instant) -> io::Result<Self> {
+        let mut name = frame_path.file_stem().unwrap_or_default().to_os_string();
+        name.push("-memory.csv");
+        let path = frame_path.with_file_name(name);
+        let mut file = BufWriter::new(File::create_new(path)?);
+        writeln!(
+            file,
+            "frame,elapsed_ms,physical_available_bytes,commit_available_bytes,process_working_set_bytes,process_private_commit_bytes,dxgi_local_budget_bytes,dxgi_local_used_bytes,dxgi_shared_budget_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,texture_staging_bytes,idle_snapshots_bytes,idle_list_uploads_bytes,idle_scratch_bytes,pressure,critical"
+        )?;
+        Ok(Self {
+            file,
+            next_sample: start,
+        })
+    }
+
+    fn sample(&mut self, frame: u64, elapsed: f64, memory: MemorySample) -> io::Result<()> {
+        write!(self.file, "{frame},{elapsed:.3}")?;
+        let values = [
+            memory.ram_and_commit.map_or([None; 2], |v| v.map(Some)),
+            memory.process_memory,
+        ];
+        for value in values
+            .into_iter()
+            .flatten()
+            .chain(memory.video_memory)
+        {
+            write!(self.file, ",")?;
+            if let Some(value) = value {
+                write!(self.file, "{value}")?;
+            }
+        }
+        writeln!(
+            self.file,
+            ",{},{},{},{},{},{}",
+            memory.staging,
+            memory.snapshots,
+            memory.list_uploads,
+            memory.scratch,
+            u8::from(memory.pressured),
+            u8::from(memory.critical)
+        )?;
+        self.file.flush()
+    }
+}
+
+pub(super) struct FrameLog {
+    file: BufWriter<File>,
+    start: Instant,
+    last: Instant,
+    drawn: u64,
+    frame: u64,
+    memory: Option<MemoryLog>,
+}
+
+impl FrameLog {
+    pub(super) fn open(now: Instant, drawn: u64) -> Option<Self> {
+        let path = std::env::var_os("VICTORY_BENCH_CSV")?;
+        let path = Path::new(&path);
+        Self::create(path, now, drawn)
+            .inspect_err(|error| {
+                tracing::warn!(path = %path.display(), %error, "cannot create frame CSV");
+            })
+            .ok()
+    }
+
+    fn create(path: &Path, now: Instant, drawn: u64) -> io::Result<Self> {
+        let mut file = BufWriter::new(File::create_new(path)?);
+        writeln!(file, "frame,elapsed_ms,frame_ms,draws")?;
+        let memory = MemoryLog::create(path, now)
+            .inspect_err(
+                |error| tracing::warn!(%error, "cannot create memory CSV next to frame CSV"),
+            )
+            .ok();
+        Ok(Self {
+            file,
+            start: now,
+            last: now,
+            drawn,
+            frame: 0,
+            memory,
+        })
+    }
+
+    pub(super) fn present(
+        &mut self,
+        now: Instant,
+        drawn: u64,
+        memory_sample: impl FnOnce() -> MemorySample,
+    ) -> io::Result<()> {
+        self.frame += 1;
+        let elapsed = now.duration_since(self.start).as_secs_f64() * 1000.0;
+        let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
+        writeln!(
+            self.file,
+            "{},{elapsed:.3},{ms:.3},{}",
+            self.frame,
+            drawn.saturating_sub(self.drawn)
+        )?;
+        let sample_due = self
+            .memory
+            .as_ref()
+            .is_some_and(|memory| now >= memory.next_sample);
+        if sample_due || self.frame.is_multiple_of(16) {
+            self.file.flush()?;
+        }
+        if let Some(memory) = &mut self.memory
+            && sample_due
+        {
+            memory.next_sample = now + Duration::from_secs(1);
+            if let Err(error) = memory.sample(self.frame, elapsed, memory_sample()) {
+                tracing::warn!(%error, "stopped writing memory CSV");
+                self.memory = None;
+            }
+        }
+        self.last = now;
+        self.drawn = drawn;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn csv_records_intervals_and_draw_deltas_without_replacing_a_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.csv");
+        let start = Instant::now();
+        let mut log = FrameLog::create(&path, start, 10).unwrap();
+        log.present(start + Duration::from_millis(12), 14, MemorySample::default)
+            .unwrap();
+        log.present(start + Duration::from_millis(27), 19, || {
+            panic!("sampled before the interval")
+        })
+        .unwrap();
+        drop(log);
+        assert!(FrameLog::create(&path, start, 10).is_err());
+        let csv = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            csv,
+            "frame,elapsed_ms,frame_ms,draws\n1,12.000,12.000,4\n2,27.000,15.000,5\n"
+        );
+    }
+
+    #[test]
+    fn memory_samples_share_frame_clock_and_distinguish_missing_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.csv");
+        let start = Instant::now();
+        let mut log = FrameLog::create(&path, start, 0).unwrap();
+        log.present(start, 0, || MemorySample {
+            ram_and_commit: Some([10, 20]),
+            process_memory: [Some(5), None],
+            video_memory: [Some(100), Some(0), None, None, Some(90)],
+            pressured: true,
+            ..MemorySample::default()
+        })
+        .unwrap();
+        // A crash after the memory row is written must leave its frame on disk.
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("1,0.000,0.000,0")
+        );
+        log.present(start + Duration::from_millis(999), 0, || {
+            panic!("sampled early")
+        })
+        .unwrap();
+        log.present(start + Duration::from_secs(1), 0, MemorySample::default)
+            .unwrap();
+        drop(log);
+        let text = std::fs::read_to_string(dir.path().join("frames-memory.csv")).unwrap();
+        let lines = text.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].split(',').count(), 17);
+        assert_eq!(lines[1], "1,0.000,10,20,5,,100,0,,,90,0,0,0,0,1,0");
+        assert_eq!(lines[2].split(',').count(), 17);
+        assert!(lines[2].starts_with("3,1000.000,"));
+    }
+
+    #[test]
+    fn existing_memory_csv_is_preserved_while_frame_log_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.csv");
+        let memory = dir.path().join("frames-memory.csv");
+        std::fs::write(&memory, "prior").unwrap();
+        let start = Instant::now();
+        let mut log = FrameLog::create(&path, start, 0).unwrap();
+        log.present(start, 0, || panic!("memory output was unavailable"))
+            .unwrap();
+        drop(log);
+        assert_eq!(std::fs::read_to_string(memory).unwrap(), "prior");
+        assert!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .contains("1,0.000,0.000,0")
+        );
+    }
+}

@@ -1,0 +1,417 @@
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
+use anyhow::{Context, Result, ensure};
+
+const MIB: f64 = (1 << 20) as f64;
+
+struct Csv<'a> {
+    headers: Vec<&'a str>,
+    rows: Vec<Vec<&'a str>>,
+}
+
+impl<'a> Csv<'a> {
+    fn parse(text: &'a str) -> Result<Self> {
+        let mut lines = text.lines().peekable();
+        let headers: Vec<_> = lines
+            .next()
+            .context("missing CSV header")?
+            .trim_start_matches('\u{feff}')
+            .split(',')
+            .collect();
+        let mut rows = Vec::new();
+        let mut line_number = 1;
+        while let Some(line) = lines.next() {
+            line_number += 1;
+            let row: Vec<_> = line.split(',').collect();
+            if row.len() < headers.len() && lines.peek().is_none() && !text.ends_with('\n') {
+                eprintln!("Ignoring an incomplete final CSV row on line {line_number}.");
+                break;
+            }
+            ensure!(
+                row.len() == headers.len(),
+                "wrong number of fields on line {line_number}"
+            );
+            rows.push(row);
+        }
+        Ok(Self { headers, rows })
+    }
+
+    fn column(&self, name: &str) -> Result<usize> {
+        self.headers
+            .iter()
+            .position(|header| *header == name)
+            .with_context(|| format!("missing CSV column {name}"))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    elapsed_ms: f64,
+    frame_ms: f64,
+}
+
+fn milliseconds(value: &str) -> Result<f64> {
+    let number: f64 = value.parse()?;
+    ensure!(
+        number.is_finite() && number >= 0.0,
+        "invalid milliseconds {value:?}"
+    );
+    Ok(number)
+}
+
+fn read_frames(path: &Path) -> Result<Vec<Frame>> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let csv = Csv::parse(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let elapsed = csv.column("elapsed_ms")?;
+    let duration = csv.column("frame_ms")?;
+    let mut frames = Vec::new();
+    for (index, row) in csv.rows.iter().enumerate() {
+        let parse = || -> Result<_> {
+            Ok(Frame {
+                elapsed_ms: milliseconds(row[elapsed])?,
+                frame_ms: milliseconds(row[duration])?,
+            })
+        };
+        let next =
+            parse().with_context(|| format!("parsing {} line {}", path.display(), index + 2))?;
+        ensure!(
+            frames
+                .last()
+                .is_none_or(|frame: &Frame| frame.elapsed_ms <= next.elapsed_ms),
+            "capture timestamps go backwards in {}",
+            path.display()
+        );
+        frames.push(next);
+    }
+    ensure!(!frames.is_empty(), "no frames in {}", path.display());
+    Ok(frames)
+}
+
+#[derive(Default)]
+struct Memory {
+    samples: u64,
+    pressured: u64,
+    critical: u64,
+    above_budget: u64,
+    samples_with_budget: u64,
+    min_ram: Option<u64>,
+    min_commit: Option<u64>,
+    peak_private: Option<u64>,
+    peak_local: Option<u64>,
+    peak_shared: Option<u64>,
+    peak_pools: [Option<u64>; 4],
+}
+
+fn read_memory(path: &Path, start: f64, end: f64) -> Result<Option<Memory>> {
+    let mut name = path
+        .file_stem()
+        .unwrap_or_else(|| OsStr::new(""))
+        .to_os_string();
+    name.push("-memory.csv");
+    let path = path.with_file_name(name);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    parse_memory(&text, start, end)
+        .map(Some)
+        .with_context(|| format!("parsing {}", path.display()))
+}
+
+fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
+    let csv = Csv::parse(text)?;
+    let elapsed = csv.column("elapsed_ms")?;
+    let physical = csv.column("physical_available_bytes")?;
+    let commit = csv.column("commit_available_bytes")?;
+    let private = csv.column("process_private_commit_bytes")?;
+    let local = csv.column("dxgi_local_used_bytes")?;
+    let shared = csv.column("dxgi_shared_used_bytes")?;
+    let budget = csv.column("effective_local_budget_bytes")?;
+    let pools = [
+        "texture_staging_bytes",
+        "idle_snapshots_bytes",
+        "idle_list_uploads_bytes",
+        "idle_scratch_bytes",
+    ]
+    .map(|name| csv.column(name).ok());
+    let pressure = csv.column("pressure")?;
+    let critical = csv.column("critical")?;
+    let mut out = Memory::default();
+    for row in csv.rows {
+        let time = milliseconds(row[elapsed])?;
+        if !(start..=end).contains(&time) {
+            continue;
+        }
+        let bytes = |column: usize| -> Result<Option<u64>> {
+            let value = row[column];
+            if value.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(value.parse()?))
+            }
+        };
+        let flag = |column: usize| -> Result<u64> {
+            match row[column] {
+                "0" => Ok(0),
+                "1" => Ok(1),
+                other => anyhow::bail!("invalid pressure flag {other:?}"),
+            }
+        };
+        let min = |old: Option<u64>, next| old.into_iter().chain(next).min();
+        let max = |old: Option<u64>, next| old.into_iter().chain(next).max();
+        let local_used = bytes(local)?;
+        out.samples += 1;
+        out.pressured += flag(pressure)?;
+        out.critical += flag(critical)?;
+        out.min_ram = min(out.min_ram, bytes(physical)?);
+        out.min_commit = min(out.min_commit, bytes(commit)?);
+        out.peak_private = max(out.peak_private, bytes(private)?);
+        out.peak_local = max(out.peak_local, local_used);
+        out.peak_shared = max(out.peak_shared, bytes(shared)?);
+        for (peak, column) in out.peak_pools.iter_mut().zip(pools) {
+            if let Some(column) = column {
+                *peak = max(*peak, bytes(column)?);
+            }
+        }
+        if let (Some(used), Some(limit)) = (local_used, bytes(budget)?) {
+            out.samples_with_budget += 1;
+            out.above_budget += u64::from(used > limit);
+        }
+    }
+    Ok(out)
+}
+
+struct Timing {
+    count: usize,
+    p50: f64,
+    p95: f64,
+    p99: f64,
+    slow_50_pct: f64,
+    slow_100_pct: f64,
+}
+
+fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
+    let mut times: Vec<_> = frames
+        .iter()
+        .filter(|frame| (start..=end).contains(&frame.elapsed_ms))
+        .map(|frame| frame.frame_ms)
+        .collect();
+    let count = times.len();
+    ensure!(count > 0, "no frames in the selected interval");
+    times.sort_unstable_by(f64::total_cmp);
+    let percentile = |p: usize| times[(count * p).div_ceil(100) - 1];
+    let above =
+        |ms| 100.0 * (count - times.partition_point(|time| *time <= ms)) as f64 / count as f64;
+    Ok(Timing {
+        count,
+        p50: percentile(50),
+        p95: percentile(95),
+        p99: percentile(99),
+        slow_50_pct: above(50.0),
+        slow_100_pct: above(100.0),
+    })
+}
+
+pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>) -> Result<()> {
+    ensure!(
+        from.is_finite() && from >= 0.0,
+        "--from must be a nonnegative number of seconds"
+    );
+    ensure!(
+        to.is_none_or(|seconds| seconds.is_finite() && seconds > from),
+        "--to must be greater than --from"
+    );
+    let a = read_frames(baseline)?;
+    let b = read_frames(candidate)?;
+    let start = (from * 1000.0).max(a[0].elapsed_ms).max(b[0].elapsed_ms);
+    let shared_end = a
+        .last()
+        .unwrap()
+        .elapsed_ms
+        .min(b.last().unwrap().elapsed_ms);
+    let end = to.map_or(shared_end, |seconds| (seconds * 1000.0).min(shared_end));
+    ensure!(
+        start <= end,
+        "captures do not overlap in the selected interval"
+    );
+    let a_timing = timing(&a, start, end).context("baseline timing")?;
+    let b_timing = timing(&b, start, end).context("candidate timing")?;
+    let a_memory = read_memory(baseline, start, end)?;
+    let b_memory = read_memory(candidate, start, end)?;
+    println!("Baseline   {}", baseline.display());
+    println!("Candidate  {}", candidate.display());
+    println!(
+        "Shared interval {:.3}–{:.3} s\n",
+        start / 1000.0,
+        end / 1000.0
+    );
+    println!("{:<32} {:>12} {:>12}", "Metric", "Baseline", "Candidate");
+    row("Rendered frames", a_timing.count, b_timing.count);
+    row(
+        "Frame time p50 (ms)",
+        format!("{:.3}", a_timing.p50),
+        format!("{:.3}", b_timing.p50),
+    );
+    row(
+        "Frame time p95 (ms)",
+        format!("{:.3}", a_timing.p95),
+        format!("{:.3}", b_timing.p95),
+    );
+    row(
+        "Frame time p99 (ms)",
+        format!("{:.3}", a_timing.p99),
+        format!("{:.3}", b_timing.p99),
+    );
+    row(
+        "Frames over 50 ms (%)",
+        format!("{:.2}", a_timing.slow_50_pct),
+        format!("{:.2}", b_timing.slow_50_pct),
+    );
+    row(
+        "Frames over 100 ms (%)",
+        format!("{:.2}", a_timing.slow_100_pct),
+        format!("{:.2}", b_timing.slow_100_pct),
+    );
+    let a = a_memory.as_ref();
+    let b = b_memory.as_ref();
+    let count = |m: Option<&Memory>, get: fn(&Memory) -> u64| {
+        m.map_or_else(|| "—".into(), |m| get(m).to_string())
+    };
+    let mib = |m: Option<&Memory>, get: fn(&Memory) -> Option<u64>| {
+        m.and_then(get)
+            .map_or_else(|| "—".into(), |bytes| format!("{:.1}", bytes as f64 / MIB))
+    };
+    let pressure = |m: Option<&Memory>| {
+        m.filter(|m| m.samples_with_budget > 0).map_or_else(
+            || "—".into(),
+            |m| format!("{}/{}", m.above_budget, m.samples_with_budget),
+        )
+    };
+    row(
+        "Memory samples",
+        count(a, |m| m.samples),
+        count(b, |m| m.samples),
+    );
+    row(
+        "Host pressure samples",
+        count(a, |m| m.pressured),
+        count(b, |m| m.pressured),
+    );
+    row(
+        "Critical memory samples",
+        count(a, |m| m.critical),
+        count(b, |m| m.critical),
+    );
+    row(
+        "Min. available RAM (MiB)",
+        mib(a, |m| m.min_ram),
+        mib(b, |m| m.min_ram),
+    );
+    row(
+        "Min. available commit (MiB)",
+        mib(a, |m| m.min_commit),
+        mib(b, |m| m.min_commit),
+    );
+    row(
+        "Peak private commit (MiB)",
+        mib(a, |m| m.peak_private),
+        mib(b, |m| m.peak_private),
+    );
+    row(
+        "Peak DXGI local usage (MiB)",
+        mib(a, |m| m.peak_local),
+        mib(b, |m| m.peak_local),
+    );
+    row(
+        "Peak DXGI shared usage (MiB)",
+        mib(a, |m| m.peak_shared),
+        mib(b, |m| m.peak_shared),
+    );
+    row("DXGI over budget / sampled", pressure(a), pressure(b));
+    row(
+        "Peak texture staging (MiB)",
+        mib(a, |m| m.peak_pools[0]),
+        mib(b, |m| m.peak_pools[0]),
+    );
+    row(
+        "Peak idle snapshots (MiB)",
+        mib(a, |m| m.peak_pools[1]),
+        mib(b, |m| m.peak_pools[1]),
+    );
+    row(
+        "Peak idle list uploads (MiB)",
+        mib(a, |m| m.peak_pools[2]),
+        mib(b, |m| m.peak_pools[2]),
+    );
+    row(
+        "Peak idle scratch (MiB)",
+        mib(a, |m| m.peak_pools[3]),
+        mib(b, |m| m.peak_pools[3]),
+    );
+    Ok(())
+}
+
+fn row(name: &str, baseline: impl fmt::Display, candidate: impl fmt::Display) {
+    println!("{name:<32} {baseline:>12} {candidate:>12}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timing_uses_window_and_nearest_rank() {
+        let frames = [1.0, 10.0, 30.0, 51.0, 101.0, 150.0].map(|frame_ms| Frame {
+            elapsed_ms: frame_ms * 10.0,
+            frame_ms,
+        });
+        let out = timing(&frames, 100.0, 1010.0).unwrap();
+        assert_eq!(
+            (out.count, out.p50, out.p95, out.p99),
+            (4, 30.0, 101.0, 101.0)
+        );
+        assert_eq!((out.slow_50_pct, out.slow_100_pct), (50.0, 25.0));
+        assert!(timing(&frames, 600.0, 900.0).is_err());
+    }
+
+    #[test]
+    fn memory_uses_available_samples_and_preserves_real_zeroes() {
+        let text = concat!(
+            "elapsed_ms,physical_available_bytes,commit_available_bytes,process_private_commit_bytes,dxgi_local_used_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,pressure,critical,idle_snapshots_bytes\n",
+            "0,300,400,90,7,0,9,0,0,2\n",
+            "1000,200,300,,10,0,9,1,0,4\n",
+            "2000,,99,,12,2,,1,1,3\n",
+            "3000,20,40,999,99,3,5,1,1,99\n",
+        );
+        let out = parse_memory(text, 1000.0, 2000.0).unwrap();
+        assert_eq!((out.samples, out.pressured, out.critical), (2, 2, 1));
+        assert_eq!((out.above_budget, out.samples_with_budget), (1, 1));
+        assert_eq!(
+            (out.min_ram, out.min_commit, out.peak_private),
+            (Some(200), Some(99), None)
+        );
+        assert_eq!(out.peak_shared, Some(2));
+        assert_eq!(out.peak_pools, [None, Some(4), None, None]);
+        assert_eq!(
+            parse_memory(text, 1000.0, 1000.0).unwrap().peak_shared,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn malformed_values_fail_instead_of_skewing_percentiles() {
+        assert!(Csv::parse("a,b\n1\n").is_err());
+        assert_eq!(
+            Csv::parse("a,b\n1,2\n3").unwrap().rows,
+            vec![vec!["1", "2"]]
+        );
+        assert_eq!(Csv::parse("a,b\n1,2").unwrap().rows, vec![vec!["1", "2"]]);
+        assert!(milliseconds("NaN").is_err());
+        assert!(milliseconds("-1").is_err());
+    }
+}

@@ -1,0 +1,90 @@
+SixSeven (pre-release)
+======================
+
+SixSeven is an experimental Windows x64 compatibility layer for an Xbox
+Series title. This VIctory fork focuses on RAM and VRAM fixes. Game files
+are supplied separately.
+
+What you need
+-------------
+- Your own copy of the title, including its full game folder.
+- Windows 11 x64 and a Direct3D 12 graphics card with drivers that support
+  Shader Model 6.6. On Windows 10, the launcher can offer to install the
+  Direct3D 12 Agility SDK when needed.
+- An SSD for the title and shader cache, with the Windows page file enabled.
+  For systems with less RAM or VRAM, start with the 1080p class profile.
+- An NVIDIA RTX card and the optional NVIDIA Streamline SDK for DLSS.
+
+Start
+-----
+1. Extract the ZIP and keep sixlauncher.exe and sixseven.exe together.
+2. Open sixlauncher.exe. The launcher applies your settings and starts
+   sixseven.exe, the compatibility layer.
+3. First start: choose the folder that holds your copy of the title. This is
+   asked once. A shortcut "SixSeven" is put on the desktop.
+   "Cache folder" (optional): where the translated shaders and compiled
+   pipelines are kept (several GB). The default is on drive C:; choose a
+   folder on another drive if C: is short of room. They are made again
+   there on the next start.
+4. Choose your settings and press Play.
+   "Frame timing CSV" records game frame intervals and draw counts in a new
+   file under Logs. The companion -memory.csv records RAM, commit, DXGI usage
+   and idle buffers on the same timeline. Both recordings are off by default.
+   Use the command below to compare captures of the same route and settings.
+     sixseven.exe bench-report baseline.csv candidate.csv --from 30 --to 180
+   The report compares the elapsed time covered by both files. Memory data is
+   read from the companion CSVs when available.
+   "Recommended settings" (top right) checks this PC: graphics card and
+   its memory, monitor resolution and refresh rate, RAM, processor threads
+   and Windows' GPU scheduling. It shows what it found and what it would
+   set, and applies the changes if you confirm.
+   - On the first launch and after some updates, shader translation can
+     take several minutes.
+   - The launcher warms pipelines that previous runs recorded. A new build
+     or graphics driver can increase the preparation time.
+   - The first time you reach a scene, its pipelines are compiled while you
+     play (short hitches). They are remembered; the next start compiles them
+     ahead.
+5. While playing, F1 opens the settings. Each one says whether it takes
+   effect "at once" or "after restart". "Controls", "Restart the game" and
+   "Quit the game" are there too.
+
+Controls
+--------
+A gamepad works. For keyboard and mouse, "Controls" in the launcher or the F1
+menu gives every pad function two keys or mouse buttons and sets mouse look
+(on/off, sensitivity, invert). Changes apply at once. Defaults: WASD move,
+mouse or IJKL look, Enter or Space = A, Backspace = B, X = X, Y = Y,
+Esc = Menu, Tab = View, Q/E = bumpers, right/left mouse button or Z/C =
+left/right trigger, F or Shift = left stick press, H or middle button = right
+stick press, arrow keys = d-pad.
+
+Settings
+--------
+Resolution       1080p class = Series S profile (lower memory use);
+                 1440p or 4K = Series X profile.
+DLSS             Off / DLAA / Quality / Balanced / Performance. NVIDIA only,
+                 needs the Streamline folder.
+Frame Generation RTX 40 or later, with DLSS. Experimental.
+Display          Fullscreen (borderless) / borderless window / window.
+VRAM limit       The most video memory the layer plans with. Auto = what
+                 Windows reports for your card.
+Texture loading  All detail loaded (12 GB or more) / detail on demand.
+Frame rate       The title's own 30 fps / 40 or 60 fps targets (experimental).
+Process priority Normal / above normal / high.
+Further switches One NAME=value a line; see the repository's README.
+
+Where things are
+----------------
+Settings   %LOCALAPPDATA%\sixseven\launcher.ini
+Logs       %LOCALAPPDATA%\sixseven\logs   (attach the newest to a bug report)
+Caches     %LOCALAPPDATA%\victory\cache   (shaders and pipelines; safe to delete)
+Saves      %LOCALAPPDATA%\victory\data
+Controls   %LOCALAPPDATA%\sixseven\controls.txt
+
+Report a problem
+----------------
+Include the SixSeven version, Windows version, GPU and driver, the profile
+you used, and the scene or steps where the problem occurs. Attach the log
+from that run. For stutter or memory pressure, turn on "Frame timing CSV"
+before reproducing it and attach both CSV files from the same run.
