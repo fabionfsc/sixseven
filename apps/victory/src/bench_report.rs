@@ -56,7 +56,7 @@ struct Frame {
     shared_texture_retired_bytes: Option<u64>,
     sweep_us: Option<u64>,
     fence_wait_us: Option<u64>,
-    allocation_oom: [Option<u64>; 3],
+    allocation_oom: [Option<u64>; ALLOCATION_OOM_COLUMNS.len()],
     reclaimed_bytes: [Option<u64>; 4],
 }
 
@@ -67,7 +67,7 @@ const RECLAIM_BYTES_COLUMNS: [(&str, &str); 4] = [
     ("oom_copy_pool_bytes", "Copy pool released on OOM (MiB)"),
 ];
 
-const ALLOCATION_OOM_COLUMNS: [(&str, &str); 3] = [
+const ALLOCATION_OOM_COLUMNS: [(&str, &str); 5] = [
     ("allocation_oom_no_retry", "Allocation OOMs without retry"),
     (
         "allocation_oom_recovered",
@@ -76,6 +76,14 @@ const ALLOCATION_OOM_COLUMNS: [(&str, &str); 3] = [
     (
         "allocation_oom_retry_failed",
         "Allocation OOM retries failed",
+    ),
+    (
+        "allocation_oom_concurrent_recovered",
+        "Concurrent reclaim recovered",
+    ),
+    (
+        "allocation_oom_concurrent_failed",
+        "Concurrent reclaim retry failed",
     ),
 ];
 
@@ -112,7 +120,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
     let mut frames = Vec::new();
     for (index, row) in csv.rows.iter().enumerate() {
         let parse = || -> Result<_> {
-            let mut allocation_oom = [None; 3];
+            let mut allocation_oom = [None; ALLOCATION_OOM_COLUMNS.len()];
             for (value, column) in allocation_oom.iter_mut().zip(allocation_oom_columns) {
                 *value = column.map(|column| row[column].parse()).transpose()?;
             }
@@ -300,7 +308,7 @@ struct Timing {
     shared_texture_retired_bytes: Option<u64>,
     sweep: Option<TimeSamples>,
     fence_wait: Option<TimeSamples>,
-    allocation_oom: [Option<u64>; 3],
+    allocation_oom: [Option<u64>; ALLOCATION_OOM_COLUMNS.len()],
     reclaimed_bytes: [Option<u64>; 4],
 }
 
@@ -329,7 +337,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let mut max_frame_with_sweep_ms = None;
     let mut shared_texture_retired_bytes: Option<u64> = None;
     let (mut sweep, mut fence_wait) = (None, None);
-    let mut allocation_oom = [None::<u64>; 3];
+    let mut allocation_oom = [None::<u64>; ALLOCATION_OOM_COLUMNS.len()];
     let mut reclaimed_bytes = [None::<u64>; 4];
     // Both CSV times are rounded to microseconds, so their difference can
     // be one microsecond below the written time of the previous present.
@@ -649,7 +657,7 @@ mod tests {
             shared_texture_retired_bytes: None,
             sweep_us: None,
             fence_wait_us: None,
-            allocation_oom: [None; 3],
+            allocation_oom: [None; ALLOCATION_OOM_COLUMNS.len()],
             reclaimed_bytes: [None; 4],
         });
         let out = timing(&frames, 90.0, 1010.0).unwrap();
@@ -677,7 +685,7 @@ mod tests {
                     shared_texture_retired_bytes: None,
                     sweep_us: None,
                     fence_wait_us: None,
-                    allocation_oom: [None; 3],
+                    allocation_oom: [None; ALLOCATION_OOM_COLUMNS.len()],
                     reclaimed_bytes: [None; 4],
                 }
             })
@@ -782,28 +790,27 @@ mod tests {
         let path = Path::new("frames.csv");
         let frames = parse_frames(
             concat!(
-                "elapsed_ms,frame_ms,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes\n",
-                "100,100,5,5,5,9999,9999,9999,9999\n200,100,0,2,1,100,0,1,4\n300,100,0,1,4,200,0,3,5\n400,100,5,5,5,9999,9999,9999,9999\n"
+                "elapsed_ms,frame_ms,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed\n",
+                "100,100,5,5,5,9999,9999,9999,9999,4,4\n200,100,0,2,1,100,0,1,4,1,0\n300,100,0,1,4,200,0,3,5,0,2\n400,100,5,5,5,9999,9999,9999,9999,4,4\n"
             ),
             path,
         ).unwrap();
         let out = timing(&frames, 100.0, 300.0).unwrap();
-        assert_eq!(out.allocation_oom, [Some(0), Some(3), Some(5)]);
+        assert_eq!(out.allocation_oom, [Some(0), Some(3), Some(5), Some(1), Some(2)]);
         assert_eq!(out.reclaimed_bytes, [Some(300), Some(0), Some(4), Some(9)]);
 
         let legacy = parse_frames("elapsed_ms,frame_ms\n100,100\n", path).unwrap();
         let out = timing(&legacy, 0.0, 100.0).unwrap();
-        assert_eq!(out.allocation_oom, [None; 3]);
+        assert_eq!(out.allocation_oom, [None; ALLOCATION_OOM_COLUMNS.len()]);
         assert_eq!(out.reclaimed_bytes, [None; 4]);
 
         let legacy = parse_frames(
-            "elapsed_ms,frame_ms,sweep_idle_pool_bytes,oom_idle_pool_bytes\n100,100,7,11\n",
+            "elapsed_ms,frame_ms,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes\n100,100,1,2,3,7,11\n",
             path,
         ).unwrap();
-        assert_eq!(
-            timing(&legacy, 0.0, 100.0).unwrap().reclaimed_bytes,
-            [Some(7), Some(11), None, None]
-        );
+        let out = timing(&legacy, 0.0, 100.0).unwrap();
+        assert_eq!(out.reclaimed_bytes, [Some(7), Some(11), None, None]);
+        assert_eq!(out.allocation_oom, [Some(1), Some(2), Some(3), None, None]);
     }
 
     #[test]

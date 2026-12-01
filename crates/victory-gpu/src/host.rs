@@ -3255,9 +3255,11 @@ enum AllocationOom {
     NoRetry,
     Recovered,
     RetryFailed,
+    ConcurrentRecovered,
+    ConcurrentRetryFailed,
 }
 
-static ALLOCATION_OOM: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static ALLOCATION_OOM: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn retry_allocation<T>(
     reclaim_generation: &AtomicU64,
@@ -3269,14 +3271,20 @@ fn retry_allocation<T>(
     if let Err(e) = &first
         && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
     {
-        if reclaim(e) {
+        let released_here = reclaim(e);
+        if released_here {
             reclaim_generation.fetch_add(1, Ordering::Release);
         } else if reclaim_generation.load(Ordering::Acquire) == before {
             return (first, Some(AllocationOom::NoRetry));
         }
         // A different allocation may have drained the pools during this one.
         let retry = make();
-        let outcome = if retry.is_ok() { AllocationOom::Recovered } else { AllocationOom::RetryFailed };
+        let outcome = match (released_here, retry.is_ok()) {
+            (true, true) => AllocationOom::Recovered,
+            (true, false) => AllocationOom::RetryFailed,
+            (false, true) => AllocationOom::ConcurrentRecovered,
+            (false, false) => AllocationOom::ConcurrentRetryFailed,
+        };
         return (retry, Some(outcome));
     }
     (first, None)
@@ -3358,8 +3366,30 @@ mod allocation_tests {
 
             let (result, outcome) = other.join().unwrap();
             assert_eq!(result.unwrap(), 42);
-            assert_eq!(outcome, Some(AllocationOom::Recovered));
+            assert_eq!(outcome, Some(AllocationOom::ConcurrentRecovered));
         });
+    }
+
+    #[test]
+    fn concurrent_reclaim_retry_failure_keeps_the_final_error() {
+        use std::sync::atomic::Ordering;
+
+        let generation = AtomicU64::new(0);
+        let (result, outcome) = retry_allocation::<()>(
+            &generation,
+            || {
+                if generation.load(Ordering::Relaxed) == 0 {
+                    // Model a second caller completing reclaim during the initial allocation.
+                    generation.fetch_add(1, Ordering::Release);
+                    Err(E_OUTOFMEMORY.into())
+                } else {
+                    Err(E_INVALIDARG.into())
+                }
+            },
+            |_| false,
+        );
+        assert_eq!(result.unwrap_err().code(), E_INVALIDARG);
+        assert_eq!(outcome, Some(AllocationOom::ConcurrentRetryFailed));
     }
 }
 

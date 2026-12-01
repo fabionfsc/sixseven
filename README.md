@@ -36,6 +36,7 @@ Use **Logs** in the launcher to open `%LOCALAPPDATA%\sixseven\logs`. Enable **Fr
 The frame CSV records elapsed time for completed memory sweeps and completed waits on checked D3D12 fence events. Fence time sums the waits across threads, so overlapping waits can exceed the frame interval.
 
 The frame CSV also tracks initial D3D12 out-of-memory errors handled by the allocation-reclaim helper and records whether the operation skipped, recovered on, or failed its retry.
+Retries that proceeded because another thread completed reclaim are listed separately within the recovered and failed totals.
 
 Reclaimed pool bytes are reported separately for sweeps and immediate out-of-memory recovery. The report lists CPU snapshots and recycled buffer views separately from idle scratch, list upload and preallocated buffers, plus texture and staging pool blocks. Compare these totals with the DXGI usage samples to see how reported memory usage changed.
 
