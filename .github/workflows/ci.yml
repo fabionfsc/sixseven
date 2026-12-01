@@ -24,6 +24,9 @@ jobs:
       - name: Build launcher
         shell: powershell
         run: .\scripts\build-launcher.ps1
+      - name: Test Agility SDK installer
+        shell: powershell
+        run: .\scripts\test-get-d3d12.ps1
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2

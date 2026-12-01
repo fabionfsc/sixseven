@@ -17,14 +17,28 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 if (-not $Dir) { $Dir = Join-Path $repo 'agility' }
+$Dir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dir)
 $target = Join-Path $Dir 'D3D12'
-New-Item -ItemType Directory -Force $target | Out-Null
 
+function Install-File([string]$source, [string]$destination) {
+    if ([IO.File]::Exists($destination)) {
+        [IO.File]::Replace($source, $destination, [NullString]::Value)
+    } else {
+        [IO.File]::Move($source, $destination)
+    }
+}
+
+# Stage beside the target so the final file move stays on the same volume.
+# The packaging script copies D3D12 itself, so it cannot include this stage.
+$stage = Join-Path $Dir ('.d3d12-install-' + [Guid]::NewGuid().ToString('N'))
 $url = "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/$Version/microsoft.direct3d.d3d12.$Version.nupkg"
-$package = Join-Path ([IO.Path]::GetTempPath()) "microsoft.direct3d.d3d12.$Version.nupkg"
-Write-Host "Microsoft's Direct3D 12 runtime $Version (the D3D12 Agility SDK) from nuget.org"
-Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $package
+$package = Join-Path $stage 'runtime.nupkg'
+$stagedDll = Join-Path $stage 'D3D12Core.dll'
+$stagedLicense = Join-Path $stage 'LICENSE.txt'
+New-Item -ItemType Directory -Path $stage | Out-Null
 try {
+    Write-Host "Microsoft's Direct3D 12 runtime $Version (the D3D12 Agility SDK) from nuget.org"
+    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $package
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::OpenRead($package)
     try {
@@ -32,16 +46,19 @@ try {
             $path = if ($name -like '*.dll') { "build/native/bin/x64/$name" } else { $name }
             $entry = $zip.Entries | Where-Object FullName -eq $path
             if (-not $entry) { throw "the package has no $path" }
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $target $name), $true)
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $stage $name), $false)
         }
     } finally { $zip.Dispose() }
-} finally { Remove-Item $package -ErrorAction SilentlyContinue }
+    $signature = Get-AuthenticodeSignature -LiteralPath $stagedDll
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)') {
+        throw "D3D12Core.dll is not validly signed by Microsoft ($($signature.Status)); the existing runtime was not replaced"
+    }
 
-$dll = Join-Path $target 'D3D12Core.dll'
-$signature = Get-AuthenticodeSignature $dll
-if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
-    Remove-Item $dll -Force
-    throw "D3D12Core.dll is not validly signed by Microsoft ($($signature.Status)); not kept"
-}
-Write-Host ('  {0}  {1:N1} MB, version {2}, signed by Microsoft' -f $dll, ((Get-Item $dll).Length / 1MB),
-    (Get-Item $dll).VersionInfo.FileVersion)
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    $dll = Join-Path $target 'D3D12Core.dll'
+    Install-File $stagedLicense (Join-Path $target 'LICENSE.txt')
+    Install-File $stagedDll $dll
+    $installed = Get-Item -LiteralPath $dll
+    Write-Host ('  {0}  {1:N1} MB, version {2}, signed by Microsoft' -f $dll, ($installed.Length / 1MB),
+        $installed.VersionInfo.FileVersion)
+} finally { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
