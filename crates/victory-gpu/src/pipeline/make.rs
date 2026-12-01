@@ -454,7 +454,8 @@ impl Queue {
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key))
+        let slow = priority == EARLY && slow_limit() != usize::MAX && super::library::slow(&p.key);
+        self.push_as(p, priority, slow)
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
@@ -462,15 +463,25 @@ impl Queue {
         if prev >= priority {
             return None;
         }
+        // Move the original entry. A paused early queue could otherwise keep
+        // the finished pipeline and its shaders alive after the title drops it.
+        let entry = if prev == EARLY {
+            [&mut self.early, &mut self.slow].into_iter().find_map(|list| {
+                let index = list.iter().position(|entry| Arc::ptr_eq(entry, p))?;
+                list.remove(index)
+            }).expect("a queued early pipeline belongs to one list")
+        } else {
+            p.clone()
+        };
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED && p.screen && screens_first() {
-            self.screen.push_back(p.clone());
+            self.screen.push_back(entry);
         } else if priority == REQUESTED {
-            self.requested.push_back(p.clone());
+            self.requested.push_back(entry);
         } else if slow {
-            self.slow.push_back(p.clone());
+            self.slow.push_back(entry);
         } else {
-            self.early.push_back(p.clone());
+            self.early.push_back(entry);
         }
         Some(prev == NOT_QUEUED)
     }
@@ -480,17 +491,13 @@ impl Queue {
     }
 
     fn pop(&mut self, screens_only: bool, slow_limit: usize, early_limit: usize) -> Option<Arc<Pending>> {
-        // An early entry can have been promoted and claimed already.
-        let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
-            std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
-        };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
             p = self.requested.pop_front();
             if p.is_none() && self.early_now < early_limit {
-                p = unclaimed(&mut self.early);
+                p = self.early.pop_front();
                 if p.is_none() && self.slow_now < slow_limit {
-                    p = unclaimed(&mut self.slow);
+                    p = self.slow.pop_front();
                     if let Some(p) = &p {
                         p.was_slow.store(true, Ordering::Relaxed);
                         self.slow_now += 1;
@@ -773,6 +780,22 @@ mod tests {
         assert!(queue.pop(false, 1, pressured).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1, normal).unwrap(), &early[2]));
         assert!(queue.pop(false, 1, normal).is_none());
+    }
+
+    #[test]
+    fn a_paused_early_queue_releases_promoted_pipelines() {
+        let mut queue = Queue::new();
+        for slow in [false, true] {
+            let p = Arc::new(Pending::new(Vec::new(), None));
+            let weak = Arc::downgrade(&p);
+            assert_eq!(queue.push_as(&p, EARLY, slow), Some(true));
+            assert!(queue.pop(false, 1, 0).is_none());
+            assert_eq!(queue.push_as(&p, REQUESTED, false), Some(false));
+            assert!(Arc::ptr_eq(&queue.pop(false, 1, 0).unwrap(), &p));
+            drop(p);
+            assert!(weak.upgrade().is_none());
+            assert!(!queue.has_early());
+        }
     }
 
     #[test]
