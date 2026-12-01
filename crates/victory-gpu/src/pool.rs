@@ -299,18 +299,18 @@ impl<B: Clone> Pool<B> {
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
-        self.take_ripe(len, align, now, Ripe::ALL, make)
+        self.take_ripe(len, align, now, Ripe::ALL, Some(make))
     }
 
     /// The same from a block that is ripe, if one has room; `make` makes one
-    /// ahead too, when few are empty.
+    /// ahead too, when few are empty. `None` only searches existing blocks.
     fn take_ripe(
         &mut self,
         len: u64,
         align: u64,
         now: u64,
         ripe: Ripe,
-        mut make: impl FnMut() -> Option<B>,
+        mut make: Option<impl FnMut() -> Option<B>>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
@@ -352,7 +352,7 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
-                let memory = self.grow(now, &mut make)?;
+                let memory = self.grow(now, make.as_mut()?)?;
                 let i = self.add(memory, ripe.started);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
             }
@@ -364,11 +364,11 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(block_size)).count();
-            if empty < ripe.ahead
-                && let Some(memory) = self.grow(now, &mut make)
-            {
-                self.add(memory, ripe.started);
+            if let Some(make) = make.as_mut() {
+                let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(block_size)).count();
+                if empty < ripe.ahead && let Some(memory) = self.grow(now, make) {
+                    self.add(memory, ripe.started);
+                }
             }
         }
         let block = self.blocks[i].as_mut()?;
@@ -925,11 +925,7 @@ unsafe fn texture_in_with(
     }
     let ripe = if pc { Ripe::ALL } else { Ripe::now() };
     let block_size = if pc { PC_BLOCK } else { texture_block() };
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
-        if !grow {
-            return None;
-        }
+    let make = grow.then_some(|| {
         let speculative = crate::resource::speculative_texture_active();
         if pc && crate::residency::upload_refused() {
             return None;
@@ -973,7 +969,9 @@ unsafe fn texture_in_with(
         } else {
             make()
         }
-    })?;
+    });
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+    let (piece, heap, again) = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, make)?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -1143,6 +1141,22 @@ mod tests {
     }
 
     #[test]
+    fn searching_existing_blocks_does_not_delay_growth() {
+        let no_growth: Option<fn() -> Option<u32>> = None;
+        let ripe = Ripe { ahead: 1, ..Ripe::ALL };
+        let mut pool = Pool::new(SPARE, BLOCK);
+        assert!(pool.take_ripe(BLOCK, 1, 12, ripe, no_growth).is_none());
+
+        pool.add(1, 0);
+        let (_, block, _) = pool.take_ripe(BLOCK, 1, 12, ripe, no_growth).unwrap();
+        assert_eq!(block, 1);
+        assert_eq!(pool.blocks(), 1);
+
+        let (_, block, _) = pool.take(BLOCK / 2, 1, 12, || Some(2)).unwrap();
+        assert_eq!(block, 2);
+    }
+
+    #[test]
     fn denied_host_growth_still_allows_reuse() {
         let mut pool = Pool::new(2, BLOCK);
         pool.add(1, 0);
@@ -1222,7 +1236,7 @@ mod tests {
             Some(made.get())
         };
         let at = |started, finished| Ripe { started, finished, ahead: 2 };
-        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, make).unwrap().1;
+        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, Some(make)).unwrap().1;
         // Nothing runs: at once, and two are made ahead, one a time.
         assert_eq!(take(&mut pool, at(0, 0)), 1);
         assert_eq!(made.get(), 2);
@@ -1238,7 +1252,7 @@ mod tests {
         assert_eq!(take(&mut pool, at(7, 4)), 4);
         assert_eq!(take(&mut pool, at(7, 5)), 4);
         // A whole block's worth too.
-        assert_eq!(pool.take_ripe(BLOCK, 65536, 0, at(8, 7), make).unwrap().1, 5);
+        assert_eq!(pool.take_ripe(BLOCK, 65536, 0, at(8, 7), Some(make)).unwrap().1, 5);
         // Off: the first with room, whatever its age, none ahead.
         let n = made.get();
         assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);
