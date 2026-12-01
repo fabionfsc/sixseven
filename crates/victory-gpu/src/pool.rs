@@ -172,8 +172,7 @@ impl Ripe {
 
     fn now() -> Ripe {
         let (started, finished) = crate::host::submissions();
-        // Not more than are kept ([`room`]): they would go and be made again.
-        Ripe { started, finished, ahead: ahead().min(SPARES.load(Ordering::Relaxed)) }
+        Ripe { started, finished, ahead: ahead() }
     }
 
     fn is<B>(self, block: &Block<B>) -> bool {
@@ -378,9 +377,11 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            if let Some(make) = make.as_mut() {
+            // Cap speculative growth without disabling the placement policy.
+            let target = ripe.ahead.min(self.spare);
+            if target != 0 && let Some(make) = make.as_mut() {
                 let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(block_size)).count();
-                if empty < ripe.ahead && let Some(memory) = self.grow(now, make) {
+                if empty < target && let Some(memory) = self.grow(now, make) {
                     self.add(memory, ripe.started);
                 }
             }
@@ -1169,6 +1170,30 @@ mod tests {
 
         let (_, block, _) = pool.take(BLOCK / 2, 1, 12, || Some(2)).unwrap();
         assert_eq!(block, 2);
+    }
+
+    #[test]
+    fn zero_spares_preserves_large_placements_without_growing_ahead() {
+        let mut pool = Pool::new(0, BLOCK);
+        let ripe = Ripe { started: 4, finished: 2, ahead: 12 };
+        let mut created = false;
+        let (held, _, _) = pool
+            .take_ripe(
+                BLOCK / 4, 1, 0, ripe, Some(|| {
+                    assert!(!created, "only the requested allocation may grow the pool");
+                    created = true;
+                    Some(1u32)
+                }),
+            )
+            .unwrap();
+        assert_eq!(pool.reclaim(0, 0, true), 0);
+        assert!(!ripe.is(pool.blocks[held.block].as_ref().unwrap()));
+        let (reused, _, _) = pool
+            .take_ripe(3 * BLOCK / 4, 1, 0, ripe, None::<fn() -> Option<u32>>)
+            .unwrap();
+        assert_eq!(reused.block, held.block);
+        assert_eq!(reused.start, BLOCK / 4);
+        assert_eq!(pool.blocks(), 1);
     }
 
     #[test]
