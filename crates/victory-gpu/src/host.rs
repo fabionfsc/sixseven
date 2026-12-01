@@ -501,8 +501,8 @@ fn sweep_due(last: u64, now: u64, urgent: bool) -> bool {
     urgent || now.saturating_sub(last) >= 1000
 }
 
-fn sweep_due_behind_flights(present_ahead: bool, last: u64, now: u64, urgent: bool) -> bool {
-    urgent || (present_ahead && now.saturating_sub(last) > 1500)
+fn sweep_due_behind_flights(last: u64, now: u64, urgent: bool) -> bool {
+    urgent || now.saturating_sub(last) >= 1500
 }
 
 #[cfg(test)]
@@ -516,12 +516,10 @@ fn an_allocation_failure_can_run_a_sweep_before_the_next_periodic_tick() {
 
 #[cfg(test)]
 #[test]
-fn urgent_reclaim_settles_flights_without_waiting_for_a_present() {
-    assert!(sweep_due_behind_flights(false, 1000, 1250, true));
-    assert!(sweep_due_behind_flights(true, 1000, 1250, true));
-    assert!(!sweep_due_behind_flights(true, 1000, 2500, false));
-    assert!(sweep_due_behind_flights(true, 1000, 2501, false));
-    assert!(!sweep_due_behind_flights(false, 1000, 2501, false));
+fn reclaim_settles_flights_without_waiting_for_a_present() {
+    assert!(sweep_due_behind_flights(1000, 1250, true));
+    assert!(!sweep_due_behind_flights(1000, 2499, false));
+    assert!(sweep_due_behind_flights(1000, 2500, false));
 }
 
 fn sweep_enabled() -> bool {
@@ -530,6 +528,7 @@ fn sweep_enabled() -> bool {
 }
 
 static URGENT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Once a second or after an allocation failure, before a submission starts:
 /// lets go of what nothing
@@ -543,13 +542,11 @@ fn sweep() {
         return;
     }
     // The submission lock serializes sweeps.
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let urgent = crate::residency::take_reclaim_request(now);
-    if !sweep_due(LAST.load(Ordering::Relaxed), now, urgent) {
+    if !sweep_due(LAST_SWEEP.load(Ordering::Relaxed), now, urgent) {
         return;
     }
-    LAST.store(now, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
@@ -569,6 +566,7 @@ fn sweep() {
     if urgent {
         URGENT_SWEEPS.fetch_add(1, Ordering::Relaxed);
     }
+    LAST_SWEEP.store(now_ms(), Ordering::Relaxed);
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -7270,14 +7268,11 @@ impl Host {
         let probe = two_queues::on().then(|| two_queues::probe(runs));
         stage.next("submit: the sweep");
         let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
-        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // Prefer a submission with no flights. If the queue stays busy,
+        // settle it once the sweep is overdue or reclaim becomes urgent.
         let sweep_behind = behind && sweep_enabled() && {
             let now = now_ms();
-            sweep_due_behind_flights(late_free_present(), SWEPT.load(Ordering::Relaxed), now, crate::residency::reclaim_requested(now))
+            sweep_due_behind_flights(LAST_SWEEP.load(Ordering::Relaxed), now, crate::residency::reclaim_requested(now))
         };
         if sweep_behind {
             // Make a safe point for urgent reclaim, or for periodic reclaim
@@ -7290,7 +7285,6 @@ impl Host {
                 upcheck::at_rest(self);
             }
             sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
