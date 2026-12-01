@@ -40,8 +40,19 @@ struct Card(ID3D12Resource);
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Card {}
 
-static SHARED: Mutex<Vec<Shared>> = Mutex::new(Vec::new());
-static CARD: Mutex<Vec<Card>> = Mutex::new(Vec::new());
+struct IdleBuffers<T> {
+    buffers: Vec<T>,
+    generation: u64,
+}
+
+impl<T> IdleBuffers<T> {
+    const fn new() -> Self {
+        Self { buffers: Vec::new(), generation: 0 }
+    }
+}
+
+static SHARED: Mutex<IdleBuffers<Shared>> = Mutex::new(IdleBuffers::new());
+static CARD: Mutex<IdleBuffers<Card>> = Mutex::new(IdleBuffers::new());
 /// Whether the title's buffers get a side in the card's memory (seen by `crate::shadow`).
 static CARD_WANTED: AtomicBool = AtomicBool::new(false);
 /// Taken from the store: buffers the CPU maps, buffers on the card.
@@ -87,7 +98,7 @@ pub(crate) fn shared() -> Option<(ID3D12Resource, *mut u8)> {
     if first() == 0 {
         return None;
     }
-    let made = SHARED.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
+    let made = SHARED.lock().unwrap_or_else(|e| e.into_inner()).buffers.pop()?;
     TAKEN[0].fetch_add(1, Ordering::Relaxed);
     Some((made.0, made.1 as *mut u8))
 }
@@ -99,7 +110,7 @@ pub(crate) fn card() -> Option<ID3D12Resource> {
         return None;
     }
     CARD_WANTED.store(true, Ordering::Relaxed);
-    let made = CARD.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
+    let made = CARD.lock().unwrap_or_else(|e| e.into_inner()).buffers.pop()?;
     TAKEN[1].fetch_add(1, Ordering::Relaxed);
     Some(made.0)
 }
@@ -121,8 +132,12 @@ fn has_refill_room(memory: Option<[u64; 2]>) -> bool {
     memory.is_some_and(|[budget, used]| SIZE <= (budget / 100 * 70).saturating_sub(used))
 }
 
-fn discard_idle<T>(store: &Mutex<Vec<T>>) -> usize {
-    let idle = std::mem::take(&mut *store.lock().unwrap_or_else(|err| err.into_inner()));
+fn discard_idle<T>(store: &Mutex<IdleBuffers<T>>) -> usize {
+    let idle = {
+        let mut store = store.lock().unwrap_or_else(|err| err.into_inner());
+        store.generation = store.generation.wrapping_add(1);
+        std::mem::take(&mut store.buffers)
+    };
     idle.len()
 }
 
@@ -130,12 +145,17 @@ pub(crate) fn discard_idle_buffers() -> usize {
     discard_idle(&SHARED) + discard_idle(&CARD)
 }
 
-fn refill<T>(store: &Mutex<Vec<T>>, now: Instant, retry_at: &mut Instant, make: impl FnOnce() -> Option<T>) -> bool {
+fn refill<T>(store: &Mutex<IdleBuffers<T>>, now: Instant, retry_at: &mut Instant, make: impl FnOnce() -> Option<T>) -> bool {
     if now < *retry_at {
         return false;
     }
+    let generation = store.lock().unwrap_or_else(|err| err.into_inner()).generation;
     if let Some(buffer) = make() {
-        store.lock().unwrap_or_else(|err| err.into_inner()).push(buffer);
+        let mut store = store.lock().unwrap_or_else(|err| err.into_inner());
+        // A reclaim that began during creation invalidates this refill.
+        if store.generation == generation {
+            store.buffers.push(buffer);
+        }
     } else {
         *retry_at = Instant::now() + RETRY_DELAY;
     }
@@ -196,19 +216,27 @@ fn fill() {
             std::thread::sleep(SAMPLE_INTERVAL);
             continue;
         }
-        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).buffers.len();
+        let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).buffers.len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
         let shared_room = !shared_pressure && shared < want && now >= retry_shared
             && has_refill_room(shared_buffer_budget(host.shared_video_memory(), || host.local_video_memory()));
         let tried_shared = shared_room && refill(&SHARED, now, &mut retry_shared, || {
+            if crate::residency::upload_refused() {
+                return None;
+            }
             host.shared_buffer_now(SIZE).map(|(buffer, data)| Shared(buffer, data as usize))
         });
         let card_room = card_wanted && !vram_pressure && card < want && now >= retry_card
             && has_refill_room(host.local_video_memory());
-        let tried_card = card_room && refill(&CARD, now, &mut retry_card, || host.uav_buffer(SIZE).map(Card));
+        let tried_card = card_room && refill(&CARD, now, &mut retry_card, || {
+            if crate::residency::upload_refused() {
+                return None;
+            }
+            host.uav_buffer(SIZE).map(Card)
+        });
         if !tried_shared && !tried_card {
             if !said && shared >= want && (card >= want || now >= retry_card && !card_room) && card_wanted {
                 said = true;
@@ -258,8 +286,8 @@ mod tests {
 
     #[test]
     fn failed_refill_backs_off_without_losing_idle_or_taken_buffers() {
-        let idle = Mutex::new(vec![1, 2]);
-        let taken = idle.lock().unwrap().pop();
+        let idle = Mutex::new(IdleBuffers { buffers: vec![1, 2], generation: 0 });
+        let taken = idle.lock().unwrap().buffers.pop();
         let now = Instant::now();
         let mut retry_at = now;
         let calls = std::cell::Cell::new(0);
@@ -270,6 +298,20 @@ mod tests {
         assert_eq!(discard_idle(&idle), 1);
         assert_eq!(taken, Some(2));
         assert!(refill(&idle, retry_at, &mut retry_at, || Some(3)));
-        assert_eq!(*idle.lock().unwrap(), vec![3]);
+        assert_eq!(idle.lock().unwrap().buffers, vec![3]);
+    }
+
+    #[test]
+    fn an_in_flight_refill_cannot_repopulate_a_reclaimed_store() {
+        let idle = Mutex::new(IdleBuffers::new());
+        let now = Instant::now();
+        let mut retry_at = now;
+        assert!(refill(&idle, now, &mut retry_at, || {
+            assert_eq!(discard_idle(&idle), 0);
+            Some(1)
+        }));
+        assert!(idle.lock().unwrap().buffers.is_empty());
+        assert!(refill(&idle, now, &mut retry_at, || Some(2)));
+        assert_eq!(idle.lock().unwrap().buffers, [2]);
     }
 }
