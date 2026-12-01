@@ -253,9 +253,13 @@ impl TimeSamples {
 
 struct Timing {
     count: usize,
+    average_fps: Option<f64>,
+    low_1: FpsLow,
+    low_point_1: FpsLow,
     p50: f64,
     p95: f64,
     p99: f64,
+    p999: f64,
     slow_50_pct: f64,
     slow_100_pct: f64,
     urgent_sweeps: Option<u64>,
@@ -263,6 +267,25 @@ struct Timing {
     shared_texture_retired_bytes: Option<u64>,
     sweep: Option<TimeSamples>,
     fence_wait: Option<TimeSamples>,
+}
+
+struct FpsLow {
+    fps: Option<f64>,
+    frames: usize,
+}
+
+fn average_fps(times: &[f64]) -> Option<f64> {
+    let fps = 1000.0 * times.len() as f64 / times.iter().sum::<f64>();
+    (fps.is_finite() && fps > 0.0).then_some(fps)
+}
+
+fn fps_low(sorted_times: &[f64], denominator: usize) -> FpsLow {
+    let frames = sorted_times.len().div_ceil(denominator);
+    let tail = &sorted_times[sorted_times.len() - frames..];
+    FpsLow {
+        fps: average_fps(tail),
+        frames,
+    }
 }
 
 fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
@@ -301,14 +324,18 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let count = times.len();
     ensure!(count > 0, "no frames in the selected interval");
     times.sort_unstable_by(f64::total_cmp);
-    let percentile = |p: usize| times[(count * p).div_ceil(100) - 1];
+    let percentile = |p: usize| times[(count * p).div_ceil(1000) - 1];
     let above =
         |ms| 100.0 * (count - times.partition_point(|time| *time <= ms)) as f64 / count as f64;
     Ok(Timing {
         count,
-        p50: percentile(50),
-        p95: percentile(95),
-        p99: percentile(99),
+        average_fps: average_fps(&times),
+        low_1: fps_low(&times, 100),
+        low_point_1: fps_low(&times, 1000),
+        p50: percentile(500),
+        p95: percentile(950),
+        p99: percentile(990),
+        p999: percentile(999),
         slow_50_pct: above(50.0),
         slow_100_pct: above(100.0),
         urgent_sweeps,
@@ -354,6 +381,23 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
     );
     println!("{:<32} {:>12} {:>12}", "Metric", "Baseline", "Candidate");
     row("Rendered frames", a_timing.count, b_timing.count);
+    let fps = |value: Option<f64>| value.map_or_else(|| "—".into(), |n| format!("{n:.2}"));
+    row(
+        "Average FPS",
+        fps(a_timing.average_fps),
+        fps(b_timing.average_fps),
+    );
+    let low = |value: &FpsLow| format!("{} ({})", fps(value.fps), value.frames);
+    row(
+        "1% low FPS (frames)",
+        low(&a_timing.low_1),
+        low(&b_timing.low_1),
+    );
+    row(
+        "0.1% low FPS (frames)",
+        low(&a_timing.low_point_1),
+        low(&b_timing.low_point_1),
+    );
     row(
         "Frame time p50 (ms)",
         format!("{:.3}", a_timing.p50),
@@ -368,6 +412,11 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         "Frame time p99 (ms)",
         format!("{:.3}", a_timing.p99),
         format!("{:.3}", b_timing.p99),
+    );
+    row(
+        "Frame time p99.9 (ms)",
+        format!("{:.3}", a_timing.p999),
+        format!("{:.3}", b_timing.p999),
     );
     row(
         "Frames over 50 ms (%)",
@@ -555,6 +604,44 @@ mod tests {
         assert_eq!((out.slow_50_pct, out.slow_100_pct), (50.0, 25.0));
         assert_eq!(out.urgent_sweeps, None);
         assert!(timing(&frames, 600.0, 900.0).is_err());
+    }
+
+    #[test]
+    fn fps_uses_elapsed_time_and_the_slowest_frame_intervals() {
+        let mut elapsed_ms = 0.0;
+        let frames: Vec<_> = std::iter::repeat_n(10.0, 1980)
+            .chain(std::iter::repeat_n(20.0, 18))
+            .chain([40.0, 80.0])
+            .map(|frame_ms| {
+                elapsed_ms += frame_ms;
+                Frame {
+                    elapsed_ms,
+                    frame_ms,
+                    urgent_sweeps: None,
+                    shared_texture_retired_bytes: None,
+                    sweep_us: None,
+                    fence_wait_us: None,
+                }
+            })
+            .collect();
+        let out = timing(&frames, 0.0, elapsed_ms).unwrap();
+        assert_eq!((out.count, out.p99, out.p999), (2000, 10.0, 20.0));
+        assert_eq!(out.average_fps, Some(2_000_000.0 / 20_280.0));
+        assert_eq!(
+            (out.low_1.frames, out.low_1.fps),
+            (20, Some(20_000.0 / 480.0))
+        );
+        assert_eq!(
+            (out.low_point_1.frames, out.low_point_1.fps),
+            (2, Some(2_000.0 / 120.0))
+        );
+
+        let first = timing(&frames, 0.0, 10.0).unwrap();
+        assert_eq!(
+            (first.low_point_1.frames, first.low_point_1.fps),
+            (1, Some(100.0))
+        );
+        assert_eq!(average_fps(&[0.0]), None);
     }
 
     #[test]

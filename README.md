@@ -41,7 +41,7 @@ Compare captures of the same route and settings.
 .\sixseven.exe bench-report baseline.csv candidate.csv --from 30 --to 180
 ```
 
-The report compares the time covered by both captures and reads any matching memory CSVs. It shows bytes retired under shared texture pressure alongside actual DXGI usage. See the [architecture notes](docs/architecture.md) for the compatibility layer's layout.
+The report uses complete frame intervals and reads any matching memory CSVs. Average FPS uses the total duration of those intervals. The 1% and 0.1% lows use the mean duration of the slowest frames, with the sample count shown in parentheses. The report also shows frame-time percentiles through P99.9 and tracks shared texture retirement alongside DXGI usage. See the [architecture notes](docs/architecture.md) for the compatibility layer's layout.
 
 ## Report a problem
 
