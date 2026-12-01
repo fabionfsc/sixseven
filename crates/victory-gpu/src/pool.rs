@@ -930,18 +930,8 @@ unsafe fn texture_in_with(
         if pc && crate::residency::upload_refused() {
             return None;
         }
+        let host = crate::host::host_made().filter(|host| host.device.as_raw() == device.as_raw());
         let make = || {
-            if !pc || speculative {
-                let host = crate::host::host_made().filter(|host| host.device.as_raw() == device.as_raw());
-                let fits = if pc {
-                    crate::resource::shared_texture_allocation_fits(host.and_then(crate::host::Host::shared_video_memory), block_size)
-                } else {
-                    crate::resource::texture_allocation_fits(host.and_then(crate::host::Host::video_memory), block_size)
-                };
-                if !fits {
-                    return None;
-                }
-            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: block_size,
                 Properties: heap_props,
@@ -964,8 +954,13 @@ unsafe fn texture_in_with(
             }
             heap
         };
-        if pc && speculative {
-            crate::residency::with_host_growth_budget(block_size, make)
+        if !pc {
+            crate::resource::with_local_texture_growth_budget(host, block_size, make).flatten()
+        } else if speculative {
+            crate::residency::with_host_growth_budget(block_size, || {
+                crate::resource::shared_texture_allocation_fits(host.and_then(crate::host::Host::shared_video_memory), block_size)
+                    .then(make).flatten()
+            })
         } else {
             make()
         }

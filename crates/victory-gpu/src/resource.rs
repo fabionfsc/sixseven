@@ -1936,8 +1936,22 @@ fn real_headroom(budget: u64, used: u64) -> u64 {
 /// Check growth against bytes charged to the segment, including an entire
 /// pool block when a new heap is needed.
 #[cfg(windows)]
-pub(crate) fn texture_allocation_fits(memory: Option<[u64; 4]>, bytes: u64) -> bool {
+fn texture_allocation_fits(memory: Option<[u64; 4]>, bytes: u64) -> bool {
     memory.is_none_or(|[budget, used, ..]| bytes <= real_headroom(budget, used))
+}
+
+#[cfg(windows)]
+pub(crate) fn with_local_texture_growth_budget<T>(
+    host: Option<&crate::host::Host>,
+    bytes: u64,
+    allocate: impl FnOnce() -> T,
+) -> Option<T> {
+    vram_guards::with_local_growth_budget(
+        bytes,
+        crate::toggled!("VICTORY_ROOM_REAL"),
+        || host.and_then(crate::host::Host::local_video_memory),
+        allocate,
+    )
 }
 
 #[cfg(windows)]
@@ -3207,6 +3221,12 @@ fn host_texture_as(
             let Some(made) = crate::residency::with_host_growth_budget(allocation_bytes, || {
                 shared_texture_allocation_fits(host.shared_video_memory(), allocation_bytes).then(&mut make)
             }) else {
+                defer_speculative_texture();
+                return None;
+            };
+            made
+        } else if speculative {
+            let Some(made) = with_local_texture_growth_budget(Some(host), allocation_bytes, &mut make) else {
                 defer_speculative_texture();
                 return None;
             };

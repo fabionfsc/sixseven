@@ -13,6 +13,21 @@ pub(super) fn headroom(budget: u64, used: u64, enabled: bool) -> u64 {
     }
 }
 
+pub(super) fn with_local_growth_budget<T>(
+    bytes: u64,
+    enabled: bool,
+    sample: impl FnOnce() -> Option<[u64; 2]>,
+    allocate: impl FnOnce() -> T,
+) -> Option<T> {
+    if !enabled {
+        return Some(allocate());
+    }
+    // A heap and a committed texture must not both spend the same headroom.
+    static GROWTH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _growth = GROWTH.lock().unwrap_or_else(|e| e.into_inner());
+    sample().is_none_or(|[budget, used]| bytes <= headroom(budget, used, true)).then(allocate)
+}
+
 fn shared_headroom(budget: u64, used: u64) -> u64 {
     (budget / 4 * 3).saturating_sub(used)
 }
@@ -42,6 +57,45 @@ mod tests {
         assert!(64 * MIB > available);
         assert_eq!(shared_headroom(8_000 * MIB, 5_992 * MIB), 8 * MIB);
         assert_eq!(shared_headroom(8_000 * MIB, 6_010 * MIB), 0);
+    }
+
+    #[test]
+    fn concurrent_growth_cannot_spend_the_same_headroom() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+
+        let budget = 320 * MIB;
+        let used = &AtomicU64::new(0);
+        let sample = move || Some([budget, used.load(Relaxed)]);
+        let timeout = Duration::from_secs(3);
+        std::thread::scope(|scope| {
+            let (allocating, first_allocating) = channel();
+            let (finish, finish_first) = channel();
+            let first = scope.spawn(move || {
+                with_local_growth_budget(64 * MIB, true, sample, move || {
+                    allocating.send(()).unwrap();
+                    finish_first.recv_timeout(timeout).unwrap();
+                    used.store(64 * MIB, Relaxed);
+                })
+            });
+            first_allocating.recv_timeout(timeout).unwrap();
+            let (starting, second_started) = channel();
+            let (sampling, second_sampled) = channel();
+            let second = scope.spawn(move || {
+                starting.send(()).unwrap();
+                with_local_growth_budget(32 * MIB, true, || {
+                    sampling.send(()).unwrap();
+                    sample()
+                }, || panic!("the first allocation consumed the headroom"))
+            });
+            second_started.recv_timeout(timeout).unwrap();
+            let premature = second_sampled.recv_timeout(Duration::from_millis(50));
+            finish.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), Some(()));
+            assert_eq!(second.join().unwrap(), None::<()>);
+            assert_eq!(premature, Err(RecvTimeoutError::Timeout));
+        });
     }
 
     #[test]
