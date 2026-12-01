@@ -2,6 +2,13 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.5
+
+- Trim idle texture uploads against the DXGI shared memory budget and reserve space for uploads required by the current frame (`ee95e2`, `9741f3`).
+- Retry deferred texture uploads without blocking other items in the prefetch queue (`8948d3`).
+- Discard buffer preallocations that overlap memory reclaim and report idle preallocated bytes in memory captures (`ccc47f`, `5d680d`).
+- Retry live command list upload and read-back allocations after releasing idle resources (`796b71`).
+
 ## v0.1.0-preview.4
 
 - Run periodic memory sweeps during sustained GPU submissions (`77a8c3`).
