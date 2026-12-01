@@ -724,7 +724,8 @@ pub(crate) fn allocate_staging(
 ) -> Option<(ID3D12Resource, *mut u8)> {
     if PICKING.get().is_some() && !BAKING.get() {
         crate::residency::with_host_growth_budget(bytes, || {
-            if !crate::residency::staging_fits_shared_budget(host.shared_video_memory(), bytes) {
+            let fits = crate::residency::staging_fits_segment_budget(host.shared_video_memory(), bytes, || host.local_video_memory());
+            if !fits {
                 return None;
             }
             host.upload_buffer(bytes)

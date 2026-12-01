@@ -154,9 +154,14 @@ fn has_growth_reserve(total: u64, physical: u64, commit: u64, bytes: u64) -> boo
     charge <= physical.saturating_sub(physical_reserve).min(commit.saturating_sub(commit_reserve))
 }
 
-/// Reserve room in a reported non-local DXGI segment for required uploads.
-/// An unavailable segment leaves the RAM and commit checks in charge.
-pub(crate) fn staging_fits_shared_budget(memory: Option<[u64; 2]>, bytes: u64) -> bool {
+/// Reserve room for required uploads in the DXGI segment that backs staging.
+/// An unavailable budget leaves the RAM and commit checks in charge.
+pub(crate) fn staging_fits_segment_budget(
+    shared: Option<[u64; 2]>,
+    bytes: u64,
+    local: impl FnOnce() -> Option<[u64; 2]>,
+) -> bool {
+    let memory = host_buffer_budget(shared, local);
     let Some([budget, used]) = memory.filter(|&[budget, _]| budget != 0) else {
         return true;
     };
@@ -376,13 +381,28 @@ mod tests {
     fn staging_growth_leaves_room_in_the_shared_segment() {
         let budget = 8_000 * MIB;
         let used = 6_736 * MIB;
-        assert!(staging_fits_shared_budget(Some([budget, used]), 64 * MIB));
-        assert!(!staging_fits_shared_budget(Some([budget, used]), 64 * MIB + 1));
-        assert!(!staging_fits_shared_budget(Some([budget, used + MIB]), 64 * MIB));
-        assert!(!staging_fits_shared_budget(Some([budget, budget]), MIB));
-        assert!(!staging_fits_shared_budget(Some([budget, 0]), u64::MAX));
-        assert!(staging_fits_shared_budget(Some([0, 0]), 64 * MIB));
-        assert!(staging_fits_shared_budget(None, 64 * MIB));
+        let fits = |memory, bytes| {
+            staging_fits_segment_budget(memory, bytes, || {
+                panic!("the local segment must not replace a non-local reading or a failed query")
+            })
+        };
+        assert!(fits(Some([budget, used]), 64 * MIB));
+        assert!(!fits(Some([budget, used]), 64 * MIB + 1));
+        assert!(!fits(Some([budget, used + MIB]), 64 * MIB));
+        assert!(!fits(Some([budget, budget]), MIB));
+        assert!(!fits(Some([budget, 0]), u64::MAX));
+        assert!(fits(None, 64 * MIB));
+    }
+
+    #[test]
+    fn staging_growth_uses_the_local_budget_on_uma() {
+        let budget = 4_000 * MIB;
+        let staging = 64 * MIB;
+        let fits = |used| staging_fits_segment_budget(Some([0, 0]), staging, || Some([budget, used]));
+        assert!(!fits(3_337 * MIB));
+        assert!(fits(3_336 * MIB));
+        assert!(!fits(budget));
+        assert!(staging_fits_segment_budget(Some([0, 0]), staging, || None));
     }
 
     #[test]
