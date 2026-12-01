@@ -764,7 +764,7 @@ pub(crate) extern "system" fn create_stream(
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     let mut at = 0;
-    while at + 8 <= desc.size {
+    while desc.size - at >= 8 {
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
@@ -775,10 +775,14 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        if size > desc.size - at {
+            return E_INVALIDARG;
+        }
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            // SAFETY: the complete subobject fits. The stream's byte pointer
+            // does not promise alignment for the bytecode at +8.
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
+            shaders.extend(copy(stage, &code));
         }
         #[cfg(windows)]
         // SAFETY: a whole subobject of this kind lies at `at`.
@@ -875,6 +879,24 @@ mod tests {
     }
 
     #[test]
+    fn streams_reject_truncated_known_subobjects() {
+        for (kind, full_size) in [(1u64, 24), (8, 336)] {
+            let mut backing = [0u64; 42];
+            backing[0] = kind;
+            let desc = StreamDesc {
+                size: full_size - 1,
+                stream: backing.as_ptr().cast(),
+            };
+            let mut out = std::ptr::null();
+            assert_eq!(
+                create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out),
+                E_INVALIDARG
+            );
+            assert!(out.is_null());
+        }
+    }
+
+    #[test]
     fn pipelines_keep_their_shaders() {
         let (vs, ps) = ([1u8, 2, 3], [4u8; 5]);
         let none = || Bytecode {
@@ -923,7 +945,10 @@ mod tests {
     #[test]
     fn streams_yield_their_shaders() {
         let (ms, ps) = ([9u8; 7], [4u8; 5]);
-        let mut stream = vec![0u8; 0x2b0];
+        let mut backing = [0u64; 0x2b0 / 8 + 1];
+        // SAFETY: an initialized 0x2b0-byte region within backing, offset by
+        // one byte so the bytecode records are deliberately unaligned.
+        let stream = unsafe { std::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>().add(1), 0x2b0) };
         let mut put = |at: usize, v: u64| stream[at..at + 8].copy_from_slice(&v.to_le_bytes());
         for (at, kind) in [
             (0x10, 24),
