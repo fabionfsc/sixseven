@@ -1209,8 +1209,12 @@ mod tests {
     #[test]
     fn allocation_reclaim_releases_the_last_local_spares() {
         let mut pool = Pool::new(SPARE, BLOCK);
-        let (resting, _, _) = pool.take(BLOCK, 1, 0, || Some(1)).unwrap();
-        let (live, _, _) = pool.take(BLOCK, 1, 0, || Some(2)).unwrap();
+        pool.add(1, 0);
+        pool.add(2, 0);
+        let ripe = Ripe { ahead: 1, ..Ripe::ALL };
+        let no_growth: Option<fn() -> Option<u32>> = None;
+        let (resting, _, _) = pool.take_ripe(BLOCK, 1, 0, ripe, no_growth).unwrap();
+        let (live, _, _) = pool.take_ripe(BLOCK, 1, 0, ripe, no_growth).unwrap();
         pool.give(resting, 0);
         for i in 0..SPARE {
             pool.add(i as u32 + 3, 0);
