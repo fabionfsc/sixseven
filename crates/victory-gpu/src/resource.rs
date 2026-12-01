@@ -1804,7 +1804,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => host_texture(&r.desc.level_from(base), r.host.state, clear),
         };
         if MADE_IN_PC.replace(false) {
-            IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
+            IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).insert(this as usize);
         }
         let texture = match texture {
             Ok(texture) => texture,
@@ -2581,7 +2581,7 @@ fn trim_shared_textures(
     }
     // Taken out of the list, and the list's lock let go: [`hosted`] takes
     // it while it holds a texture's `made`, which is taken here below.
-    let mut list = std::mem::take(&mut *IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut list = IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).drain();
     if list.is_empty() {
         return;
     }
@@ -2628,7 +2628,11 @@ fn trim_shared_textures(
         false
     });
     // Back with those added meanwhile.
-    IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).extend(list);
+    let mut pending = IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner());
+    for address in list {
+        pending.insert(address);
+    }
+    drop(pending);
     if went > 0 && pressure != 0 {
         SHARED_TEXTURES_RETIRED.fetch_add(bytes, Relaxed);
         tracing::info!(went, mib = bytes >> 20, "released idle textures under DXGI shared memory pressure");
@@ -3011,7 +3015,62 @@ fn defer_speculative_texture() {
 /// ([`textures_in_pc`]): [`trim_shared_textures`] lets those copies go once the card
 /// has room again, so that their next use makes them in the card's memory.
 #[cfg(windows)]
-static IN_PC_LIST: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static IN_PC_LIST: std::sync::Mutex<SharedTextureQueue> =
+    std::sync::Mutex::new(SharedTextureQueue::new());
+
+#[cfg(windows)]
+struct SharedTextureQueue {
+    by_address: std::collections::BTreeMap<usize, usize>,
+    by_order: std::collections::BTreeMap<usize, usize>,
+}
+
+#[cfg(windows)]
+impl SharedTextureQueue {
+    const fn new() -> Self {
+        Self {
+            by_address: std::collections::BTreeMap::new(),
+            by_order: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, address: usize) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.by_address.entry(address) {
+            let order = self.by_order.last_key_value().map_or(0, |(&order, _)| order + 1);
+            self.by_order.insert(order, address);
+            entry.insert(order);
+        }
+    }
+
+    fn remove(&mut self, address: usize) {
+        if let Some(order) = self.by_address.remove(&address) {
+            self.by_order.remove(&order);
+        }
+    }
+
+    fn drain(&mut self) -> Vec<usize> {
+        self.by_address.clear();
+        std::mem::take(&mut self.by_order).into_values().collect()
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn shared_texture_queue_removes_destroyed_entries_and_merges_without_duplicates() {
+    let mut queue = SharedTextureQueue::new();
+    queue.insert(30);
+    queue.insert(10);
+    queue.insert(30);
+    queue.remove(10);
+    queue.insert(20);
+    let snapshot = queue.drain();
+    assert_eq!(snapshot, [30, 20]);
+    queue.insert(40);
+    queue.insert(20);
+    for address in snapshot {
+        queue.insert(address);
+    }
+    assert_eq!(queue.drain(), [40, 20, 30]);
+}
 
 /// Since the start: host copies in the PC's memory let go to be made again
 /// in the card's memory ([`trim_shared_textures`]), their bytes.
@@ -3506,7 +3565,11 @@ impl Drop for Resource {
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
-            textures().remove(&address);
+            let mut all = textures();
+            all.remove(&address);
+            // The sweep holds the texture table while restoring its queue snapshot.
+            IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).remove(address);
+            drop(all);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
