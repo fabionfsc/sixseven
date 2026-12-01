@@ -1587,6 +1587,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn indirect_budget_retries_missing_buffers_on_the_next_recording() {
+        let shared = OnceLock::new();
+        let card = OnceLock::new();
+        let mut recording = Deferred::default();
+
+        assert_eq!(cached_budget(&shared, recording.begin_budget(), || None), None);
+        assert_eq!(cached_budget(&shared, recording.begin_budget(), || panic!("retry in the same recording")), None);
+
+        let mut recording = Deferred::default();
+        let first = recording.begin_budget();
+        assert_eq!(cached_budget(&shared, first, || Some(1)), Some(&1));
+        assert_eq!(cached_budget(&card, first, || None), None);
+        let first = recording.begin_budget();
+        assert_eq!(cached_budget(&shared, first, || panic!("shared budget already exists")), Some(&1));
+        assert_eq!(cached_budget(&card, first, || panic!("switching budgets in one recording")), None);
+
+        let mut recording = Deferred::default();
+        let first = recording.begin_budget();
+        assert_eq!(cached_budget(&shared, first, || panic!("shared budget already exists")), Some(&1));
+        assert_eq!(cached_budget(&card, first, || Some(2)), Some(&2));
+        assert_eq!(cached_budget(&card, recording.begin_budget(), || panic!("card budget already exists")), Some(&2));
+    }
+
+    #[test]
     fn idle_list_accounts_for_indirect_buffers_without_upload_chunks() {
         let Some(host) = host() else { return };
         let list = host.new_list().unwrap();
@@ -1662,11 +1686,11 @@ pub(crate) struct HostList {
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    budget: OnceLock<(ID3D12Resource, usize)>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
-    card_budget: OnceLock<Option<ID3D12Resource>>,
+    card_budget: OnceLock<ID3D12Resource>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -2373,6 +2397,17 @@ static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 fn card_budget() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CARD_BUDGET").is_none_or(|v| v != "0"))
+}
+
+fn cached_budget<T>(slot: &OnceLock<T>, first: bool, make: impl FnOnce() -> Option<T>) -> Option<&T> {
+    if let Some(buffer) = slot.get() {
+        return Some(buffer);
+    }
+    if !first {
+        return None;
+    }
+    let buffer = make()?;
+    Some(slot.get_or_init(|| buffer))
 }
 
 /// Whether each list of a submission runs and is timed on its own, slow
@@ -3231,9 +3266,9 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
-    /// Whether the indirect-work budget is zeroed for this recording (a
-    /// step on the CPU, or in the list for the card's copy).
-    budget_zeroed: bool,
+    /// Whether this recording has selected an indirect-work budget.
+    /// A failed allocation is retried on the next recording.
+    budget_attempted: bool,
     /// The indirect scratch buffer (`HostList::indirect_args`, by its
     /// interface pointer) that a clamp in this recording left readable as
     /// indirect arguments; 0 if none. It stays readable until the next
@@ -3242,6 +3277,10 @@ struct Deferred {
 }
 
 impl Deferred {
+    fn begin_budget(&mut self) -> bool {
+        !std::mem::replace(&mut self.budget_attempted, true)
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -9028,8 +9067,8 @@ impl HostList {
             .as_ref().map_or(0, |(_, bytes)| *bytes);
         let batches = self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).0.len() as u64;
         // Each small committed buffer has one 64 KiB allocation.
-        let small_buffers = u64::from(self.budget.get().is_some_and(Option::is_some))
-            + u64::from(self.card_budget.get().is_some_and(Option::is_some));
+        let small_buffers = u64::from(self.budget.get().is_some())
+            + u64::from(self.card_budget.get().is_some());
         #[cfg(feature = "diagnostics")]
         let small_buffers = small_buffers + u64::from(self.stamps.get().is_some_and(Option::is_some));
         scratch + indirect + batches * BATCH_BUFFER_BYTES.next_multiple_of(u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT))
@@ -9039,17 +9078,15 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(256)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
-        let mut deferred = self.deferred();
-        if !deferred.budget_zeroed {
-            deferred.budget_zeroed = true;
+        let first = self.deferred().begin_budget();
+        let (buffer, data) = cached_budget(&self.budget, first, || {
+            let (buffer, data) = host()?.shared_buffer(256)?;
+            Some((buffer, data as usize))
+        })?;
+        // Keep the same buffer for every clamp in this recording, even if
+        // allocating the card buffer failed and we are using shared memory.
+        let card = cached_budget(&self.card_budget, first, || self.make_card_budget());
+        if first {
             let at = *data;
             // SAFETY: the list's own mapped words, written before it runs.
             // The words after the budget hold what the clamp noted about the
@@ -9069,8 +9106,7 @@ impl HostList {
                     words.add(k).write_volatile(0);
                 }
             });
-            deferred.copies.push(Step::Host(notes, (0, 0)));
-            drop(deferred);
+            self.deferred().copies.push(Step::Host(notes, (0, 0)));
             if let Some(card) = card {
                 self.zero_card_budget(card);
             }
@@ -9125,10 +9161,10 @@ impl HostList {
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
     fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
+        if !self.deferred().budget_attempted {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
+        let (Some(card), Some((mapped, _))) =
             (self.card_budget.get(), self.budget.get())
         else {
             return;
