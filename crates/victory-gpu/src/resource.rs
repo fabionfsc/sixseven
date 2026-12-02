@@ -1895,6 +1895,18 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+#[cfg(any(windows, test))]
+fn parse_texture_budget_cap(value: &str) -> Option<u64> {
+    let mib = value.trim().parse::<u64>().ok()?;
+    Some(mib.saturating_mul(1 << 20))
+}
+
+#[cfg(windows)]
+fn texture_budget_cap() -> Option<u64> {
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| parse_texture_budget_cap(&std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?))
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`).
 /// The startup floor, queue limit and explicit texture cap all respect the
@@ -1903,11 +1915,7 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
-    });
+    let limit = texture_budget_cap();
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
@@ -2091,7 +2099,7 @@ fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
 /// weighs the textures' own bytes instead).
 #[cfg(windows)]
 pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<([u64; 6], bool)> {
-    if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some() {
+    if texture_budget_cap().is_some() {
         return None;
     }
     let [budget, used, ..] = memory?;
@@ -5618,6 +5626,15 @@ float4 lit() : SV_Target { return 1.0; }
         }
         let _next_slot = SpeculativeTexture::new();
         assert!(!speculative_texture_deferred());
+    }
+
+    #[test]
+    fn texture_budget_cap_preserves_zero_and_saturates_overflow() {
+        assert_eq!(parse_texture_budget_cap("auto"), None);
+        assert_eq!(parse_texture_budget_cap("0"), Some(0));
+        assert_eq!(parse_texture_budget_cap(" 4096 "), Some(4 << 30));
+        assert_eq!(parse_texture_budget_cap("17592186044415"), Some((u64::MAX >> 20) << 20));
+        assert_eq!(parse_texture_budget_cap("17592186044416"), Some(u64::MAX));
     }
 
     #[test]
