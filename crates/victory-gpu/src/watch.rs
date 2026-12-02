@@ -4038,16 +4038,27 @@ mod tests {
     /// begun to unmap: no note of it stays behind.
     #[test]
     fn nothing_is_guarded_between_our_forgetting_it_and_its_unmapping() {
-        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
-        // SAFETY: a pagefile section of a block, mapped read-write.
-        let view = unsafe {
-            let section =
-                CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null());
-            assert!(!section.is_null());
-            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK)
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, MapViewOfFile3, UnmapViewOfFile2,
         };
-        let at = view.Value as usize;
-        assert_ne!(at, 0);
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let at = placeholder(1);
+        // SAFETY: map a fresh pagefile section over our placeholder.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, BLOCK as u32, std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = MapViewOfFile3(
+                section, GetCurrentProcess(), at as *const _, 0, BLOCK, MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE, std::ptr::null_mut(), 0,
+            );
+            CloseHandle(section);
+            view
+        };
+        assert_eq!(view.Value as usize, at);
+        title_memory_remapped(at, BLOCK);
         assert!(writes(at, at + BLOCK, true).is_some());
         let changing = title_memory_remapping();
         title_memory_unmapping(at, BLOCK);
@@ -4057,10 +4068,12 @@ mod tests {
             assert!(!g.protected.contains(at / BLOCK) && !g.clean.contains(at / BLOCK));
         }
         assert!(!published(at, at + BLOCK));
-        // SAFETY: our view.
-        unsafe { UnmapViewOfFile(view) };
+        // SAFETY: unmap our view while keeping the address reserved through the check.
+        assert_ne!(unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) }, 0);
         drop(changing);
         assert!(!guards().left_alone(at / BLOCK));
+        // SAFETY: the placeholder belongs to this test.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
     }
 
     /// Memory at an address where blocks were guarded or absent is not
