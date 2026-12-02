@@ -30,7 +30,33 @@ namespace SixSeven
             if (Environment.OSVersion.Platform == PlatformID.Win32NT)
                 PathArgument(@"\\server\game files\");
             ManagedCommitWarning();
+            AdapterSettings();
             Console.WriteLine("Launcher tests passed.");
+        }
+
+        static void AdapterSettings()
+        {
+            var nvidia = new Card { Name = "GeForce RTX 5070", VendorId = 0x10de, Gb = 8 };
+            var amd = new Card { Name = "Integrated Graphics", VendorId = 0x1002 };
+            Check(nvidia.Nvidia && nvidia.Rtx50 && !nvidia.Amd, "DXGI vendor ID identifies NVIDIA.");
+            Check(amd.Amd && !amd.Nvidia, "DXGI vendor ID identifies integrated AMD.");
+            string previous = Environment.GetEnvironmentVariable("VICTORY_ADAPTER");
+            try
+            {
+                Environment.SetEnvironmentVariable("VICTORY_ADAPTER", " GeForce ");
+                var store = new Store();
+                Check(Settings.Environment_(store, nvidia)["VICTORY_ADAPTER"] == "GeForce",
+                    "The environment adapter must reach the runtime.");
+                store.Set("extra", "# ADAPTER=ignored\nadapter= AMD \nVICTORY_ADAPTER= Radeon ");
+                Check(Settings.Switches(store)["VICTORY_ADAPTER"] == "Radeon",
+                    "Both adapter spellings must share the same precedence.");
+                Check(Settings.Environment_(store, amd)["VICTORY_ADAPTER"] == "Radeon",
+                    "The launcher and runtime must use the same override.");
+                store.Set("extra", "ADAPTER=");
+                Check(Settings.Environment_(store, amd)["VICTORY_ADAPTER"] == "",
+                    "An empty explicit adapter must restore automatic selection.");
+            }
+            finally { Environment.SetEnvironmentVariable("VICTORY_ADAPTER", previous); }
         }
 
         static void BeforeStart()

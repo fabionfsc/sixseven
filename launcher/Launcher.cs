@@ -331,31 +331,22 @@ namespace SixSeven
         }
     }
 
-    // The graphics card a run uses, by the layer's rule: the first hardware adapter whose name holds
-    // VICTORY_ADAPTER (a further switch or the environment), else the one with the most memory of its own.
-    // The choice is DXGI's: the registry's figure for an integrated GPU can be larger than a graphics
-    // card's (issue #14). The size is the registry's for the chosen card where it has one.
+    // Match the runtime's DXGI selection rule and use vendor IDs for feature defaults.
     class Card
     {
         public string Name = "";
-        public double Gb;   // 0: not found
-        public bool Nvidia { get { return Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0; } }
-        // DLSS Multi Frame Generation (3x, 4x): GeForce RTX 50 cards.
-        public bool Rtx50 { get { return Nvidia && System.Text.RegularExpressions.Regex.IsMatch(Name, @"RTX\s*50\d\d"); } }
-        public bool Amd { get { return Name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 || Name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0; } }
+        public double Gb;
+        public uint VendorId;
+        public bool Nvidia { get { return VendorId == 0x10de || VendorId == 0 && Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0; } }
+        public bool Rtx50 { get { return Nvidia && Regex.IsMatch(Name, @"RTX\s*50\d\d"); } }
+        public bool Amd { get { return VendorId == 0x1002 || VendorId == 0x1022 || VendorId == 0 &&
+            (Name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 || Name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0); } }
 
-        public static Card Detect()
+        public static Card Detect(Store store)
         {
-            string named = Environment.GetEnvironmentVariable("VICTORY_ADAPTER") ?? "";
-            foreach (string raw in Store.Load().Get("extra", "").Split('\n'))
-            {
-                string line = raw.Trim();
-                int eq = line.IndexOf('=');
-                if (eq <= 0 || line.StartsWith("#")) continue;
-                string key = line.Substring(0, eq).Trim().ToUpperInvariant();
-                if (key == "VICTORY_ADAPTER" || key == "ADAPTER") named = line.Substring(eq + 1).Trim();
-            }
-            named = named.Trim();
+            string named;
+            Settings.Switches(store).TryGetValue("VICTORY_ADAPTER", out named);
+            named = named ?? "";
             Card best = new Card();
             try
             {
@@ -363,32 +354,38 @@ namespace SixSeven
                 IDxgiFactory1 factory;
                 if (Native.CreateDXGIFactory1(ref iid, out factory) == 0 && factory != null)
                 {
-                    long most = -1;
-                    for (uint i = 0; i < 64; i++)
+                    try
                     {
-                        IDxgiAdapter1 a;
-                        if (factory.EnumAdapters1(i, out a) != 0 || a == null) break;
-                        DxgiAdapterDesc1 d;
-                        int hr = a.GetDesc1(out d);
-                        Marshal.ReleaseComObject(a);
-                        if (hr != 0 || (d.Flags & 2) != 0) continue;   // 2: the software adapter
-                        long own = (long)d.DedicatedVideoMemory.ToUInt64();
-                        string name = (d.Description ?? "").Trim();
-                        if (named.Length > 0 && name.IndexOf(named, StringComparison.OrdinalIgnoreCase) >= 0) { best.Name = name; best.Gb = own / 1073741824.0; break; }
-                        if (own > most) { most = own; best.Name = name; best.Gb = own / 1073741824.0; }
+                        ulong most = 0;
+                        for (uint i = 0; ; i++)
+                        {
+                            IDxgiAdapter1 adapter;
+                            if (factory.EnumAdapters1(i, out adapter) != 0 || adapter == null) break;
+                            DxgiAdapterDesc1 desc;
+                            int hr;
+                            try { hr = adapter.GetDesc1(out desc); }
+                            finally { Marshal.ReleaseComObject(adapter); }
+                            if (hr != 0 || (desc.Flags & 2) != 0) continue;
+                            ulong own = desc.DedicatedVideoMemory.ToUInt64();
+                            string name = (desc.Description ?? "").Trim();
+                            bool match = named.Length > 0 && name.IndexOf(named, StringComparison.OrdinalIgnoreCase) >= 0;
+                            if (match || best.Name.Length == 0 || own > most)
+                            {
+                                best = new Card { Name = name, Gb = own / 1073741824.0, VendorId = desc.VendorId };
+                                most = own;
+                            }
+                            if (match) break;
+                        }
                     }
-                    Marshal.ReleaseComObject(factory);
+                    finally { Marshal.ReleaseComObject(factory); }
                 }
             }
             catch (Exception) { }
-            if (best.Name.Length == 0) return FromRegistry(null);
-            Card listed = FromRegistry(best.Name);
-            if (listed.Gb > 0) best.Gb = listed.Gb;
-            return best;
+            return best.Name.Length == 0 ? FromRegistry() : best;
         }
 
-        // The registry's cards: the one named (null: the one with the most memory).
-        static Card FromRegistry(string only)
+        // The registry provides an estimate when DXGI cannot enumerate the card.
+        static Card FromRegistry()
         {
             Card best = new Card();
             try
@@ -406,7 +403,6 @@ namespace SixSeven
                                 object size = k.GetValue("HardwareInformation.qwMemorySize");
                                 object name = k.GetValue("DriverDesc");
                                 if (size == null || name == null) continue;
-                                if (only != null && !string.Equals(name.ToString().Trim(), only, StringComparison.OrdinalIgnoreCase)) continue;
                                 double gb = Convert.ToInt64(size) / 1073741824.0;
                                 if (gb > best.Gb) { best.Gb = gb; best.Name = name.ToString(); }
                             }
@@ -435,7 +431,7 @@ namespace SixSeven
     {
         public static Opt[] Options(Card card)
         {
-            string cardText = card.Gb > 0 ? string.Format("{0}, {1:0.#} GB", card.Name, card.Gb) : "not found";
+            string cardText = card.Name.Length == 0 ? "not found" : card.Gb > 0 ? string.Format("{0}, {1:0.#} GB dedicated", card.Name, card.Gb) : card.Name;
             return new Opt[] {
                 new Opt("resolution", "Resolution", false, "1440",
                     new string[] { "1080", "1440", "4k" },
@@ -563,7 +559,7 @@ namespace SixSeven
 
         public static bool DlssUsable(Store s, Card card)
         {
-            return StreamlineDir(s).Length > 0 && (card.Nvidia || card.Gb == 0);
+            return StreamlineDir(s).Length > 0 && (card.Nvidia || card.Name.Length == 0);
         }
 
         public static Dictionary<string, string> Environment_(Store s, Card card)
@@ -579,7 +575,7 @@ namespace SixSeven
                 env["VICTORY_DLSS_MODE"] = dlss;
                 env["VICTORY_STREAMLINE_DIR"] = StreamlineDir(s);
                 string fg = s.Get("framegen", "0");
-                if (fg == "1" || fg == "3" || fg == "4")
+                if (fg == "1" || (card.Rtx50 && (fg == "3" || fg == "4")))
                 {
                     env["VICTORY_FRAMEGEN"] = "1";
                     // 3x and 4x: Multi Frame Generation, RTX 50 only (the layer asks no more than the card can).
@@ -633,7 +629,16 @@ namespace SixSeven
             }
             if (s.Get("log", "full") == "warn") env["VICTORY_LOG"] = "warn";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
-            foreach (string raw in s.Get("extra", "").Split('\n'))
+            foreach (KeyValuePair<string, string> option in Switches(s)) env[option.Key] = option.Value;
+            return env;
+        }
+
+        internal static Dictionary<string, string> Switches(Store store)
+        {
+            var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string adapter = (Environment.GetEnvironmentVariable("VICTORY_ADAPTER") ?? "").Trim();
+            if (adapter.Length > 0) env["VICTORY_ADAPTER"] = adapter;
+            foreach (string raw in store.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();
                 int eq = line.IndexOf('=');
@@ -1000,8 +1005,8 @@ namespace SixSeven
     class OptionsPanel : Panel
     {
         readonly Store store;
-        readonly Card card;
-        readonly Opt[] options;
+        Card card;
+        Opt[] options;
         readonly Dictionary<string, ComboBox> boxes = new Dictionary<string, ComboBox>();
         readonly Dictionary<string, string> atStart = new Dictionary<string, string>();
         bool filling;
@@ -1050,6 +1055,23 @@ namespace SixSeven
             foreach (Opt o in options) atStart[o.Key] = store.Get(o.Key, o.Otherwise);
         }
 
+        public void RefreshCard(Card selected)
+        {
+            if (card.Name == selected.Name && card.Gb == selected.Gb && card.VendorId == selected.VendorId) return;
+            card = selected;
+            options = Settings.Options(card);
+            filling = true;
+            foreach (Opt option in options)
+            {
+                ComboBox box = boxes[option.Key];
+                box.Tag = option;
+                if (option.Key != "framegen" && option.Key != "vram") continue;
+                box.Items.Clear();
+                box.Items.AddRange(option.Names);
+            }
+            Fill();
+        }
+
         // Selections from the store; lists that cannot apply are greyed.
         public void Fill()
         {
@@ -1082,7 +1104,7 @@ namespace SixSeven
             string more = "";
             if (o.Key == "dlss" && !Settings.DlssUsable(store, card) || o.Key == "framegen" && !Settings.DlssUsable(store, card) && store.Get("framegen", "0") != "lossless")
                 more = Settings.SeriesS(store) ? " (Not with the Series S profile.)"
-                    : !card.Nvidia && card.Gb > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
+                    : !card.Nvidia && card.Name.Length > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
             Hint.Text = o.Hint + more;
         }
 
@@ -1516,7 +1538,7 @@ namespace SixSeven
     class MainForm : ScaledForm
     {
         readonly Store store = Store.Load();
-        readonly Card card = Card.Detect();
+        Card card;
         readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
         readonly TextBox gameBox, streamlineBox, cacheBox, extraBox;
         readonly Label status;
@@ -1575,6 +1597,7 @@ namespace SixSeven
             y += 34;
             cacheBox = PathRow("Cache folder", x, y, w, PickCache);
             y += 42;
+            card = Card.Detect(store);
             if (!store.Has("resolution") && card.Gb > 0 && card.Gb < 11) store.Set("resolution", "1080");
             if (!store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
             panel = new OptionsPanel(store, card, false, w);
@@ -1589,7 +1612,7 @@ namespace SixSeven
             extraBox.Location = new Point(x + 130, y); extraBox.Size = new Size(w - 130, 50);
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
             extraBox.Enter += delegate { panel.Hint.Text = "One NAME=value a line, for example AMBIENT=0.6 (VICTORY_ is put in front). The switches are described in the README and in the code where each is read. They override the lists above."; };
-            extraBox.Leave += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
+            extraBox.Leave += delegate { RefreshAdapter(); };
             y += 60;
             status = new Label();
             status.Font = Theme.Small; status.ForeColor = Theme.Accent;
@@ -1811,11 +1834,18 @@ namespace SixSeven
 
         // ---- preparing and starting ----
 
+        void RefreshAdapter()
+        {
+            store.Set("extra", extraBox.Text.Replace("\r", ""));
+            store.Save();
+            card = Card.Detect(store);
+            panel.RefreshCard(card);
+        }
+
         void Play()
         {
             if (game != null || loading != null) return;
-            store.Set("extra", extraBox.Text.Replace("\r", ""));
-            store.Save();
+            RefreshAdapter();
             if (!File.Exists(Victory)) { status.Text = "sixseven.exe is not beside this launcher."; return; }
             string exe = store.Get("game_exe", "");
             if (exe.Length == 0 || !File.Exists(exe)) { PickGame(); exe = store.Get("game_exe", ""); if (exe.Length == 0 || !File.Exists(exe)) return; }
@@ -1886,7 +1916,7 @@ namespace SixSeven
                 Dictionary<string, string> toolEnv = new Dictionary<string, string>(env, StringComparer.OrdinalIgnoreCase);
                 // The tools cannot ask the card as a run does: NVIDIA and Intel cards run waves of
                 // 32 lanes, AMD cards the console's 64.
-                if (!card.Amd) toolEnv["VICTORY_HOST_WAVE"] = "32";
+                if (!card.Amd && !toolEnv.ContainsKey("VICTORY_HOST_WAVE")) toolEnv["VICTORY_HOST_WAVE"] = "32";
                 FileInfo layer = new FileInfo(Victory);
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in toolEnv)
