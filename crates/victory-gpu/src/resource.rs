@@ -3294,17 +3294,15 @@ fn host_texture_as(
         // SAFETY: the description has the host layout, as above.
         let host_desc = unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() };
         let bytes = unsafe { host.device.GetResourceAllocationInfo(0, std::slice::from_ref(host_desc)) }.SizeInBytes;
-        if !pc && bytes != u64::MAX {
-            if !texture_allocation_fits(host.local_video_memory(), bytes) {
-                if !textures_in_pc() || !shared_texture_allocation_fits(host.shared_video_memory(), bytes.max(1)) {
-                    let n = TEXTURE_GROWTH_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if n.is_power_of_two() {
-                        tracing::info!(count = n, bytes, "texture allocation deferred by the video memory budget");
-                    }
-                    return Err(TextureCreationFailure::Deferred);
+        if !pc && bytes != u64::MAX && !texture_allocation_fits(host.local_video_memory(), bytes) {
+            if !textures_in_pc() || !shared_texture_allocation_fits(host.shared_video_memory(), bytes.max(1)) {
+                let n = TEXTURE_GROWTH_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(count = n, bytes, "texture allocation deferred by the video memory budget");
                 }
-                pc = true;
+                return Err(TextureCreationFailure::Deferred);
             }
+            pc = true;
         }
         bytes
     } else {
