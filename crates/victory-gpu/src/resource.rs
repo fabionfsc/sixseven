@@ -3469,8 +3469,8 @@ impl OnDemand {
         let Some(tiled) = &self.0.tiled else {
             return false;
         };
-        let memory = crate::host::host().and_then(crate::host::Host::local_video_memory);
-        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(memory));
+        let local_budget = crate::host::host().and_then(crate::host::Host::local_video_memory);
+        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(local_budget));
         if changed {
             crate::descriptor::host::levels_changed(memory);
         }
