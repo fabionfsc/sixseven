@@ -1377,48 +1377,43 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         let mut device: Option<ID3D12Device> = None;
-        // Whether the device is on a software adapter, which may advertise a
-        // feature it does not enforce.
-        let software;
-        // Diagnostics: the software adapter, on which a shader's wild access
-        // is an access violation in this process (a crash report with the
-        // address and instruction) instead of a GPU fault and driver reset.
-        if cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP") {
+        // WARP may advertise features that it does not enforce.
+        let warp = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP");
+        let mut selected = None;
+        if warp {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-            software = true;
-            tracing::info!("host device on the software adapter (WARP)");
         } else {
-            // The card with the most memory of its own (or the one
-            // VICTORY_ADAPTER names), not Windows' first adapter, which is
-            // often an integrated GPU.
-            let mut on_card = false;
-            if let Some((adapter, name, own)) = victory_shader::emit::host::hardware_adapter()
-                && D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok()
-            {
-                // A render driver can be enumerated without DXGI's software
-                // flag (a virtual machine's, a remote session's): it is
-                // Microsoft's, and it has no memory of its own.
-                on_card = adapter.GetDesc1().is_ok_and(|desc| {
-                    desc.Flags
-                        & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 | DXGI_ADAPTER_FLAG_REMOTE.0 as u32)
-                        == 0
-                        && desc.VendorId != 0x1414
-                        && desc.DedicatedVideoMemory > 0
-                });
-                if on_card {
-                    tracing::info!(adapter = %name, own_memory_mb = own >> 20, "host device on the card with the most memory of its own (VICTORY_ADAPTER names another)");
+            // Prefer the selected hardware adapter. Windows can still create
+            // a device on a different adapter when that one fails.
+            if let Some((adapter, name, _)) = victory_shader::emit::host::hardware_adapter() {
+                match D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) {
+                    Ok(()) if device.is_some() => selected = Some(adapter),
+                    Ok(()) => {}
+                    Err(error) => tracing::warn!(adapter = %name, %error, "selected adapter failed; trying the Windows default"),
                 }
             }
             if device.is_none() {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             }
-            // No card took the device: what DXGI gave is software.
-            software = !on_card;
-            // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        let luid = device.GetAdapterLuid();
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(luid))
+            .ok();
+        let desc = adapter.as_ref().and_then(|adapter| adapter.GetDesc1().ok())
+            .or_else(|| selected.as_ref().and_then(|adapter| adapter.GetDesc1().ok())
+                .filter(|desc| desc.AdapterLuid == luid));
+        let software = warp || desc.as_ref().is_none_or(software_adapter);
+        if let Some(desc) = desc {
+            let end = desc.Description.iter().position(|&unit| unit == 0).unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]);
+            tracing::info!(adapter = %name, vendor = desc.VendorId, device = desc.DeviceId, dedicated_mib = desc.DedicatedVideoMemory >> 20, software, "host D3D12 adapter");
+        } else {
+            tracing::warn!(warp, "could not identify the host D3D12 adapter");
+        }
         require_direct_heaps(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
@@ -1491,9 +1486,6 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
         tracing::info!(software, "host D3D12 device ready");
         Ok(Host {
             device,
@@ -1525,6 +1517,25 @@ impl Host {
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
     }
+}
+
+/// Shared-memory GPUs can have no dedicated VRAM and still be hardware.
+fn software_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    let software_flags = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
+    desc.Flags & software_flags != 0 || desc.VendorId == 0x1414
+}
+
+#[test]
+fn zero_dedicated_memory_does_not_classify_a_hardware_adapter_as_software() {
+    let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 0x8086, ..Default::default() };
+    assert!(!software_adapter(&desc));
+    desc.VendorId = 0x1002;
+    assert!(!software_adapter(&desc));
+    desc.VendorId = 0x1414;
+    assert!(software_adapter(&desc));
+    desc.VendorId = 0;
+    desc.Flags = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
+    assert!(software_adapter(&desc));
 }
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
