@@ -2,6 +2,14 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.12
+
+- Separate the cooldowns for required and speculative texture pool growth (`fcc7f2`).
+- Check local and shared DXGI budgets independently during texture streaming (`7ba870`).
+- Prevent manual texture cap overflow and honor the cap before retiring shared copies for local promotion (`34d2ad`, `8f5f90`).
+- Stop shared texture sweeps at their reclaim target and keep surviving entries in place (`d195b5`).
+- Count local texture heap creation and committed sampled textures in frame captures and benchmark reports (`6fe9dc`).
+
 ## v0.1.0-preview.11
 
 - Reuse texture and upload blocks as they leave quarantine before trimming idle capacity (`e40a60`).

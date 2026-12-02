@@ -39,7 +39,7 @@ using Microsoft.Win32;
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
 [assembly: AssemblyVersion("0.1.0.0")]
 [assembly: AssemblyFileVersion("0.1.0.0")]
-[assembly: AssemblyInformationalVersion("0.1.0-preview.11")]
+[assembly: AssemblyInformationalVersion("0.1.0-preview.12")]
 
 namespace SixSeven
 {
