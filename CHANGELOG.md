@@ -2,6 +2,13 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.10
+
+- Keep the DXGI budget interface when the selected adapter matches the device and a later enumeration fails (`1f44e6`).
+- Honor the full retirement delay for resources retired before the first submission (`5e51f7`).
+- Include hardware details and requested runtime settings in the game log (`789fcb`).
+- Keep the current commit limit as a floor for the managed page-file advisory (`6ae2b1`).
+
 ## v0.1.0-preview.9
 
 - Classify the adapter that actually created the D3D12 device and identify integrated GPUs with no dedicated VRAM in the launcher (`3b0efd`, `5f6f9c`).
