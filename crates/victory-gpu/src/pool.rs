@@ -203,6 +203,9 @@ impl Ranges {
     /// while new textures went to the PC's memory (2026-11-28, RTX 4070 SUPER).
     /// The free range's start and length, and the place.
     fn place(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        if len > self.1 {
+            return None;
+        }
         let mut best: Option<(u64, u64, u64, u64)> = None;
         for (&start, &size) in self.0.iter() {
             let at = start.next_multiple_of(align);
@@ -347,9 +350,14 @@ impl<B: Clone> Pool<B> {
                 .blocks
                 .iter()
                 .enumerate()
-                .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.free.place(len, align).is_some()).map(|b| (b.free.1, i)))
-                .min();
-            found = fullest.and_then(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+                .filter_map(|(i, block)| {
+                    let block = block.as_ref().filter(|block| ripe.is(block))?;
+                    Some(((block.free.1, i), block.free.place(len, align)?))
+                })
+                .min_by_key(|&(key, _)| key);
+            if let Some(((_, i), place)) = fullest {
+                found = Some((i, self.blocks[i].as_mut()?.free.reserve(place, len)));
+            }
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
                 if let Some(block) = block
