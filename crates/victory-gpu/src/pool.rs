@@ -223,7 +223,12 @@ impl Ranges {
 
     /// Takes the tightest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.place(len, align)?;
+        let place = self.place(len, align)?;
+        Some(self.reserve(place, len))
+    }
+
+    /// Reserves a placement returned by `place` without searching the ranges again.
+    fn reserve(&mut self, (start, size, at): (u64, u64, u64), len: u64) -> u64 {
         self.1 -= len;
         self.0.remove(&start);
         if at > start {
@@ -232,7 +237,7 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
-        Some(at)
+        at
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -357,11 +362,20 @@ impl<B: Clone> Pool<B> {
             }
         }
         if found.is_none() && ripe.ahead > 0 {
-            // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
-            unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            // Find the oldest fitting block, with the index breaking ties.
+            let mut oldest = None;
+            for (i, block) in self.blocks.iter().enumerate() {
+                if let Some(block) = block
+                    && !ripe.is(block)
+                    && oldest.as_ref().is_none_or(|(key, _)| (block.made, i) < *key)
+                    && let Some(place) = block.free.place(len, align)
+                {
+                    oldest = Some(((block.made, i), place));
+                }
+            }
+            if let Some(((_, i), place)) = oldest {
+                found = Some((i, self.blocks[i].as_mut()?.free.reserve(place, len)));
+            }
         }
         // An empty block that satisfies this request is live once its range
         // is reserved. Trim the remaining spares before considering growth.
@@ -1433,6 +1447,27 @@ mod tests {
         assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);
         assert_eq!(made.get(), n);
         assert!(pool.take(BLOCK, 65536, 0, make).is_none());
+    }
+
+    #[test]
+    fn unripe_fallback_keeps_age_index_and_alignment_order() {
+        let mut pool = Pool::new(0, BLOCK);
+        let newer = pool.add(10, 9);
+        let first = pool.add(20, 4);
+        let too_small = pool.add(30, 2);
+        let second = pool.add(40, 4);
+        let ripe = Ripe { finished: 1, ahead: 1, ..Ripe::ALL };
+        let len = 3 * BLOCK / 4;
+        let align = 512;
+        pool.blocks[first].as_mut().unwrap().free.take(1, 1).unwrap();
+        pool.blocks[too_small].as_mut().unwrap().free.take(BLOCK / 2, 1).unwrap();
+
+        let no_growth: Option<fn() -> Option<u32>> = None;
+        for (index, value, start) in [(first, 20, align), (second, 40, 0), (newer, 10, 0)] {
+            let (piece, memory, _) = pool.take_ripe(len, align, 0, ripe, no_growth).unwrap();
+            assert_eq!((piece.block, memory, piece.start), (index, value, start));
+        }
+        assert!(pool.take_ripe(len, align, 0, ripe, no_growth).is_none());
     }
 
     /// A pooled texture's piece comes back when its last reference goes, not
