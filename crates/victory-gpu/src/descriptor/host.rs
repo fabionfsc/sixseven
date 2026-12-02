@@ -6412,7 +6412,8 @@ mod tests {
 
     #[test]
     fn waiting_level_batch_keeps_its_limit_and_newer_requests() {
-        let mut waiting = (1..=130).map(|address| (address, 1)).collect();
+        let mut waiting: std::collections::BTreeMap<_, _> =
+            (1..=130).map(|address| (address, 1)).collect();
         waiting.insert(0, 9);
         let batch = super::take_due_levels(&mut waiting, |since| since < 5);
         assert_eq!(batch.len(), super::WAITING_A_PASS);
