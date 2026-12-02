@@ -2555,7 +2555,7 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>) {
             crate::host::retire(host);
         }
     }
-    trim_shared_textures(&all, memory, shared_memory);
+    trim_shared_textures(&all, memory, shared_memory, memory_is_uma);
     let elapsed_us = began.elapsed().as_micros() as u64;
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(elapsed_us, Relaxed);
@@ -2599,8 +2599,9 @@ fn local_texture_sweep_does_not_spend_its_target_on_discrete_l0_copies() {
 /// shader can be reading them) and that were not used for 2 s and 4 frames
 /// are let go, at most 64 MB a look; the next use makes the copy again,
 /// in the card's memory as there is room, and uploads the title's bytes.
-/// Shared memory pressure also reclaims these idle copies, regardless of
-/// local headroom. `VICTORY_TEXTURES_BACK=0` disables promotion only.
+/// Non-local memory pressure also reclaims these idle copies, regardless of
+/// local headroom. UMA accounts for L0 in the local sweep.
+/// `VICTORY_TEXTURES_BACK=0` disables promotion only.
 /// Called by [`let_go_idle`] with the table of textures held (a texture
 /// leaves it before it is freed).
 #[cfg(windows)]
@@ -2608,17 +2609,21 @@ fn trim_shared_textures(
     all: &std::collections::BTreeSet<usize>,
     memory: Option<[u64; 4]>,
     shared_memory: Option<[u64; 2]>,
+    memory_is_uma: Option<bool>,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_MS: u64 = 2_000;
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let (room, pressured) = shared_texture_trim_budget(shared_memory, texture_budget_cap(), filled_texture_bytes, || {
+    let promotion_budget = || {
         let promote = *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_BACK").map_or(true, |v| v.trim() != "0"));
         memory.filter(|&[budget, ..]| promote && budget != 0).map_or(0, |[budget, used, ..]| {
             back_room(room_line(budget), texture_queue_use(used)).min(real_headroom(budget, used))
         })
-    });
+    };
+    let (room, pressured) = shared_texture_trim_budget(
+        memory_is_uma, shared_memory, texture_budget_cap(), filled_texture_bytes, promotion_budget,
+    );
     if room == 0 {
         return;
     }
@@ -2687,11 +2692,15 @@ pub(crate) static SHARED_TEXTURES_RETIRED: std::sync::atomic::AtomicU64 =
 /// Shared pressure can reclaim idle copies even when local admission is closed.
 #[cfg(any(windows, test))]
 fn shared_texture_trim_budget(
+    memory_is_uma: Option<bool>,
     shared_memory: Option<[u64; 2]>,
     texture_cap: Option<u64>,
     filled_bytes: impl FnOnce() -> u64,
     promotion_budget: impl FnOnce() -> u64,
 ) -> (u64, bool) {
+    if memory_is_uma == Some(true) {
+        return (0, false);
+    }
     let pressure = shared_reclaim_budget(shared_memory);
     if pressure != 0 {
         return (pressure, true);
@@ -5776,12 +5785,23 @@ float4 lit() : SV_Target { return 1.0; }
         let shared = Some([8_000 * MIB, 6_799 * MIB]);
         let budget = || 32 * MIB;
         let blocked = || panic!("closed admission should skip the local promotion budget");
-        assert_eq!(shared_texture_trim_budget(shared, Some(0), || 0, blocked), (0, false));
-        assert_eq!(shared_texture_trim_budget(shared, Some(MIB), || MIB, blocked), (0, false));
-        assert_eq!(shared_texture_trim_budget(shared, Some(MIB), || MIB - 1, budget), (32 * MIB, false));
-        assert_eq!(shared_texture_trim_budget(shared, None, || panic!("no cap"), budget), (32 * MIB, false));
+        assert_eq!(shared_texture_trim_budget(None, shared, Some(0), || 0, blocked), (0, false));
+        assert_eq!(shared_texture_trim_budget(None, shared, Some(MIB), || MIB, blocked), (0, false));
+        assert_eq!(shared_texture_trim_budget(None, shared, Some(MIB), || MIB - 1, budget), (32 * MIB, false));
+        assert_eq!(shared_texture_trim_budget(None, shared, None, || panic!("no cap"), budget), (32 * MIB, false));
         let pressured = Some([8_000 * MIB, 6_800 * MIB]);
-        assert_eq!(shared_texture_trim_budget(pressured, Some(0), || 0, blocked), (64 * MIB, true));
+        assert_eq!(shared_texture_trim_budget(None, pressured, Some(0), || 0, blocked), (64 * MIB, true));
+    }
+
+    #[test]
+    fn unified_memory_uses_local_reclaim_for_l0_textures() {
+        const MIB: u64 = 1 << 20;
+        let skip = || panic!("UMA should skip non-local reclaim and promotion");
+        assert_eq!(shared_texture_trim_budget(Some(true), None, Some(MIB), skip, skip), (0, false));
+        let shared = Some([8_000 * MIB, 7_000 * MIB]);
+        assert_eq!(shared_texture_trim_budget(Some(true), shared, None, skip, skip), (0, false));
+        assert_eq!(shared_texture_trim_budget(Some(false), shared, None, skip, skip), (64 * MIB, true));
+        assert!(texture_matches_sweep_target(true, Some(true), true));
     }
 
     /// L0 copies come back once use is under the line, not a tenth of the
