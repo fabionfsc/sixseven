@@ -1907,6 +1907,11 @@ fn texture_budget_cap() -> Option<u64> {
     *LIMIT.get_or_init(|| parse_texture_budget_cap(&std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?))
 }
 
+#[cfg(windows)]
+fn filled_texture_bytes() -> u64 {
+    KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total()
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`).
 /// The startup floor, queue limit and explicit texture cap all respect the
@@ -1918,7 +1923,7 @@ pub(crate) fn room(memory: Option<[u64; 2]>) -> bool {
     let limit = texture_budget_cap();
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
-    let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    let filled = filled_texture_bytes();
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     let early_room = limit.map(|limit| filled < limit).or_else(|| (filled < floor).then_some(true));
     if early_room == Some(false) {
@@ -2583,15 +2588,12 @@ fn trim_shared_textures(
     const IDLE_MS: u64 = 2_000;
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let pressure = shared_reclaim_budget(shared_memory);
-    let promote = *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_BACK").map_or(true, |v| v.trim() != "0"));
-    let room = if pressure != 0 {
-        pressure
-    } else {
+    let (room, pressured) = shared_texture_trim_budget(shared_memory, texture_budget_cap(), filled_texture_bytes, || {
+        let promote = *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_BACK").map_or(true, |v| v.trim() != "0"));
         memory.filter(|&[budget, ..]| promote && budget != 0).map_or(0, |[budget, used, ..]| {
             back_room(room_line(budget), texture_queue_use(used)).min(real_headroom(budget, used))
         })
-    };
+    });
     if room == 0 {
         return;
     }
@@ -2627,7 +2629,7 @@ fn trim_shared_textures(
             && std::sync::Arc::strong_count(host) == 1
             && crate::host::references(&host.texture) == 1;
         // A large idle copy can still be reclaimed on its own under pressure.
-        if !idle || (host.bytes > room - bytes && (pressure == 0 || went != 0)) {
+        if !idle || (host.bytes > room - bytes && (!pressured || went != 0)) {
             return true;
         }
         // As the sweep lets one go (`let_go_idle`): its staging state with
@@ -2652,7 +2654,7 @@ fn trim_shared_textures(
         pending.finish(address, serial, keep);
     }
     drop(pending);
-    if went > 0 && pressure != 0 {
+    if went > 0 && pressured {
         SHARED_TEXTURES_RETIRED.fetch_add(bytes, Relaxed);
         tracing::info!(went, mib = bytes >> 20, "released idle textures under DXGI shared memory pressure");
     } else if went > 0 {
@@ -2673,6 +2675,25 @@ fn trim_shared_textures(
 #[cfg(windows)]
 pub(crate) static SHARED_TEXTURES_RETIRED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// Shared pressure can reclaim idle copies even when local admission is closed.
+#[cfg(any(windows, test))]
+fn shared_texture_trim_budget(
+    shared_memory: Option<[u64; 2]>,
+    texture_cap: Option<u64>,
+    filled_bytes: impl FnOnce() -> u64,
+    promotion_budget: impl FnOnce() -> u64,
+) -> (u64, bool) {
+    let pressure = shared_reclaim_budget(shared_memory);
+    if pressure != 0 {
+        return (pressure, true);
+    }
+    // The cap covers all filled copies. Promote only while admission is open.
+    if texture_cap.is_some_and(|cap| filled_bytes() >= cap) {
+        return (0, false);
+    }
+    (promotion_budget(), false)
+}
 
 #[cfg(any(windows, test))]
 fn shared_reclaim_budget(memory: Option<[u64; 2]>) -> u64 {
@@ -5671,6 +5692,20 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(shared_reclaim_budget(Some([budget, 6_800 * MIB])), 64 * MIB);
         assert_eq!(shared_reclaim_budget(Some([budget, 9_000 * MIB])), 64 * MIB);
         assert_eq!(shared_reclaim_budget(Some([100 * MIB, 85 * MIB])), 10 * MIB);
+    }
+
+    #[test]
+    fn texture_cap_blocks_promotion_but_allows_shared_pressure_reclaim() {
+        const MIB: u64 = 1 << 20;
+        let shared = Some([8_000 * MIB, 6_799 * MIB]);
+        let budget = || 32 * MIB;
+        let blocked = || panic!("closed admission should skip the local promotion budget");
+        assert_eq!(shared_texture_trim_budget(shared, Some(0), || 0, blocked), (0, false));
+        assert_eq!(shared_texture_trim_budget(shared, Some(MIB), || MIB, blocked), (0, false));
+        assert_eq!(shared_texture_trim_budget(shared, Some(MIB), || MIB - 1, budget), (32 * MIB, false));
+        assert_eq!(shared_texture_trim_budget(shared, None, || panic!("no cap"), budget), (32 * MIB, false));
+        let pressured = Some([8_000 * MIB, 6_800 * MIB]);
+        assert_eq!(shared_texture_trim_budget(pressured, Some(0), || 0, blocked), (64 * MIB, true));
     }
 
     /// L0 copies come back once use is under the line, not a tenth of the
