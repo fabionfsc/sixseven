@@ -2,6 +2,12 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.7
+
+- Release idle dedicated texture staging buffers before retrying a failed D3D12 allocation (`23d1fa`).
+- Validate the local Agility SDK version from its DLL export and offer repair on Windows 10 if the SDK is missing or invalid (`eae0e4`).
+- Honor Cancel and Skip while preparation starts, preserve Windows drive roots in path arguments, and correct the page-file estimate when the commit limit is below physical RAM (`b4deba`, `00cf3a`, `69a1a9`).
+
 ## v0.1.0-preview.6
 
 - Apply local DXGI budget pressure to speculative staging and idle upload caches on unified-memory GPUs (`924d43`, `77e6ba`).
