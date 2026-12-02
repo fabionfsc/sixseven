@@ -3180,7 +3180,8 @@ impl State {
         }
         let _in_pass = InPass(crate::descriptor::IN_TEXTURE_PASS.replace(true));
         let entered = std::time::Instant::now();
-        let memory = crate::host::host().and_then(|h| h.video_memory());
+        let gpu = crate::host::host();
+        let memory = gpu.and_then(crate::host::Host::local_video_memory);
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
         static PER_FRAME_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -3214,7 +3215,7 @@ impl State {
         let mut room = crate::resource::room(memory);
         // Without room on the card: made in the PC's memory while it has room
         // (`resource::textures_in_pc`).
-        let mut pc_room = !room && crate::resource::pc_room(memory);
+        let mut pc_room = crate::resource::pc_room(room, gpu);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -3810,9 +3811,10 @@ impl State {
             since_asked += bytes;
             if since_asked >= 32 << 20 && (room || pc_room) {
                 since_asked = 0;
-                let memory = crate::host::host().and_then(|h| h.video_memory());
+                let gpu = crate::host::host();
+                let memory = gpu.and_then(crate::host::Host::local_video_memory);
                 room = rest(6, || crate::resource::room(memory));
-                pc_room = !room && crate::resource::pc_room(memory);
+                pc_room = crate::resource::pc_room(room, gpu);
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);

@@ -1912,7 +1912,7 @@ fn texture_budget_cap() -> Option<u64> {
 /// The startup floor, queue limit and explicit texture cap all respect the
 /// DXGI headroom guard when a budget is available.
 #[cfg(windows)]
-pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+pub(crate) fn room(memory: Option<[u64; 2]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
     let limit = texture_budget_cap();
@@ -1924,7 +1924,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if early_room == Some(false) {
         return false;
     }
-    let Some([budget, used, ..]) = memory else {
+    let Some([budget, used]) = memory else {
         return early_room.unwrap_or(filled < WITHOUT_BUDGET);
     };
     // Empty bytes in a texture block only help a texture that fits a hole.
@@ -1961,8 +1961,8 @@ fn real_headroom(budget: u64, used: u64) -> u64 {
 /// Check growth against bytes charged to the segment, including an entire
 /// pool block when a new heap is needed.
 #[cfg(windows)]
-fn texture_allocation_fits(memory: Option<[u64; 4]>, bytes: u64) -> bool {
-    memory.is_none_or(|[budget, used, ..]| bytes <= real_headroom(budget, used))
+fn texture_allocation_fits(memory: Option<[u64; 2]>, bytes: u64) -> bool {
+    memory.is_none_or(|[budget, used]| bytes <= real_headroom(budget, used))
 }
 
 #[cfg(windows)]
@@ -2128,7 +2128,7 @@ pub(crate) fn room_lately() -> bool {
     if last >> 1 == tenth {
         return last & 1 != 0;
     }
-    let room = room(crate::host::host().and_then(|h| h.video_memory()));
+    let room = room(crate::host::host().and_then(crate::host::Host::local_video_memory));
     LAST.store((tenth << 1) | u64::from(room), Relaxed);
     room
 }
@@ -2979,11 +2979,12 @@ pub(crate) fn textures_in_pc() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_IN_PC").map_or(true, |v| v.trim() != "0"))
 }
 
-/// Whether a texture may be made in the PC's memory now ([`textures_in_pc`]):
-/// `memory` as [`crate::host::Host::video_memory`] gives it.
+/// Whether the queue can fall back to shared memory when local admission closes.
 #[cfg(windows)]
-pub(crate) fn pc_room(memory: Option<[u64; 4]>) -> bool {
-    textures_in_pc() && memory.is_some_and(|[_, _, budget, used]| budget > 0 && used < budget / 4 * 3)
+pub(crate) fn pc_room(local_room: bool, host: Option<&crate::host::Host>) -> bool {
+    vram_guards::shared_fallback(local_room, textures_in_pc(), || {
+        host.and_then(crate::host::Host::shared_video_memory)
+    })
 }
 
 #[cfg(windows)]
@@ -3294,10 +3295,8 @@ fn host_texture_as(
         let host_desc = unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() };
         let bytes = unsafe { host.device.GetResourceAllocationInfo(0, std::slice::from_ref(host_desc)) }.SizeInBytes;
         if !pc && bytes != u64::MAX {
-            let memory = host.video_memory();
-            if !texture_allocation_fits(memory, bytes) {
-                let shared = memory.map(|[_, _, budget, used]| [budget, used]);
-                if !pc_room(memory) || !shared_texture_allocation_fits(shared, bytes) {
+            if !texture_allocation_fits(host.local_video_memory(), bytes) {
+                if !textures_in_pc() || !shared_texture_allocation_fits(host.shared_video_memory(), bytes.max(1)) {
                     let n = TEXTURE_GROWTH_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                     if n.is_power_of_two() {
                         tracing::info!(count = n, bytes, "texture allocation deferred by the video memory budget");
@@ -3470,7 +3469,8 @@ impl OnDemand {
         let Some(tiled) = &self.0.tiled else {
             return false;
         };
-        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::host::host().and_then(|h| h.video_memory())));
+        let memory = crate::host::host().and_then(crate::host::Host::local_video_memory);
+        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(memory));
         if changed {
             crate::descriptor::host::levels_changed(memory);
         }

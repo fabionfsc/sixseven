@@ -36,6 +36,14 @@ pub(super) fn shared_allocation_fits(memory: Option<[u64; 2]>, bytes: u64) -> bo
     memory.is_some_and(|[budget, used]| budget != 0 && bytes <= shared_headroom(budget, used))
 }
 
+pub(super) fn shared_fallback(
+    local_room: bool,
+    enabled: bool,
+    sample: impl FnOnce() -> Option<[u64; 2]>,
+) -> bool {
+    !local_room && enabled && shared_allocation_fits(sample(), 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,6 +112,16 @@ mod tests {
         assert!(!shared_allocation_fits(Some([0, 0]), MIB));
         assert!(shared_allocation_fits(Some([8_000 * MIB, 5_992 * MIB]), 8 * MIB));
         assert!(!shared_allocation_fits(Some([8_000 * MIB, 5_992 * MIB]), 8 * MIB + 1));
+    }
+
+    #[test]
+    fn shared_fallback_uses_its_own_sample_only_when_needed() {
+        let shared = || Some([8_000 * MIB, 5_992 * MIB]);
+        assert!(shared_fallback(false, true, shared));
+        assert!(!shared_fallback(false, true, || None));
+        assert!(!shared_fallback(false, true, || Some([8_000 * MIB, 6_000 * MIB])));
+        assert!(!shared_fallback(true, true, || panic!("local admission is open")));
+        assert!(!shared_fallback(false, false, || panic!("shared fallback is disabled")));
     }
 
     #[test]
