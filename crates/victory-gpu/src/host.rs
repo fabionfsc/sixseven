@@ -1304,11 +1304,31 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 fn vram_budget_cap() -> Option<u64> {
     static CAP: OnceLock<Option<u64>> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let mb = std::env::var("VICTORY_VRAM_BUDGET_MB").ok()?.trim().parse::<u64>().ok()?;
-        let mb = mb.max(2048);
-        tracing::info!(mb, "the card's memory: no more than this is taken as the budget (VICTORY_VRAM_BUDGET_MB)");
-        Some(mb << 20)
+        let value = std::env::var("VICTORY_VRAM_BUDGET_MB").ok()?;
+        let bytes = parse_vram_budget_cap(&value)?;
+        tracing::info!(mb = bytes >> 20, "the card's memory: no more than this is taken as the budget (VICTORY_VRAM_BUDGET_MB)");
+        Some(bytes)
     })
+}
+
+fn parse_vram_budget_cap(value: &str) -> Option<u64> {
+    let mb = value.trim().parse::<u64>().ok()?;
+    Some(mb.max(2048).saturating_mul(1 << 20))
+}
+
+#[cfg(test)]
+#[test]
+fn vram_budget_cap_cannot_wrap_to_zero() {
+    assert_eq!(parse_vram_budget_cap("auto"), None);
+    assert_eq!(parse_vram_budget_cap("1024"), Some(2 << 30));
+    assert_eq!(parse_vram_budget_cap(" 4096 "), Some(4 << 30));
+    assert_eq!(parse_vram_budget_cap("17592186044415"), Some((u64::MAX >> 20) << 20));
+    let cap = parse_vram_budget_cap("17592186044416");
+    assert_eq!(cap, Some(u64::MAX));
+    assert_eq!(
+        budgeted_video_memory([Some([8 << 30, 1 << 30, 0, 0]), None], cap),
+        Some([8 << 30, 1 << 30, 0, 0])
+    );
 }
 
 /// The host if it has been made (never makes it).
