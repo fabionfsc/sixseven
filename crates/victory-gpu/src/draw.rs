@@ -3245,7 +3245,7 @@ impl State {
             if baking {
                 host.texture_slots_bake_written(frame);
             }
-            host.texture_slots_short(frame);
+            crate::descriptor::retry_short_texture_reads(frame);
         });
         before(1, || {
             // The slots of textures whose first level with memory (levels

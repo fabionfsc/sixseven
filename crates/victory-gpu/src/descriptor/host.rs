@@ -635,6 +635,14 @@ pub(crate) fn read_all(start: u64) {
     }
 }
 
+pub(super) fn take_short_reads() -> std::collections::BTreeSet<u64> {
+    std::mem::take(&mut SHORT.lock().unwrap_or_else(|e| e.into_inner()).0)
+}
+
+pub(super) fn restore_short_reads(mut starts: std::collections::BTreeSet<u64>) {
+    SHORT.lock().unwrap_or_else(|e| e.into_inner()).0.append(&mut starts);
+}
+
 /// Title memory by the placed texture views that describe it: per span of
 /// memory (its start, its end at full size) the title slots holding a
 /// view of a texture that takes exactly that span. A console title need
@@ -802,6 +810,13 @@ impl Spans {
     /// The slots that hold a view of the texture at `start`.
     fn slots_at(&self, start: u64) -> Vec<u32> {
         self.by_start.get(&start).map(|span| span.1.iter().copied().collect()).unwrap_or_default()
+    }
+
+    fn short_read_slots(&self, starts: &std::collections::BTreeSet<u64>) -> Vec<u32> {
+        let mut slots: Vec<_> = starts.iter().flat_map(|&start| self.slots_at(start)).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        slots
     }
 
     /// Slot `index` holds no placed texture view any more.
@@ -2853,31 +2868,20 @@ impl HostHeap {
         slots.len()
     }
 
-    /// Makes the slots of the textures filled with less than was mapped
-    /// ([`read_short`]) due from the next frame on. Returns how many.
-    pub(crate) fn texture_slots_short(&self, frame: u64) -> usize {
-        if self.sampler {
-            return 0;
-        }
-        let starts = std::mem::take(&mut SHORT.lock().unwrap_or_else(|e| e.into_inner()).0);
-        if starts.is_empty() {
-            return 0;
-        }
-        let mut slots: Vec<u32> = {
+    /// Schedules this heap's slots for the shared batch of short reads.
+    pub(super) fn texture_slots_short(&self, frame: u64, starts: &std::collections::BTreeSet<u64>) {
+        let mut slots = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
+            placed.short_read_slots(starts)
         };
-        slots.sort_unstable();
-        slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
         if slots.is_empty() {
-            return 0;
+            return;
         }
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
         }
-        slots.len()
     }
 
     /// Takes the ranges of title memory written behind the guards' back
@@ -6417,6 +6421,18 @@ mod tests {
         super::read_short(start);
         assert!(pending());
         super::read_all(start);
+    }
+
+    #[test]
+    fn short_reads_match_each_heaps_own_slots() {
+        let mut first = Spans::default();
+        let mut second = Spans::default();
+        first.note(7, 0x20000, 0x22000, true);
+        second.note(2, 0x20000, 0x22000, true);
+        second.note(4, 0x40000, 0x42000, true);
+        let pending = std::collections::BTreeSet::from([0x20000, 0x40000]);
+        assert_eq!(first.short_read_slots(&pending), [7]);
+        assert_eq!(second.short_read_slots(&pending), [2, 4]);
     }
 
     /// A null texture UAV keeps the title's dimension (3D for the world's

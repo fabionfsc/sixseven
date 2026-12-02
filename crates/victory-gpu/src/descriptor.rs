@@ -1028,6 +1028,31 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
+/// Each initialized view heap sees the batch; the first texture pass may use
+/// a different heap from the one that holds the affected slots.
+#[cfg(windows)]
+pub(crate) fn retry_short_texture_reads(frame: u64) {
+    let starts = host::take_short_reads();
+    if starts.is_empty() {
+        return;
+    }
+    let heaps = match SHADER_HEAPS.try_read() {
+        Ok(heaps) => heaps,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            host::restore_short_reads(starts);
+            return;
+        }
+    };
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live while the read lock is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers() && let Some(Some(host)) = heap.host.get() {
+            host.texture_slots_short(frame, &starts);
+        }
+    }
+}
+
 /// A constant-buffer view in slot `index` of the shader heap `heap`, if it
 /// is still registered (a heap that is gone: nothing can read the slot).
 #[cfg(windows)]
