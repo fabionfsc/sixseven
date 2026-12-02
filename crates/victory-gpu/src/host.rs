@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, LUID, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1406,6 +1406,7 @@ fn create() -> windows::core::Result<Host> {
         if warp {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            selected = adapter.cast::<IDXGIAdapter1>().ok();
         } else {
             // Prefer the selected hardware adapter. Windows can still create
             // a device on a different adapter when that one fails.
@@ -1423,13 +1424,15 @@ fn create() -> windows::core::Result<Host> {
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         let luid = device.GetAdapterLuid();
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+        let enumerated = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(luid))
             .ok();
-        let desc = adapter.as_ref().and_then(|adapter| adapter.GetDesc1().ok())
-            .or_else(|| selected.as_ref().and_then(|adapter| adapter.GetDesc1().ok())
-                .filter(|desc| desc.AdapterLuid == luid));
+        let (adapter, desc) = adapter_details(enumerated, selected.as_ref(), luid);
+        if adapter.is_none() {
+            tracing::warn!("DXGI memory budgets are unavailable for the host D3D12 adapter");
+        }
         let software = warp || desc.as_ref().is_none_or(software_adapter);
+        let vendor = desc.as_ref().map(|desc| desc.VendorId);
         if let Some(desc) = desc {
             let end = desc.Description.iter().position(|&unit| unit == 0).unwrap_or(desc.Description.len());
             let name = String::from_utf16_lossy(&desc.Description[..end]);
@@ -1476,7 +1479,6 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
-            let vendor = crate::indirect::vendor(&device);
             victory_shader::emit::set_host_rdna(vendor == Some(0x1002) && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
             victory_shader::emit::set_host_nvidia(vendor == Some(0x10DE));
         }
@@ -1530,6 +1532,47 @@ fn create() -> windows::core::Result<Host> {
             fallback_sampler: OnceLock::new(),
             relay_copying: OnceLock::new(),
         })
+    }
+}
+
+/// Recover the adapter interface from a matching explicit selection if enumeration failed.
+fn adapter_details(
+    enumerated: Option<IDXGIAdapter3>,
+    selected: Option<&IDXGIAdapter1>,
+    luid: LUID,
+) -> (Option<IDXGIAdapter3>, Option<DXGI_ADAPTER_DESC1>) {
+    // SAFETY: plain DXGI queries.
+    unsafe {
+        let desc = enumerated.as_ref().and_then(|adapter| adapter.GetDesc1().ok());
+        if desc.is_some() {
+            return (enumerated, desc);
+        }
+        if let Some(adapter) = selected
+            && let Ok(desc) = adapter.GetDesc1()
+            && desc.AdapterLuid == luid
+        {
+            return (enumerated.or_else(|| adapter.cast().ok()), Some(desc));
+        }
+        (enumerated, None)
+    }
+}
+
+#[test]
+fn retains_the_budget_interface_of_the_matching_selected_adapter() {
+    // SAFETY: plain DXGI queries on an adapter used only for this test.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return };
+        let Ok(adapter) = factory.EnumAdapters1(0) else { return };
+        let desc = adapter.GetDesc1().unwrap();
+        let (budget, recovered) = adapter_details(None, Some(&adapter), desc.AdapterLuid);
+        assert_eq!(recovered.unwrap().AdapterLuid, desc.AdapterLuid);
+        assert_eq!(budget.is_some(), adapter.cast::<IDXGIAdapter3>().is_ok());
+        if let Some(budget) = budget {
+            assert_eq!(budget.GetDesc1().unwrap().AdapterLuid, desc.AdapterLuid);
+        }
+        let mismatched = LUID { LowPart: desc.AdapterLuid.LowPart ^ 1, ..desc.AdapterLuid };
+        let (budget, recovered) = adapter_details(None, Some(&adapter), mismatched);
+        assert!(budget.is_none() && recovered.is_none());
     }
 }
 
