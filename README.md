@@ -37,6 +37,8 @@ The memory CSV records CPU snapshot capacity attached to live buffer copies sepa
 
 The memory CSV also samples local texture heap backing, quarantined bytes, total free space and the largest contiguous free range. The report pairs the largest range with the same sample as peak free space. A busy pool can leave these fields blank.
 
+The frame CSV counts new local texture pool heaps, including spare refill, and committed sampled textures across both memory segments.
+
 The frame CSV counts deferred texture refreshes and initial fills that read fewer bytes than expected while title memory was being remapped.
 
 The memory report shows process commit headroom and system-wide commit charge, limit and headroom.

@@ -1204,6 +1204,8 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
         oom_copy_pool_bytes: OOM_COPY_POOL_BYTES.load(Ordering::Relaxed),
         texture_refresh_deferred: crate::texture::REFRESH_DEFERRED.load(Ordering::Relaxed),
         texture_refresh_short: crate::texture::REFRESH_SHORT.load(Ordering::Relaxed),
+        local_texture_heaps_created: crate::pool::LOCAL_HEAPS_CREATED.load(Ordering::Relaxed),
+        sampled_texture_commits: crate::resource::SAMPLED_TEXTURE_COMMITS.load(Ordering::Relaxed),
         dropped_commands: crate::draw::dropped_total(),
         dropped_indirect: crate::list::indirect_dropped_total(),
         omitted_pipeline_requests: crate::pipeline::left_out_total(),

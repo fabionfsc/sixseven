@@ -543,6 +543,8 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT, 0));
+/// Local texture pool heaps successfully made resident, including spare refill.
+pub(crate) static LOCAL_HEAPS_CREATED: AtomicU64 = AtomicU64::new(0);
 static PC_TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(STAGING_KEPT, PC_BLOCK).in_host_memory());
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT, BLOCK).in_host_memory());
 
@@ -1058,7 +1060,11 @@ unsafe fn texture_in_with(
             heap
         };
         if !pc {
-            crate::resource::with_local_texture_growth_budget(host, block_size, make).flatten()
+            crate::resource::with_local_texture_growth_budget(host, block_size, make)
+                .flatten()
+                .inspect(|_| {
+                    LOCAL_HEAPS_CREATED.fetch_add(1, Ordering::Relaxed);
+                })
         } else if speculative {
             crate::residency::with_host_growth_budget(block_size, || {
                 crate::resource::shared_texture_allocation_fits(host.and_then(crate::host::Host::shared_video_memory), block_size)

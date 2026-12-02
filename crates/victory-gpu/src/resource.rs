@@ -1980,6 +1980,11 @@ pub(crate) fn shared_texture_allocation_fits(memory: Option<[u64; 2]>, bytes: u6
 #[cfg(windows)]
 static TEXTURE_GROWTH_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Committed host copies of sampled textures, on either memory segment.
+#[cfg(windows)]
+pub(crate) static SAMPLED_TEXTURE_COMMITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Counts texture admission refusals caused by the DXGI headroom guard.
 #[cfg(windows)]
 static ROOM_REAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3375,6 +3380,9 @@ fn host_texture_as(
         return Err(e.into());
     }
     if let Some(t) = &texture {
+        if sampled {
+            SAMPLED_TEXTURE_COMMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if pc {
             note_in_pc(&host.device, t);
         }

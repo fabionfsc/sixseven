@@ -61,7 +61,7 @@ struct Frame {
     fence_wait_us: Option<u64>,
     allocation_oom: [Option<u64>; ALLOCATION_OOM_COLUMNS.len()],
     reclaimed_bytes: [Option<u64>; 4],
-    texture_refresh: [Option<u64>; TEXTURE_REFRESH_COLUMNS.len()],
+    texture_activity: [Option<u64>; TEXTURE_ACTIVITY_COLUMNS.len()],
 }
 
 const RECLAIM_BYTES_COLUMNS: [(&str, &str); 4] = [
@@ -71,9 +71,11 @@ const RECLAIM_BYTES_COLUMNS: [(&str, &str); 4] = [
     ("oom_copy_pool_bytes", "Copy pool released on OOM (MiB)"),
 ];
 
-const TEXTURE_REFRESH_COLUMNS: [(&str, &str); 2] = [
+const TEXTURE_ACTIVITY_COLUMNS: [(&str, &str); 4] = [
     ("texture_refresh_deferred", "Texture refreshes deferred"),
     ("texture_refresh_short", "Texture fills with short reads"),
+    ("local_texture_heaps_created", "Local texture heaps created"),
+    ("sampled_texture_commits", "Committed sampled textures"),
 ];
 
 const SKIPPED_WORK_COLUMNS: [(&str, &str); 3] = [
@@ -135,7 +137,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
     let fence_wait = csv.column("checked_fence_wait_us").ok();
     let allocation_oom_columns = ALLOCATION_OOM_COLUMNS.map(|(name, _)| csv.column(name).ok());
     let reclaim_bytes_columns = RECLAIM_BYTES_COLUMNS.map(|(name, _)| csv.column(name).ok());
-    let texture_columns = TEXTURE_REFRESH_COLUMNS.map(|(name, _)| csv.column(name).ok());
+    let texture_columns = TEXTURE_ACTIVITY_COLUMNS.map(|(name, _)| csv.column(name).ok());
     let mut frames = Vec::new();
     for (index, row) in csv.rows.iter().enumerate() {
         let parse = || -> Result<_> {
@@ -147,8 +149,8 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
             for (value, column) in reclaimed_bytes.iter_mut().zip(reclaim_bytes_columns) {
                 *value = column.map(|column| row[column].parse()).transpose()?;
             }
-            let mut texture_refresh = [None; TEXTURE_REFRESH_COLUMNS.len()];
-            for (value, column) in texture_refresh.iter_mut().zip(texture_columns) {
+            let mut texture_activity = [None; TEXTURE_ACTIVITY_COLUMNS.len()];
+            for (value, column) in texture_activity.iter_mut().zip(texture_columns) {
                 *value = column.map(|column| row[column].parse()).transpose()?;
             }
             let mut skipped_work = [None; SKIPPED_WORK_COLUMNS.len()];
@@ -171,7 +173,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
                 fence_wait_us: fence_wait.map(|column| row[column].parse()).transpose()?,
                 allocation_oom,
                 reclaimed_bytes,
-                texture_refresh,
+                texture_activity,
             })
         };
         let next =
@@ -400,7 +402,7 @@ struct Timing {
     fence_wait: Option<TimeSamples>,
     allocation_oom: [Option<u64>; ALLOCATION_OOM_COLUMNS.len()],
     reclaimed_bytes: [Option<u64>; 4],
-    texture_refresh: [Option<u64>; TEXTURE_REFRESH_COLUMNS.len()],
+    texture_activity: [Option<u64>; TEXTURE_ACTIVITY_COLUMNS.len()],
 }
 
 struct FpsLow {
@@ -432,7 +434,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let (mut sweep, mut sweep_settle, mut fence_wait) = (None, None, None);
     let mut allocation_oom = [None::<u64>; ALLOCATION_OOM_COLUMNS.len()];
     let mut reclaimed_bytes = [None::<u64>; 4];
-    let mut texture_refresh = [None::<u64>; TEXTURE_REFRESH_COLUMNS.len()];
+    let mut texture_activity = [None::<u64>; TEXTURE_ACTIVITY_COLUMNS.len()];
     // Both CSV times are rounded to microseconds, so their difference can
     // be one microsecond below the written time of the previous present.
     const START_ROUNDING_MS: f64 = 0.001_001;
@@ -451,13 +453,13 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
         let totals = allocation_oom
             .iter_mut()
             .chain(&mut reclaimed_bytes)
-            .chain(&mut texture_refresh)
+            .chain(&mut texture_activity)
             .chain(&mut skipped_work);
         let values = frame
             .allocation_oom
             .into_iter()
             .chain(frame.reclaimed_bytes)
-            .chain(frame.texture_refresh)
+            .chain(frame.texture_activity)
             .chain(frame.skipped_work);
         for (total, value) in totals.zip(values) {
             if let Some(value) = value {
@@ -507,7 +509,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
         fence_wait,
         allocation_oom,
         reclaimed_bytes,
-        texture_refresh,
+        texture_activity,
     })
 }
 
@@ -628,11 +630,11 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
             optional_count(b_timing.allocation_oom[i]),
         );
     }
-    for (i, (_, label)) in TEXTURE_REFRESH_COLUMNS.iter().enumerate() {
+    for (i, (_, label)) in TEXTURE_ACTIVITY_COLUMNS.iter().enumerate() {
         row(
             label,
-            optional_count(a_timing.texture_refresh[i]),
-            optional_count(b_timing.texture_refresh[i]),
+            optional_count(a_timing.texture_activity[i]),
+            optional_count(b_timing.texture_activity[i]),
         );
     }
     let mib = |value: Option<u64>| {
@@ -917,19 +919,19 @@ mod tests {
     }
 
     #[test]
-    fn texture_refresh_counts_follow_complete_frame_intervals() {
+    fn texture_activity_counts_follow_complete_frame_intervals() {
         let capture = concat!(
-            "elapsed_ms,frame_ms,texture_refresh_deferred,texture_refresh_short\n",
-            "100,100,90,70\n",
-            "200,100,4,2\n",
-            "300,100,3,0\n",
-            "400,100,60,50\n",
+            "elapsed_ms,frame_ms,texture_refresh_deferred,texture_refresh_short,local_texture_heaps_created,sampled_texture_commits\n",
+            "100,100,90,70,90,70\n",
+            "200,100,4,2,2,0\n",
+            "300,100,3,0,0,4\n",
+            "400,100,60,50,60,50\n",
         );
         let path = Path::new("frames.csv");
         let frames = parse_frames(capture, path).unwrap();
-        assert_eq!(timing(&frames, 100.0, 300.0).unwrap().texture_refresh, [Some(7), Some(2)]);
-        let legacy = parse_frames("elapsed_ms,frame_ms\n200,100\n", path).unwrap();
-        assert_eq!(timing(&legacy, 100.0, 300.0).unwrap().texture_refresh, [None, None]);
+        assert_eq!(timing(&frames, 100.0, 300.0).unwrap().texture_activity, [Some(7), Some(2), Some(2), Some(4)]);
+        let legacy = parse_frames("elapsed_ms,frame_ms,texture_refresh_deferred\n200,100,3\n", path).unwrap();
+        assert_eq!(timing(&legacy, 100.0, 300.0).unwrap().texture_activity, [Some(3), None, None, None]);
     }
 
     #[test]
@@ -946,7 +948,7 @@ mod tests {
             fence_wait_us: None,
             allocation_oom: [None; ALLOCATION_OOM_COLUMNS.len()],
             reclaimed_bytes: [None; 4],
-            texture_refresh: [None; TEXTURE_REFRESH_COLUMNS.len()],
+            texture_activity: [None; TEXTURE_ACTIVITY_COLUMNS.len()],
         });
         let out = timing(&frames, 90.0, 1010.0).unwrap();
         assert_eq!(
@@ -978,7 +980,7 @@ mod tests {
                     fence_wait_us: None,
                     allocation_oom: [None; ALLOCATION_OOM_COLUMNS.len()],
                     reclaimed_bytes: [None; 4],
-                    texture_refresh: [None; TEXTURE_REFRESH_COLUMNS.len()],
+                    texture_activity: [None; TEXTURE_ACTIVITY_COLUMNS.len()],
                 }
             })
             .collect();
