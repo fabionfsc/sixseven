@@ -179,15 +179,21 @@ namespace SixSeven
     {
         public static bool Windows10()
         {
+            int build = WindowsBuild();
+            return build > 0 && build < 22000;
+        }
+
+        public static int WindowsBuild()
+        {
             try
             {
                 using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
                 {
                     int build;
-                    return k != null && int.TryParse(Convert.ToString(k.GetValue("CurrentBuildNumber", "")), out build) && build < 22000;
+                    return k != null && int.TryParse(Convert.ToString(k.GetValue("CurrentBuildNumber", "")), out build) ? build : 0;
                 }
             }
-            catch (Exception) { return false; }
+            catch (Exception) { return 0; }
         }
 
         public const string Question =
@@ -1603,7 +1609,7 @@ namespace SixSeven
             // Looks at the card, the monitor, the RAM and the processor, and sets the lists (after asking).
             Button recommend = Theme.Button("Recommended settings", false);
             recommend.Location = new Point(x + w - 176, 22); recommend.Size = new Size(176, 30);
-            recommend.Enter += delegate { panel.Hint.Text = "Checks this PC (graphics card and its memory, monitor resolution and refresh rate, RAM, processor threads, Windows' GPU scheduling) and proposes the settings for the highest frame rate that keeps the picture. Nothing changes before you agree."; };
+            recommend.Enter += delegate { panel.Hint.Text = "Suggests a starting profile using the graphics adapter, memory and display."; };
             recommend.Click += delegate
             {
                 if (Recommended.Ask(this, store, card, false)) { panel.Fill(); status.Text = "The recommended settings are set."; }
@@ -1974,6 +1980,35 @@ namespace SixSeven
             return i;
         }
 
+        static string ProcessorName()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0"))
+                {
+                    return key == null ? "" : Convert.ToString(key.GetValue("ProcessorNameString", "")).Trim();
+                }
+            }
+            catch (Exception) { return ""; }
+        }
+
+        internal static string RunSettings(string console, IDictionary<string, string> env)
+        {
+            Func<string, string, string> setting = delegate(string key, string fallback)
+            {
+                string value;
+                return env.TryGetValue(key, out value) && value.Length > 0 ? value : fallback;
+            };
+            return string.Format(CultureInfo.InvariantCulture,
+                "console={0}; display={1}; requested_output_mode={2}; native_1440p={3}; render_1080p={4}; " +
+                "frame_interval_ms={5}; dlss_requested={6}; dlss_mode={7}; dlss_fg_requested={8}; fsr_fg_requested={9}; vram_limit_mib={10}",
+                console, setting("VICTORY_DISPLAY", "fullscreen"), setting("VICTORY_DISPLAY_MODE", "profile default"),
+                setting("VICTORY_NATIVE_1440P", "0"), setting("VICTORY_RENDER_1080P", "0"),
+                setting("VICTORY_FRAME_INTERVAL_MS", "title default"), setting("VICTORY_DLSS", "0"),
+                setting("VICTORY_DLSS_MODE", "default"), setting("VICTORY_FRAMEGEN", "0"),
+                setting("VICTORY_FSR_FRAMEGEN", "0"), setting("VICTORY_VRAM_BUDGET_MB", "auto"));
+        }
+
         int RunTool(string arguments, Dictionary<string, string> env, string logFile, Action<string> line, bool warming = false)
         {
             object gate = new object();
@@ -2040,7 +2075,16 @@ namespace SixSeven
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in env) if (p.Key != "VICTORY_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
-                log.WriteLine("# launcher " + Application.ProductVersion + "; card: " + card.Name + string.Format(" {0:0.#} GB", card.Gb) + "; console=" + console + "; display=" + store.Get("display", "fullscreen") + "; switches: " + string.Join(" ", parts.ToArray()));
+                int windowsBuild = D3d12Check.WindowsBuild();
+                string cpu = ProcessorName();
+                double ram = MemoryCheck.RamGb();
+                log.WriteLine("# launcher {0}; card: {1}; adapter_vendor=0x{2:X4}; runtime={3}",
+                    Application.ProductVersion, card.Description, card.VendorId, Path.GetFileName(Victory));
+                log.WriteLine("# system windows_build={0}; cpu={1}; logical_processors={2}; ram_gib={3}",
+                    windowsBuild > 0 ? windowsBuild.ToString(CultureInfo.InvariantCulture) : "unknown",
+                    cpu.Length > 0 ? cpu : "unknown", Environment.ProcessorCount,
+                    ram > 0 ? ram.ToString("0.00", CultureInfo.InvariantCulture) : "unknown");
+                log.WriteLine("# settings " + RunSettings(console, env) + "; switches: " + string.Join(" ", parts.ToArray()));
                 Process p2 = new Process();
                 p2.StartInfo = Info(Victory, "run " + QuotePath(exe) + " --console " + console + " --execute", here, env);
                 StreamWriter w = log;

@@ -33,6 +33,7 @@ namespace SixSeven
             ManagedCommitWarning();
             AdapterSettings();
             RecommendedSettings();
+            RunLogSettings();
             Console.WriteLine("Launcher tests passed.");
         }
 
@@ -82,6 +83,27 @@ namespace SixSeven
             picks = Recommended.For(store, ampere, 3840, 2160, 60, 32, 12, out found, notes);
             Check(found.Contains("NVIDIA GeForce RTX 3070, 8 GB dedicated"), "Recommendations must identify the discrete adapter and its memory.");
             Check(picks.Find(p => p.Key == "resolution").Value == "1080", "The 8 GB profile must retain its existing resolution recommendation.");
+        }
+
+        static void RunLogSettings()
+        {
+            var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            string defaults = MainForm.RunSettings("series-s", env);
+            Check(defaults.Contains("console=series-s") && defaults.Contains("frame_interval_ms=title default")
+                && defaults.Contains("vram_limit_mib=auto"), "The run log must identify default values.");
+            env["victory_display"] = "windowed";
+            env["VICTORY_RENDER_1080P"] = "1";
+            env["VICTORY_FRAME_INTERVAL_MS"] = "25";
+            env["VICTORY_DLSS"] = "1";
+            env["VICTORY_DLSS_MODE"] = "quality";
+            env["VICTORY_VRAM_BUDGET_MB"] = "6144";
+            env["VICTORY_GAME_DIR"] = @"C:\Game Files";
+            string custom = MainForm.RunSettings("series-x", env);
+            Check(custom.Contains("console=series-x") && custom.Contains("display=windowed")
+                && custom.Contains("render_1080p=1") && custom.Contains("frame_interval_ms=25")
+                && custom.Contains("dlss_requested=1") && custom.Contains("dlss_mode=quality")
+                && custom.Contains("vram_limit_mib=6144") && !custom.Contains("Game Files"),
+                "The summary must use the final runtime settings without including the game path.");
         }
 
         static void BeforeStart()
