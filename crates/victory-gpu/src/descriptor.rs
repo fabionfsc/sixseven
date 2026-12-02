@@ -1077,6 +1077,21 @@ fn try_for_each_ready_view_heap(mut visit: impl FnMut(&host::HostHeap)) -> bool 
     true
 }
 
+/// Queue completed notices under the heap registry lock. The texture pass
+/// rewrites its own descriptors after the registry lock is released.
+#[cfg(windows)]
+fn dispatch_texture_remakes() {
+    let mut batch = host::take_ready_remakes();
+    if batch.is_empty() {
+        return;
+    }
+    batch.sort_unstable();
+    batch.dedup();
+    if !try_for_each_ready_view_heap(|heap| heap.queue_texture_remakes(&batch)) {
+        host::restore_ready_remakes(batch);
+    }
+}
+
 /// A constant-buffer view in slot `index` of the shader heap `heap`, if it
 /// is still registered (a heap that is gone: nothing can read the slot).
 #[cfg(windows)]

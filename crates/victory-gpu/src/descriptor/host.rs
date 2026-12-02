@@ -235,6 +235,7 @@ pub(crate) struct HostHeap {
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: std::sync::Arc<Mutex<Spans>>,
+    pending_remakes: Mutex<std::collections::BTreeMap<u32, u64>>,
     /// The slots that may be in `placed` (a slot noted there is put here
     /// under its lock, and taken out when it is forgotten there; a slot
     /// another's view made stale stays, which says only "may"): a write of
@@ -315,6 +316,27 @@ pub(crate) fn levels_changed_after(start: u64) {
 }
 
 static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+pub(super) fn take_ready_remakes() -> Vec<u64> {
+    let mut after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ready = RESHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let finished = crate::host::submissions().1;
+    move_completed_remakes(&mut after, &mut ready, finished);
+    std::mem::take(&mut *ready)
+}
+
+fn move_completed_remakes(after: &mut Vec<(u64, u64)>, ready: &mut Vec<u64>, finished: u64) {
+    after.retain(|&(fence, start)| {
+        if fence <= finished {
+            ready.push(start);
+        }
+        fence > finished
+    });
+}
+
+pub(super) fn restore_ready_remakes(mut batch: Vec<u64>) {
+    RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).append(&mut batch);
+}
 
 /// Slots that show a placed texture from another level than the title's view
 /// in them says now, and are made from that view when the upload it needs
@@ -849,6 +871,14 @@ impl Spans {
         slots.sort_unstable();
         slots.dedup();
         slots
+    }
+
+    fn note_remakes(&self, starts: &[u64], pending: &mut std::collections::BTreeMap<u32, u64>) {
+        for &start in starts {
+            if let Some((_, slots)) = self.by_start.get(&start) {
+                pending.extend(slots.iter().map(|&slot| (slot, start)));
+            }
+        }
     }
 
     /// Slot `index` holds no placed texture view any more.
@@ -2489,6 +2519,7 @@ impl HostHeap {
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
+            pending_remakes: Mutex::default(),
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
@@ -3038,42 +3069,25 @@ impl HostHeap {
         self.made.get(index) == Some(key) && self.kept_in(index).is_some()
     }
 
-    /// Levels on demand (`crate::tiles`): makes again the host slots of the
-    /// placed textures whose first level with memory changed since the
-    /// last call ([`levels_changed`]), each from the view it was made
-    /// from, so that it shows the texture from that level ([`make`]). Only
-    /// slots that are made; a slot draws read through a table is made by
-    /// its draw. Returns how many it made.
-    /// shortcut: the starts are kept in one place for all heaps; the heap
-    /// whose pass runs first takes them (a title has one view heap).
+    pub(super) fn queue_texture_remakes(&self, starts: &[u64]) {
+        let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending_remakes.lock().unwrap_or_else(|e| e.into_inner());
+        placed.note_remakes(starts, &mut pending);
+    }
+
+    /// Rewrites the current heap's views after their mip levels change.
     pub(crate) fn texture_views_remade(&self) -> usize {
         if self.sampler {
             return 0;
         }
-        {
-            let mut after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
-            if !after.is_empty() {
-                let finished = crate::host::submissions().1;
-                let mut now = RESHOWN.lock().unwrap_or_else(|e| e.into_inner());
-                after.retain(|&(at, start)| {
-                    if at <= finished {
-                        now.push(start);
-                    }
-                    at > finished
-                });
-            }
-        }
-        let starts = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
-        if starts.is_empty() {
-            return 0;
-        }
-        let slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
-        };
+        super::dispatch_texture_remakes();
+        let pending = std::mem::take(&mut *self.pending_remakes.lock().unwrap_or_else(|e| e.into_inner()));
         let mut remade = 0;
-        for slot in slots {
+        for (slot, start) in pending {
             let _made = self.made.lock(slot);
+            if self.placed.lock().unwrap_or_else(|e| e.into_inner()).by_slot.get(&slot) != Some(&start) {
+                continue;
+            }
             let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
                 continue;
             };
@@ -6423,6 +6437,33 @@ mod tests {
         assert_eq!(waiting.len(), 131);
         assert_eq!(waiting[&1], 8);
         assert_eq!(waiting[&2], 1);
+    }
+
+    #[test]
+    fn mip_remakes_wait_for_completion_and_find_both_heaps() {
+        let mut after = vec![(9, 0x40000), (7, 0x20000)];
+        let mut ready = vec![0x60000];
+        super::move_completed_remakes(&mut after, &mut ready, 7);
+        assert_eq!(after, [(9, 0x40000)]);
+        assert_eq!(ready, [0x60000, 0x20000]);
+
+        let mut first = Spans::default();
+        first.note(7, 0x20000, 0x22000, true);
+        let mut second = Spans::default();
+        second.note(2, 0x20000, 0x22000, true);
+        second.note(4, 0x40000, 0x42000, true);
+        let mut first_pending = std::collections::BTreeMap::new();
+        let mut second_pending = std::collections::BTreeMap::new();
+        first.note_remakes(&ready, &mut first_pending);
+        second.note_remakes(&ready, &mut second_pending);
+        assert_eq!(first_pending, [(7, 0x20000)].into());
+        assert_eq!(second_pending, [(2, 0x20000)].into());
+
+        ready.clear();
+        super::move_completed_remakes(&mut after, &mut ready, 9);
+        second.note_remakes(&ready, &mut second_pending);
+        assert!(after.is_empty());
+        assert_eq!(second_pending, [(2, 0x20000), (4, 0x40000)].into());
     }
 
     /// A null texture UAV keeps the title's dimension (3D for the world's
