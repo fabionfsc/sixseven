@@ -286,6 +286,8 @@ namespace SixSeven
                 free += gb[0];
                 cap += Math.Min(Math.Max(3 * ram, 4), gb[1] / 8);
             }
+            // A model of future growth cannot lower the current estimate.
+            cap = Math.Max(cap, now);
             double reach = ram + Math.Min(now + free, cap);
             if (reach >= Needed) return null;
             string where = string.Join(", ", drives.ToArray());

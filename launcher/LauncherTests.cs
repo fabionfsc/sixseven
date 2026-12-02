@@ -182,6 +182,12 @@ namespace SixSeven
                 "A commit limit below RAM must give the same warning as a zero page-file estimate.");
             Check(MemoryCheck.ManagedWarning(files, 32 * GiB, 52 * GiB, drive) == null,
                 "A positive page-file estimate must still count toward available growth.");
+            Func<string, double[]> smallDrive = delegate { return new double[] { 20, 128 }; };
+            Check(MemoryCheck.ManagedWarning(files, 32 * GiB, 56 * GiB, smallDrive) == null,
+                "The estimated growth cap must not trigger a warning when the current limit is already sufficient.");
+            string belowThreshold = MemoryCheck.ManagedWarning(files, 32 * GiB, 50 * GiB, smallDrive);
+            Check(belowThreshold != null && belowThreshold.Contains("about 50 GB"),
+                "When the current limit is low, the advisory must not report less than is already available.");
         }
 
         static void Check(bool condition, string message)
