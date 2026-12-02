@@ -188,7 +188,7 @@ impl Counters {
             get(&COPY_BACK[0]),
             get(&COPY_BACK[1]),
             get(&crate::shadow::CARD_STATS[0]),
-            crate::draw::dropped_now(),
+            crate::draw::dropped_total(),
             peek(C::RecordNs),
             crate::draw::drawn(),
         ])

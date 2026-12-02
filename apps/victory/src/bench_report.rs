@@ -53,6 +53,7 @@ struct Frame {
     elapsed_ms: f64,
     frame_ms: f64,
     draws: Option<u64>,
+    skipped_work: [Option<u64>; SKIPPED_WORK_COLUMNS.len()],
     urgent_sweeps: Option<u64>,
     shared_texture_retired_bytes: Option<u64>,
     sweep_us: Option<u64>,
@@ -73,6 +74,12 @@ const RECLAIM_BYTES_COLUMNS: [(&str, &str); 4] = [
 const TEXTURE_REFRESH_COLUMNS: [(&str, &str); 2] = [
     ("texture_refresh_deferred", "Texture refreshes deferred"),
     ("texture_refresh_short", "Texture fills with short reads"),
+];
+
+const SKIPPED_WORK_COLUMNS: [(&str, &str); 3] = [
+    ("dropped_commands", "Dropped commands"),
+    ("dropped_indirect", "Dropped indirect executions"),
+    ("omitted_pipeline_requests", "Omitted pipeline requests"),
 ];
 
 const ALLOCATION_OOM_COLUMNS: [(&str, &str); 5] = [
@@ -120,6 +127,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
     let elapsed = csv.column("elapsed_ms")?;
     let duration = csv.column("frame_ms")?;
     let draws = csv.column("draws").ok();
+    let skipped_columns = SKIPPED_WORK_COLUMNS.map(|(name, _)| csv.column(name).ok());
     let urgent = csv.column("urgent_memory_sweeps").ok();
     let retired = csv.column("shared_texture_retired_bytes").ok();
     let sweep = csv.column("memory_sweep_us").ok();
@@ -143,10 +151,15 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
             for (value, column) in texture_refresh.iter_mut().zip(texture_columns) {
                 *value = column.map(|column| row[column].parse()).transpose()?;
             }
+            let mut skipped_work = [None; SKIPPED_WORK_COLUMNS.len()];
+            for (value, column) in skipped_work.iter_mut().zip(skipped_columns) {
+                *value = column.map(|column| row[column].parse()).transpose()?;
+            }
             Ok(Frame {
                 elapsed_ms: milliseconds(row[elapsed])?,
                 frame_ms: milliseconds(row[duration])?,
                 draws: draws.map(|column| row[column].parse()).transpose()?,
+                skipped_work,
                 urgent_sweeps: urgent
                     .map(|column| row[column].parse::<u64>())
                     .transpose()?,
@@ -353,6 +366,7 @@ impl TimeSamples {
 struct Timing {
     count: usize,
     draws: Option<u64>,
+    skipped_work: [Option<u64>; SKIPPED_WORK_COLUMNS.len()],
     average_fps: Option<f64>,
     low_1: FpsLow,
     low_point_1: FpsLow,
@@ -395,6 +409,7 @@ fn fps_low(sorted_times: &[f64], denominator: usize) -> FpsLow {
 fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let mut times = Vec::new();
     let mut draws: Option<u64> = None;
+    let mut skipped_work = [None::<u64>; SKIPPED_WORK_COLUMNS.len()];
     let mut urgent_sweeps: Option<u64> = None;
     let mut max_frame_with_sweep_ms = None;
     let mut shared_texture_retired_bytes: Option<u64> = None;
@@ -417,8 +432,17 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
         TimeSamples::record(&mut sweep, frame.sweep_us);
         TimeSamples::record(&mut sweep_settle, frame.sweep_settle_us);
         TimeSamples::record(&mut fence_wait, frame.fence_wait_us);
-        let totals = allocation_oom.iter_mut().chain(&mut reclaimed_bytes).chain(&mut texture_refresh);
-        let values = frame.allocation_oom.into_iter().chain(frame.reclaimed_bytes).chain(frame.texture_refresh);
+        let totals = allocation_oom
+            .iter_mut()
+            .chain(&mut reclaimed_bytes)
+            .chain(&mut texture_refresh)
+            .chain(&mut skipped_work);
+        let values = frame
+            .allocation_oom
+            .into_iter()
+            .chain(frame.reclaimed_bytes)
+            .chain(frame.texture_refresh)
+            .chain(frame.skipped_work);
         for (total, value) in totals.zip(values) {
             if let Some(value) = value {
                 *total = Some(total.unwrap_or(0).saturating_add(value));
@@ -449,6 +473,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     Ok(Timing {
         count,
         draws,
+        skipped_work,
         average_fps: average_fps(&times),
         low_1: fps_low(&times, 100),
         low_point_1: fps_low(&times, 1000),
@@ -521,6 +546,13 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         draws_per_frame(&a_timing),
         draws_per_frame(&b_timing),
     );
+    for (i, (_, label)) in SKIPPED_WORK_COLUMNS.iter().enumerate() {
+        row(
+            label,
+            optional_count(a_timing.skipped_work[i]),
+            optional_count(b_timing.skipped_work[i]),
+        );
+    }
     let fps = |value: Option<f64>| value.map_or_else(|| "—".into(), |n| format!("{n:.2}"));
     row(
         "Average FPS",
@@ -797,6 +829,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn skipped_work_is_reported_per_counter_and_only_in_the_selected_intervals() {
+        let path = Path::new("frames.csv");
+        let frames = parse_frames(
+            concat!(
+                "elapsed_ms,frame_ms,dropped_commands,dropped_indirect,omitted_pipeline_requests\n",
+                "100,100,90,80,70\n",
+                "200,100,4,0,9\n",
+                "300,100,3,0,8\n",
+                "400,100,60,50,40\n",
+            ),
+            path,
+        )
+        .unwrap();
+        let selected = timing(&frames, 100.0, 300.0).unwrap();
+        assert_eq!(selected.skipped_work, [Some(7), Some(0), Some(17)]);
+        let older = parse_frames("elapsed_ms,frame_ms,dropped_indirect\n200,100,3\n", path).unwrap();
+        assert_eq!(timing(&older, 100.0, 300.0).unwrap().skipped_work, [None, Some(3), None]);
+    }
+
+    #[test]
     fn draw_counts_use_complete_frame_intervals_and_preserve_missing_columns() {
         let path = Path::new("frames.csv");
         let frames = parse_frames(
@@ -833,6 +885,7 @@ mod tests {
             elapsed_ms: frame_ms * 10.0,
             frame_ms,
             draws: None,
+            skipped_work: [None; SKIPPED_WORK_COLUMNS.len()],
             urgent_sweeps: None,
             shared_texture_retired_bytes: None,
             sweep_us: None,
@@ -864,6 +917,7 @@ mod tests {
                     elapsed_ms,
                     frame_ms,
                     draws: None,
+                    skipped_work: [None; SKIPPED_WORK_COLUMNS.len()],
                     urgent_sweeps: None,
                     shared_texture_retired_bytes: None,
                     sweep_us: None,

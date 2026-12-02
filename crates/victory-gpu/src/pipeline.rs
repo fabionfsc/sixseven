@@ -515,11 +515,10 @@ pub(crate) fn hold_present() -> bool {
     hold
 }
 
-/// Draws and dispatches asked of pipelines left out on purpose since the last
-/// call (ray-tracing passes without the structure builder).
+/// Requests to intentionally omitted pipelines since startup.
 #[cfg(windows)]
-pub(crate) fn take_left_out() -> u64 {
-    make::take_left_out()
+pub(crate) fn left_out_total() -> u64 {
+    make::left_out_total()
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason

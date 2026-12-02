@@ -102,6 +102,9 @@ pub(super) struct ReclaimSample {
     pub(super) oom_copy_pool_bytes: u64,
     pub(super) texture_refresh_deferred: u64,
     pub(super) texture_refresh_short: u64,
+    pub(super) dropped_commands: u64,
+    pub(super) dropped_indirect: u64,
+    pub(super) omitted_pipeline_requests: u64,
 }
 
 pub(super) fn timing_start() -> Option<Instant> {
@@ -126,7 +129,7 @@ impl FrameLog {
         let mut file = BufWriter::new(File::create_new(path)?);
         writeln!(
             file,
-            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short"
+            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests"
         )?;
         let memory = MemoryLog::create(path, now)
             .inspect_err(
@@ -186,9 +189,12 @@ impl FrameLog {
             .saturating_sub(self.reclaim.oom_copy_pool_bytes);
         let refresh_deferred = reclaim.texture_refresh_deferred.saturating_sub(self.reclaim.texture_refresh_deferred);
         let refresh_short = reclaim.texture_refresh_short.saturating_sub(self.reclaim.texture_refresh_short);
+        let dropped = reclaim.dropped_commands.saturating_sub(self.reclaim.dropped_commands);
+        let indirect = reclaim.dropped_indirect.saturating_sub(self.reclaim.dropped_indirect);
+        let omitted = reclaim.omitted_pipeline_requests.saturating_sub(self.reclaim.omitted_pipeline_requests);
         writeln!(
             self.file,
-            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes},{sweep_us},{fence_wait_us},{no_retry},{recovered},{retry_failed},{sweep_idle_bytes},{oom_idle_bytes},{sweep_copy_bytes},{oom_copy_bytes},{concurrent_recovered},{concurrent_failed},{sweep_settle_us},{refresh_deferred},{refresh_short}",
+            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes},{sweep_us},{fence_wait_us},{no_retry},{recovered},{retry_failed},{sweep_idle_bytes},{oom_idle_bytes},{sweep_copy_bytes},{oom_copy_bytes},{concurrent_recovered},{concurrent_failed},{sweep_settle_us},{refresh_deferred},{refresh_short},{dropped},{indirect},{omitted}",
             self.frame,
             drawn.saturating_sub(self.drawn)
         )?;
@@ -248,6 +254,9 @@ mod tests {
                 oom_copy_pool_bytes: 400,
                 texture_refresh_deferred: 30,
                 texture_refresh_short: 20,
+                dropped_commands: 100,
+                dropped_indirect: 50,
+                omitted_pipeline_requests: 10,
             },
         )
         .unwrap();
@@ -267,6 +276,9 @@ mod tests {
                 oom_copy_pool_bytes: 400,
                 texture_refresh_deferred: 30,
                 texture_refresh_short: 20,
+                dropped_commands: 100,
+                dropped_indirect: 51,
+                omitted_pipeline_requests: 10,
             },
             MemorySample::default,
         )
@@ -287,6 +299,9 @@ mod tests {
                 oom_copy_pool_bytes: 400,
                 texture_refresh_deferred: 33,
                 texture_refresh_short: 20,
+                dropped_commands: 103,
+                dropped_indirect: 53,
+                omitted_pipeline_requests: 14,
             },
             || panic!("sampled before the interval"),
         )
@@ -312,6 +327,9 @@ mod tests {
                 oom_copy_pool_bytes: 610,
                 texture_refresh_deferred: 33,
                 texture_refresh_short: 22,
+                dropped_commands: 107,
+                dropped_indirect: 53,
+                omitted_pipeline_requests: 15,
             },
             || panic!("sampled before the interval"),
         )
@@ -327,10 +345,10 @@ mod tests {
         assert_eq!(
             csv,
             concat!(
-                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short\n",
-                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0\n",
-                "2,27.000,15.000,5,2,0,320,500,0,2,0,1000,10,50,0,1,0,80,3,0\n",
-                "3,30.000,3.000,0,0,63,0,0,2,0,2,0,500,0,210,0,1,0,0,2\n"
+                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests\n",
+                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0\n",
+                "2,27.000,15.000,5,2,0,320,500,0,2,0,1000,10,50,0,1,0,80,3,0,3,2,4\n",
+                "3,30.000,3.000,0,0,63,0,0,2,0,2,0,500,0,210,0,1,0,0,2,4,0,1\n"
             )
         );
     }

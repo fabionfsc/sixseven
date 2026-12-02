@@ -1190,6 +1190,9 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
         oom_copy_pool_bytes: OOM_COPY_POOL_BYTES.load(Ordering::Relaxed),
         texture_refresh_deferred: crate::texture::REFRESH_DEFERRED.load(Ordering::Relaxed),
         texture_refresh_short: crate::texture::REFRESH_SHORT.load(Ordering::Relaxed),
+        dropped_commands: crate::draw::dropped_total(),
+        dropped_indirect: crate::list::indirect_dropped_total(),
+        omitted_pipeline_requests: crate::pipeline::left_out_total(),
     }
 }
 
@@ -11545,6 +11548,9 @@ struct Meter {
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
+    dropped: u64,
+    dropped_indirect: u64,
+    left_out: u64,
     logged: std::time::Instant,
     /// The last present counted, and the intervals between presents since
     /// the last frame-rate line, in ms: what the average hides (stutter).
@@ -11565,6 +11571,9 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn,
+            dropped: crate::draw::dropped_total(),
+            dropped_indirect: crate::list::indirect_dropped_total(),
+            left_out: crate::pipeline::left_out_total(),
             logged: now,
             last: now,
             intervals: Vec::with_capacity(512),
@@ -11621,9 +11630,15 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
-        let dropped = crate::draw::take_dropped() as f64 / frames;
-        let indirect = crate::list::take_indirect() as f64 / frames;
-        let left_out = crate::pipeline::take_left_out() as f64 / frames;
+        let dropped_total = crate::draw::dropped_total();
+        let dropped = dropped_total.saturating_sub(self.dropped) as f64 / frames;
+        self.dropped = dropped_total;
+        let indirect_total = crate::list::indirect_dropped_total();
+        let indirect = indirect_total.saturating_sub(self.dropped_indirect) as f64 / frames;
+        self.dropped_indirect = indirect_total;
+        let left_out_total = crate::pipeline::left_out_total();
+        let left_out = left_out_total.saturating_sub(self.left_out) as f64 / frames;
+        self.left_out = left_out_total;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -11966,9 +11981,9 @@ impl Meter {
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                 dropped {dropped:.0} without a host pipeline ({making} being made) and \
-                 {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \
-                 ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
+                 dropped {dropped:.0} commands ({making} pipelines being made), \
+                 {indirect:.0} indirect executions dropped and {left_out:.0} omitted pipeline requests; \
+                 heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
                  {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
                  raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}",

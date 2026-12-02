@@ -269,13 +269,11 @@ fn screens_first() -> bool {
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
-/// Draws and dispatches (direct and indirect) asked of a pipeline left out on
-/// purpose ([`left_out`]), since the last [`take_left_out`].
+/// Requests to pipelines left out on purpose ([`left_out`]) since startup.
 static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
-/// See [`LEFT_OUT`] (for the frame line).
-pub(crate) fn take_left_out() -> u64 {
-    LEFT_OUT.swap(0, Ordering::Relaxed)
+pub(crate) fn left_out_total() -> u64 {
+    LEFT_OUT.load(Ordering::Relaxed)
 }
 
 /// Pipelines queued and not made yet (for the frame line).

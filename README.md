@@ -54,7 +54,7 @@ Compare captures of the same route and settings.
 
 The report uses complete frame intervals and reads any matching memory CSVs. Average FPS uses the total duration of those intervals. The 1% and 0.1% lows use the mean duration of the slowest frames, with the sample count shown in parentheses. The report also shows frame-time percentiles through P99.9, sampled working-set and DXGI usage peaks, and the lowest sampled DXGI and effective local budgets. See the [architecture notes](docs/architecture.md) for the compatibility layer's layout.
 
-Recorded draw totals and draws per frame help identify differences in rendering workload between captures. Check the scene output as well.
+Recorded draws and skipped work help identify differences in rendering workload between captures. The report shows dropped commands, dropped indirect executions, and requests to intentionally omitted pipelines. These counters can overlap. Check the scene output as well.
 
 ## Report a problem
 
