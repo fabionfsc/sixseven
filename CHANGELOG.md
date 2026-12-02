@@ -2,6 +2,12 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.9
+
+- Classify the adapter that actually created the D3D12 device and identify integrated GPUs with no dedicated VRAM in the launcher (`3b0efd`, `5f6f9c`).
+- Prevent overflow when converting a manual VRAM budget to bytes (`fa348d`).
+- Show recorded draws, dropped commands and omitted pipeline requests over the selected benchmark interval (`5b2bb8`, `50397a`).
+
 ## v0.1.0-preview.8
 
 - Deliver short-read retries, missing mip requests and completed view updates to each matching descriptor heap (`128ff8`, `3bf802`, `848c2d`).
