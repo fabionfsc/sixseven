@@ -129,9 +129,22 @@ pub(crate) fn moment() -> u64 {
 /// for seconds, and at many frames per second not for many frames. (A title
 /// that never waits for frames has no frame count: nothing is then idle.)
 pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
-    let now = self::moment();
+    long_ago_at(self::moment(), moment, ms, frames)
+}
+
+pub(crate) fn long_ago_at(now: u64, moment: u64, ms: u64, frames: u64) -> bool {
     let tenths = (now & 0xffff_ffff).saturating_sub(moment & 0xffff_ffff);
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
+}
+
+#[cfg(test)]
+#[test]
+fn idle_texture_snapshot_requires_time_and_frames() {
+    let now = (20 << 32) | 100;
+    assert!(long_ago_at(now, (16 << 32) | 85, 1_500, 4));
+    assert!(!long_ago_at(now, (16 << 32) | 86, 1_500, 4));
+    assert!(!long_ago_at(now, (17 << 32) | 85, 1_500, 4));
+    assert!(!long_ago_at(now, (20 << 32) | 101, 1_500, 4));
 }
 
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
