@@ -2597,30 +2597,22 @@ fn trim_shared_textures(
     if room == 0 {
         return;
     }
-    // Taken out of the list, and the list's lock let go: [`hosted`] takes
-    // it while it holds a texture's `made`, which is taken here below.
-    let mut list = IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).drain().peekable();
-    if list.peek().is_none() {
-        return;
-    }
     let (mut went, mut bytes) = (0u64, 0u64);
-    let mut keep = |at, serial| {
+    SharedTextureQueue::sweep(&IN_PC_LIST, |at, serial| {
+        use SharedTextureSweep::{Keep, Remove, RemoveAndStop};
         // Freed: out of the list.
         if !all.contains(&at) {
-            return false;
-        }
-        if bytes >= room {
-            return true;
+            return Remove;
         }
         // SAFETY: in the table, held by the caller: not freed meanwhile.
         let r = unsafe { &*(at as *const Resource) };
         let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         let Some((host, _)) = made.as_ref() else {
             // Let go already (the next copy is made where there is room).
-            return false;
+            return Remove;
         };
         if host.serial != serial || !in_pc_heap(&host.texture) {
-            return false;
+            return Remove;
         }
         let used = r.host.used.load(Relaxed);
         let idle = used != 0
@@ -2630,7 +2622,7 @@ fn trim_shared_textures(
             && crate::host::references(&host.texture) == 1;
         // A large idle copy can still be reclaimed on its own under pressure.
         if !idle || (host.bytes > room - bytes && (!pressured || went != 0)) {
-            return true;
+            return Keep;
         }
         // As the sweep lets one go (`let_go_idle`): its staging state with
         // it, under the lock, so that the next use uploads it again.
@@ -2643,17 +2635,8 @@ fn trim_shared_textures(
             bytes += host.bytes;
             crate::host::retire(host);
         }
-        false
-    };
-    let scanned: Vec<_> = list
-        .map(|(address, serial)| (address, serial, keep(address, serial)))
-        .collect();
-    // Back with those added meanwhile.
-    let mut pending = IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner());
-    for (address, serial, keep) in scanned {
-        pending.finish(address, serial, keep);
-    }
-    drop(pending);
+        if bytes >= room { RemoveAndStop } else { Remove }
+    });
     if went > 0 && pressured {
         SHARED_TEXTURES_RETIRED.fetch_add(bytes, Relaxed);
         tracing::info!(went, mib = bytes >> 20, "released idle textures under DXGI shared memory pressure");
@@ -3067,6 +3050,13 @@ struct SharedTextureQueue {
 }
 
 #[cfg(windows)]
+enum SharedTextureSweep {
+    Keep,
+    Remove,
+    RemoveAndStop,
+}
+
+#[cfg(windows)]
 impl SharedTextureQueue {
     const fn new() -> Self {
         Self {
@@ -3096,16 +3086,46 @@ impl SharedTextureQueue {
         }
     }
 
-    // Keep the identity index live while the sweep inspects its snapshot.
-    fn drain(&mut self) -> impl Iterator<Item = (usize, u64)> + use<> {
-        std::mem::take(&mut self.by_order).into_values()
-    }
-
-    fn finish(&mut self, address: usize, serial: u64, keep: bool) {
+    fn remove_if_current(&mut self, address: usize, serial: u64) {
         if self.by_address.get(&address).is_some_and(|&(current, _)| current == serial) {
             self.remove(address);
-            if keep {
-                self.enqueue(address, serial);
+        }
+    }
+
+    fn sweep(queue: &std::sync::Mutex<Self>, mut inspect: impl FnMut(usize, u64) -> SharedTextureSweep) {
+        const BATCH: usize = 128;
+        let end = queue.lock().unwrap_or_else(|e| e.into_inner()).next_order;
+        let mut next = 0;
+        let mut batch = Vec::new();
+        let mut stop = false;
+        while !stop {
+            {
+                let pending = queue.lock().unwrap_or_else(|e| e.into_inner());
+                batch.extend(pending.by_order.range(next..end).take(BATCH).map(|(&order, &entry)| (order, entry)));
+            }
+            let Some(&(last, _)) = batch.last() else { break };
+            next = last + 1;
+
+            // `hosted` takes the queue lock with a texture locked. Inspect
+            // outside the queue lock to keep that lock order intact.
+            batch.retain(|&(_, (address, serial))| {
+                if stop {
+                    return false;
+                }
+                match inspect(address, serial) {
+                    SharedTextureSweep::Keep => false,
+                    SharedTextureSweep::Remove => true,
+                    SharedTextureSweep::RemoveAndStop => {
+                        stop = true;
+                        true
+                    }
+                }
+            });
+            if !batch.is_empty() {
+                let mut pending = queue.lock().unwrap_or_else(|e| e.into_inner());
+                for (_, (address, serial)) in batch.drain(..) {
+                    pending.remove_if_current(address, serial);
+                }
             }
         }
     }
@@ -3113,7 +3133,7 @@ impl SharedTextureQueue {
 
 #[cfg(all(windows, test))]
 #[test]
-fn shared_texture_queue_removes_destroyed_entries_and_merges_without_duplicates() {
+fn shared_texture_sweep_defers_new_entries_and_keeps_replacements() {
     let mut queue = SharedTextureQueue::new();
     queue.insert(30, 1);
     queue.insert(10, 2);
@@ -3121,15 +3141,44 @@ fn shared_texture_queue_removes_destroyed_entries_and_merges_without_duplicates(
     queue.remove(10);
     queue.insert(20, 3);
     queue.insert(50, 6);
-    let snapshot: Vec<_> = queue.drain().collect();
-    assert_eq!(snapshot, [(30, 1), (20, 3), (50, 6)]);
-    queue.insert(40, 4);
-    queue.insert(20, 5);
-    queue.remove(30);
-    queue.finish(30, 1, true);
-    queue.finish(20, 3, false);
-    queue.finish(50, 6, true);
-    assert_eq!(queue.drain().collect::<Vec<_>>(), [(40, 4), (20, 5), (50, 6)]);
+    let queue = std::sync::Mutex::new(queue);
+    let mut visited = Vec::new();
+    SharedTextureQueue::sweep(&queue, |address, serial| {
+        visited.push((address, serial));
+        if address == 30 {
+            let mut pending = queue.lock().unwrap();
+            pending.insert(40, 4);
+            pending.insert(20, 5);
+            pending.remove(30);
+        }
+        if address == 50 { SharedTextureSweep::Keep } else { SharedTextureSweep::Remove }
+    });
+    assert_eq!(visited, [(30, 1), (20, 3), (50, 6)]);
+    let pending = queue.into_inner().unwrap();
+    assert_eq!(pending.by_order.into_values().collect::<Vec<_>>(), [(50, 6), (40, 4), (20, 5)]);
+    assert_eq!(pending.by_address.len(), 3);
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn shared_texture_sweep_stops_at_target_or_visits_every_batch() {
+    let queue = std::sync::Mutex::new(SharedTextureQueue::new());
+    for address in 1..=300 {
+        queue.lock().unwrap().insert(address, 1);
+    }
+    let mut visited = Vec::new();
+    SharedTextureQueue::sweep(&queue, |address, _| {
+        visited.push(address);
+        if address == 130 { SharedTextureSweep::RemoveAndStop } else { SharedTextureSweep::Keep }
+    });
+    assert!(visited.into_iter().eq(1..=130));
+
+    let mut visited = Vec::new();
+    SharedTextureQueue::sweep(&queue, |address, _| {
+        visited.push(address);
+        SharedTextureSweep::Keep
+    });
+    assert!(visited.into_iter().eq((1..=300).filter(|&address| address != 130)));
 }
 
 /// Since the start: host copies in the PC's memory let go to be made again
