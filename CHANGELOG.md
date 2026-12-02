@@ -2,6 +2,13 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.8
+
+- Deliver short-read retries, missing mip requests and completed view updates to each matching descriptor heap (`128ff8`, `3bf802`, `848c2d`).
+- Pause speculative texture heap refill during out-of-memory cooldown while preserving required allocations (`7db9d2`).
+- Use DXGI vendor IDs and keep the launcher's adapter selection in sync with runtime settings (`775406`).
+- Record deferred texture refreshes, short reads and CPU snapshot capacity in CSV captures and benchmark reports (`eaed1b`, `274fae`).
+
 ## v0.1.0-preview.7
 
 - Release idle dedicated texture staging buffers before retrying a failed D3D12 allocation (`23d1fa`).
