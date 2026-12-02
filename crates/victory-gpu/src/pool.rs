@@ -166,14 +166,15 @@ struct Ripe {
     started: u64,
     finished: u64,
     ahead: usize,
+    allow_prefill: fn() -> bool,
 }
 
 impl Ripe {
-    const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0 };
+    const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0, allow_prefill: || true };
 
     fn now() -> Ripe {
         let (started, finished) = crate::host::submissions();
-        Ripe { started, finished, ahead: ahead() }
+        Ripe { started, finished, ahead: ahead(), allow_prefill: || !crate::residency::upload_refused() }
     }
 
     fn is<B>(self, block: &Block<B>) -> bool {
@@ -382,7 +383,7 @@ impl<B: Clone> Pool<B> {
             let target = ripe.ahead.min(self.spare);
             if target != 0 && let Some(make) = make.as_mut() {
                 let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(block_size)).count();
-                if empty < target && let Some(memory) = self.grow(now, make) {
+                if empty < target && (ripe.allow_prefill)() && let Some(memory) = self.grow(now, make) {
                     self.add(memory, ripe.started);
                 }
             }
@@ -1232,7 +1233,7 @@ mod tests {
     #[test]
     fn zero_spares_preserves_large_placements_without_growing_ahead() {
         let mut pool = Pool::new(0, BLOCK);
-        let ripe = Ripe { started: 4, finished: 2, ahead: 12 };
+        let ripe = Ripe { started: 4, finished: 2, ahead: 12, ..Ripe::ALL };
         let mut created = false;
         let (held, _, _) = pool
             .take_ripe(
@@ -1251,6 +1252,34 @@ mod tests {
         assert_eq!(reused.block, held.block);
         assert_eq!(reused.start, BLOCK / 4);
         assert_eq!(pool.blocks(), 1);
+    }
+
+    #[test]
+    fn oom_cooldown_pauses_spare_refill_but_keeps_local_placements() {
+        let mut pool = Pool::new(SPARE, BLOCK);
+        pool.add(1u32, 0);
+        pool.add(2, 0);
+        let ripe = Ripe { ahead: 1, ..Ripe::ALL };
+        let paused = Ripe { allow_prefill: || false, ..ripe };
+        let (live, _, _) = pool.take_ripe(BLOCK / 4, 1, 0, ripe, None::<fn() -> Option<u32>>).unwrap();
+        assert_eq!(pool.reclaim(0, 0, true), BLOCK);
+
+        let made = std::cell::Cell::new(2);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let (reused, _, _) = pool.take_ripe(3 * BLOCK / 4, 1, 1, paused, Some(make)).unwrap();
+        assert_eq!(reused.block, live.block);
+        assert_eq!(made.get(), 2, "reuse must not refill the reclaimed spare");
+
+        let (needed, _, _) = pool.take_ripe(BLOCK / 4, 1, 2, paused, Some(make)).unwrap();
+        assert_ne!(needed.block, live.block);
+        assert_eq!(made.get(), 3, "required growth is still allowed");
+
+        let (after, _, _) = pool.take_ripe(BLOCK / 4, 1, 3, ripe, Some(make)).unwrap();
+        assert_eq!(after.block, needed.block);
+        assert_eq!(made.get(), 4, "spare refill resumes after cooldown");
     }
 
     #[test]
@@ -1353,7 +1382,7 @@ mod tests {
             made.set(made.get() + 1);
             Some(made.get())
         };
-        let at = |started, finished| Ripe { started, finished, ahead: 2 };
+        let at = |started, finished| Ripe { started, finished, ahead: 2, ..Ripe::ALL };
         let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, Some(make)).unwrap().1;
         // Nothing runs: at once, and two are made ahead, one a time.
         assert_eq!(take(&mut pool, at(0, 0)), 1);
