@@ -54,6 +54,8 @@ Compare captures of the same route and settings.
 
 The report uses complete frame intervals and reads any matching memory CSVs. Average FPS uses the total duration of those intervals. The 1% and 0.1% lows use the mean duration of the slowest frames, with the sample count shown in parentheses. The report also shows frame-time percentiles through P99.9, sampled working-set and DXGI usage peaks, and the lowest sampled DXGI and effective local budgets. See the [architecture notes](docs/architecture.md) for the compatibility layer's layout.
 
+Recorded draw totals and draws per frame help identify differences in rendering workload between captures. Check the scene output as well.
+
 ## Report a problem
 
 Include the SixSeven version, Windows version, RAM, GPU and driver, selected profile, and the steps or scene where the problem occurs. Attach the log from that run. For stutter or memory pressure, enable **Frame timing CSV** before reproducing the issue and attach both CSVs from the same run. [Open an issue](https://github.com/fabionfsc/sixseven/issues/new).

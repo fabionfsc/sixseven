@@ -52,6 +52,7 @@ impl<'a> Csv<'a> {
 struct Frame {
     elapsed_ms: f64,
     frame_ms: f64,
+    draws: Option<u64>,
     urgent_sweeps: Option<u64>,
     shared_texture_retired_bytes: Option<u64>,
     sweep_us: Option<u64>,
@@ -118,6 +119,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
     let csv = Csv::parse(text).with_context(|| format!("parsing {}", path.display()))?;
     let elapsed = csv.column("elapsed_ms")?;
     let duration = csv.column("frame_ms")?;
+    let draws = csv.column("draws").ok();
     let urgent = csv.column("urgent_memory_sweeps").ok();
     let retired = csv.column("shared_texture_retired_bytes").ok();
     let sweep = csv.column("memory_sweep_us").ok();
@@ -144,6 +146,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
             Ok(Frame {
                 elapsed_ms: milliseconds(row[elapsed])?,
                 frame_ms: milliseconds(row[duration])?,
+                draws: draws.map(|column| row[column].parse()).transpose()?,
                 urgent_sweeps: urgent
                     .map(|column| row[column].parse::<u64>())
                     .transpose()?,
@@ -349,6 +352,7 @@ impl TimeSamples {
 
 struct Timing {
     count: usize,
+    draws: Option<u64>,
     average_fps: Option<f64>,
     low_1: FpsLow,
     low_point_1: FpsLow,
@@ -390,6 +394,7 @@ fn fps_low(sorted_times: &[f64], denominator: usize) -> FpsLow {
 
 fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let mut times = Vec::new();
+    let mut draws: Option<u64> = None;
     let mut urgent_sweeps: Option<u64> = None;
     let mut max_frame_with_sweep_ms = None;
     let mut shared_texture_retired_bytes: Option<u64> = None;
@@ -406,6 +411,9 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
             && frame.start_ms() + START_ROUNDING_MS >= start
     }) {
         times.push(frame.frame_ms);
+        if let Some(recorded) = frame.draws {
+            draws = Some(draws.unwrap_or(0).saturating_add(recorded));
+        }
         TimeSamples::record(&mut sweep, frame.sweep_us);
         TimeSamples::record(&mut sweep_settle, frame.sweep_settle_us);
         TimeSamples::record(&mut fence_wait, frame.fence_wait_us);
@@ -440,6 +448,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
         |ms| 100.0 * (count - times.partition_point(|time| *time <= ms)) as f64 / count as f64;
     Ok(Timing {
         count,
+        draws,
         average_fps: average_fps(&times),
         low_1: fps_low(&times, 100),
         low_point_1: fps_low(&times, 1000),
@@ -496,6 +505,22 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
     );
     println!("{:<32} {:>12} {:>12}", "Metric", "Baseline", "Candidate");
     row("Rendered frames", a_timing.count, b_timing.count);
+    let optional_count = |value: Option<u64>| value.map_or_else(|| "—".into(), |n| n.to_string());
+    let draws_per_frame = |timing: &Timing| {
+        timing
+            .draws
+            .map_or_else(|| "—".into(), |n| format!("{:.2}", n as f64 / timing.count as f64))
+    };
+    row(
+        "Recorded draws",
+        optional_count(a_timing.draws),
+        optional_count(b_timing.draws),
+    );
+    row(
+        "Recorded draws/frame",
+        draws_per_frame(&a_timing),
+        draws_per_frame(&b_timing),
+    );
     let fps = |value: Option<f64>| value.map_or_else(|| "—".into(), |n| format!("{n:.2}"));
     row(
         "Average FPS",
@@ -543,7 +568,6 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         format!("{:.2}", a_timing.slow_100_pct),
         format!("{:.2}", b_timing.slow_100_pct),
     );
-    let optional_count = |value: Option<u64>| value.map_or_else(|| "—".into(), |n| n.to_string());
     row(
         "Urgent memory sweeps",
         optional_count(a_timing.urgent_sweeps),
@@ -773,6 +797,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn draw_counts_use_complete_frame_intervals_and_preserve_missing_columns() {
+        let path = Path::new("frames.csv");
+        let frames = parse_frames(
+            "elapsed_ms,frame_ms,draws\n100,100,2000\n200,100,1200\n300,100,0\n400,100,2000\n",
+            path,
+        )
+        .unwrap();
+        let selected = timing(&frames, 100.0, 300.0).unwrap();
+        assert_eq!((selected.count, selected.draws), (2, Some(1200)));
+        assert_eq!(timing(&frames, 200.0, 300.0).unwrap().draws, Some(0));
+        let legacy = parse_frames("elapsed_ms,frame_ms\n200,100\n", path).unwrap();
+        assert_eq!(timing(&legacy, 100.0, 300.0).unwrap().draws, None);
+    }
+
+    #[test]
     fn texture_refresh_counts_follow_complete_frame_intervals() {
         let capture = concat!(
             "elapsed_ms,frame_ms,texture_refresh_deferred,texture_refresh_short\n",
@@ -793,6 +832,7 @@ mod tests {
         let frames = [1.0, 10.0, 30.0, 51.0, 101.0, 150.0].map(|frame_ms| Frame {
             elapsed_ms: frame_ms * 10.0,
             frame_ms,
+            draws: None,
             urgent_sweeps: None,
             shared_texture_retired_bytes: None,
             sweep_us: None,
@@ -823,6 +863,7 @@ mod tests {
                 Frame {
                     elapsed_ms,
                     frame_ms,
+                    draws: None,
                     urgent_sweeps: None,
                     shared_texture_retired_bytes: None,
                     sweep_us: None,
