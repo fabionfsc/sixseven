@@ -6787,15 +6787,16 @@ mod tests {
         .unwrap();
         // SAFETY: a live heap.
         let at = unsafe { cpu.GetCPUDescriptorHandleForHeapStart() };
-        // Memory placed at `address`, seen as the title passes it: raw, 32
-        // dwords, or four 456-byte elements.
+        // Use a stride divisible by 16 so an offset 8 bytes past alignment
+        // is off-element regardless of the test allocation's window.
+        const STRIDE: u32 = 448;
         let view = |address: u64, raw: bool| {
-            let resource: [u32; 14] = [1, 0, 0, 0, 4 * 456, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+            let resource: [u32; 14] = [1, 0, 0, 0, 4 * STRIDE, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
             let mut desc = [0u32; 16];
             let words = if raw {
                 [39, 1, 5768, 0, 0, 0, 32, 0, 1, 0]
             } else {
-                [0, 1, 5768, 0, 0, 0, 4, 456, 0, 0]
+                [0, 1, 5768, 0, 0, 0, 4, STRIDE, 0, 0]
             };
             desc[..10].copy_from_slice(&words);
             (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -6806,7 +6807,7 @@ mod tests {
             // SAFETY: a live buffer.
             unsafe { made.GetDesc() }.Width
         };
-        for (off, raw, len) in [(8, true, 128u64), (8, false, 4 * 456)] {
+        for (off, raw, len) in [(8, true, 128), (8, false, u64::from(4 * STRIDE))] {
             let v = view(start + off, raw);
             assert_eq!(width(&v), crate::shadow::exact_alloc_size(len));
             let (copy, address, bytes) = buffer_copy(&v).unwrap();
