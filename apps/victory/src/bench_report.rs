@@ -212,6 +212,9 @@ struct Memory {
     peak_tile_heap: Option<u64>,
     peak_mapped_tiles: Option<u64>,
     peak_attached_snapshots: Option<u64>,
+    peak_texture_backing: Option<u64>,
+    peak_texture_resting: Option<u64>,
+    peak_texture_free: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -263,6 +266,10 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
     let tile_heap = csv.column("tile_heap_bytes").ok();
     let mapped_tiles = csv.column("mapped_tile_bytes").ok();
     let attached_snapshots = csv.column("attached_snapshot_bytes").ok();
+    let texture_backing = csv.column("texture_pool_backing_bytes").ok();
+    let texture_resting = csv.column("texture_pool_resting_bytes").ok();
+    let texture_free = csv.column("texture_pool_free_bytes").ok();
+    let texture_largest = csv.column("texture_pool_largest_free_bytes").ok();
     let pools = [
         "texture_staging_bytes",
         "idle_snapshots_bytes",
@@ -329,6 +336,15 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
             out.peak_attached_snapshots,
             attached_snapshots.map(bytes).transpose()?.flatten(),
         );
+        out.peak_texture_backing = max(out.peak_texture_backing, texture_backing.map(bytes).transpose()?.flatten());
+        out.peak_texture_resting = max(out.peak_texture_resting, texture_resting.map(bytes).transpose()?.flatten());
+        let free = texture_free.map(bytes).transpose()?.flatten();
+        let largest = texture_largest.map(bytes).transpose()?.flatten();
+        if let Some((free, largest)) = free.zip(largest)
+            && out.peak_texture_free.is_none_or(|(peak, previous)| free > peak || (free == peak && largest < previous))
+        {
+            out.peak_texture_free = Some((free, largest));
+        }
         for (peak, column) in out.peak_pools.iter_mut().zip(pools) {
             if let Some(column) = column {
                 *peak = max(*peak, bytes(column)?);
@@ -778,6 +794,26 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         mib(b, |m| m.peak_pools[0]),
     );
     row(
+        "Peak texture pool backing (MiB)",
+        mib(a, |m| m.peak_texture_backing),
+        mib(b, |m| m.peak_texture_backing),
+    );
+    row(
+        "Peak texture quarantine (MiB)",
+        mib(a, |m| m.peak_texture_resting),
+        mib(b, |m| m.peak_texture_resting),
+    );
+    row(
+        "Peak sampled pool free (MiB)",
+        mib(a, |m| m.peak_texture_free.map(|(free, _)| free)),
+        mib(b, |m| m.peak_texture_free.map(|(free, _)| free)),
+    );
+    row(
+        "Largest range at that peak (MiB)",
+        mib(a, |m| m.peak_texture_free.map(|(_, largest)| largest)),
+        mib(b, |m| m.peak_texture_free.map(|(_, largest)| largest)),
+    );
+    row(
         "Peak tile heap backing (MiB)",
         mib(a, |m| m.peak_tile_heap),
         mib(b, |m| m.peak_tile_heap),
@@ -827,6 +863,23 @@ fn row(name: &str, baseline: impl fmt::Display, candidate: impl fmt::Display) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_pool_report_keeps_the_largest_range_paired_with_the_free_sample() {
+        let csv = concat!(
+            "elapsed_ms,physical_available_bytes,commit_available_bytes,process_private_commit_bytes,dxgi_local_used_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,pressure,critical,texture_pool_backing_bytes,texture_pool_resting_bytes,texture_pool_free_bytes,texture_pool_largest_free_bytes\n",
+            "0,,,,,,,0,0,1024,64,768,512\n",
+            "100,,,,,,,0,0,512,32,320,256\n",
+            "200,,,,,,,0,0,512,128,384,64\n",
+            "300,,,,,,,0,0,512,0,384,128\n",
+            "400,,,,,,,0,0,,,,\n",
+        );
+        let out = parse_memory(csv, 100.0, 400.0).unwrap();
+        assert_eq!(out.peak_texture_backing, Some(512));
+        assert_eq!(out.peak_texture_resting, Some(128));
+        assert_eq!(out.peak_texture_free, Some((384, 64)));
+        assert_eq!(parse_memory(csv, 400.0, 400.0).unwrap().peak_texture_free, None);
+    }
 
     #[test]
     fn skipped_work_is_reported_per_counter_and_only_in_the_selected_intervals() {

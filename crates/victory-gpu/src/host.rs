@@ -1184,6 +1184,7 @@ fn sample_frame_memory() -> frame_log::MemorySample {
         ahead_bytes: crate::ahead::idle_bytes(),
         tile_heap_bytes: crate::tiles::heap_bytes(),
         mapped_tile_bytes: crate::tiles::given_total(),
+        texture_pool: crate::pool::texture_space_sample(),
         pressured: crate::residency::pressured(),
         critical: crate::residency::critical_headroom(),
     }

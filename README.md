@@ -35,6 +35,8 @@ Use **Logs** in the launcher to open `%LOCALAPPDATA%\sixseven\logs`. Enable **Fr
 
 The memory CSV records CPU snapshot capacity attached to live buffer copies separately from idle snapshot capacity. Attached capacity includes snapshots retained between submissions. Both values are sampled.
 
+The memory CSV also samples local texture heap backing, quarantined bytes, total free space and the largest contiguous free range. The report pairs the largest range with the same sample as peak free space. A busy pool can leave these fields blank.
+
 The frame CSV counts deferred texture refreshes and initial fills that read fewer bytes than expected while title memory was being remapped.
 
 The memory report shows process commit headroom and system-wide commit charge, limit and headroom.

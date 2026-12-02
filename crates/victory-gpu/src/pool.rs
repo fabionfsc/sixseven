@@ -502,6 +502,20 @@ impl<B: Clone> Pool<B> {
         self.blocks.iter().flatten().map(|block| block.free.1).sum()
     }
 
+    /// Backing, quarantined bytes, free bytes, and largest contiguous free range.
+    fn space_sample(&self) -> [u64; 4] {
+        let mut backing = 0;
+        let mut free = 0;
+        let mut largest = 0;
+        let size = self.size();
+        for block in self.blocks.iter().flatten() {
+            backing += size;
+            free += block.free.1;
+            largest = largest.max(block.free.longest());
+        }
+        [backing, self.resting_bytes, free, largest]
+    }
+
     /// Bytes assigned to pieces, including allocations not yet published.
     fn held_bytes(&self, blocks: usize, free: u64) -> u64 {
         blocks as u64 * self.size() - free - self.resting_bytes
@@ -534,6 +548,11 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// while the holes they left could not be taken yet.
 pub(crate) fn texture_room() -> u64 {
     lock(&TEXTURES).free_bytes()
+}
+
+/// Sample the card texture pool without waiting for an allocation or sweep.
+pub(crate) fn texture_space_sample() -> Option<[u64; 4]> {
+    TEXTURES.try_lock().ok().map(|pool| pool.space_sample())
 }
 
 /// For the frame-rate line: the texture blocks in the card's memory and what
@@ -1103,6 +1122,19 @@ unsafe fn texture_in_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_pool_sample_distinguishes_quarantine_and_fragmentation() {
+        let mut pool = Pool::new(1, BLOCK);
+        let size = BLOCK / 4;
+        assert_eq!(pool.space_sample(), [0; 4]);
+        let ranges: Vec<_> = (0..4).map(|_| pool.take(size, 1, 0, || Some(1)).unwrap().0).collect();
+        pool.cancel(ranges[0]);
+        pool.give(ranges[2], 0);
+        assert_eq!(pool.space_sample(), [BLOCK, size, size, size]);
+        pool.reclaim(REST, 1, false);
+        assert_eq!(pool.space_sample(), [BLOCK, 0, 2 * size, size]);
+    }
 
     #[test]
     fn recent_texture_clock_is_read_under_the_insertion_lock() {
