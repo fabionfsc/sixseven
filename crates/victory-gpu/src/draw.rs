@@ -3258,7 +3258,7 @@ impl State {
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.
         if room {
-            before(0, || host.texture_slots_waiting(frame));
+            before(0, || crate::descriptor::retry_waiting_texture_levels(frame));
         }
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         // (And what the queue knew of each, `known`: see `Tells`.)

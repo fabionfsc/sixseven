@@ -1036,21 +1036,45 @@ pub(crate) fn retry_short_texture_reads(frame: u64) {
     if starts.is_empty() {
         return;
     }
+    if !try_for_each_ready_view_heap(|heap| {
+        heap.retry_texture_slots(frame, starts.iter().copied());
+    }) {
+        host::restore_short_reads(starts);
+    }
+}
+
+/// Dispatch a bounded batch only when the caller has room for more textures.
+#[cfg(windows)]
+pub(crate) fn retry_waiting_texture_levels(frame: u64) {
+    let batch = host::take_waiting_levels();
+    if batch.is_empty() {
+        return;
+    }
+    let mut slots = 0;
+    if try_for_each_ready_view_heap(|heap| {
+        slots += heap.retry_texture_slots(frame, batch.iter().map(|&(start, _)| start));
+    }) {
+        crate::tiles::STATS[10].fetch_add(slots as u64, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        host::restore_waiting_levels(batch);
+    }
+}
+
+#[cfg(windows)]
+fn try_for_each_ready_view_heap(mut visit: impl FnMut(&host::HostHeap)) -> bool {
     let heaps = match SHADER_HEAPS.try_read() {
         Ok(heaps) => heaps,
         Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            host::restore_short_reads(starts);
-            return;
-        }
+        Err(std::sync::TryLockError::WouldBlock) => return false,
     };
     for &(_, _, at) in heaps.iter() {
         // SAFETY: registered heaps are live while the read lock is held.
         let heap = unsafe { &*(at as *const Heap) };
         if !heap.samplers() && let Some(Some(host)) = heap.host.get() {
-            host.texture_slots_short(frame, &starts);
+            visit(host);
         }
     }
+    true
 }
 
 /// A constant-buffer view in slot `index` of the shader heap `heap`, if it

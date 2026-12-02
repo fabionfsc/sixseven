@@ -591,7 +591,7 @@ fn record_key(handle: u64) -> u64 {
 /// whose last upload left a held level without tiles (the card had no
 /// room, or no heap could be had), and when (`crate::host::moment`). A
 /// texture pass makes their slots due again once the card has room
-/// ([`HostHeap::texture_slots_waiting`]).
+/// ([`super::retry_waiting_texture_levels`]).
 static WAITING: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::collections::BTreeMap::new());
 
 /// The last upload of the placed texture at `start` left a held level
@@ -603,6 +603,38 @@ static WAITING: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::co
 /// again.
 pub(crate) fn levels_waiting(start: u64) {
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::host::moment());
+}
+
+// Limit the number of textures that compete for the newly available tiles.
+const WAITING_A_PASS: usize = 128;
+
+pub(super) fn take_waiting_levels() -> Vec<(u64, u64)> {
+    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    take_due_levels(&mut waiting, |since| crate::host::long_ago(since, 1000, 2))
+}
+
+fn take_due_levels(
+    waiting: &mut std::collections::BTreeMap<u64, u64>,
+    due: impl Fn(u64) -> bool,
+) -> Vec<(u64, u64)> {
+    let batch: Vec<_> = waiting.iter().filter(|&(_, &since)| due(since))
+        .take(WAITING_A_PASS).map(|(&start, &since)| (start, since)).collect();
+    for &(start, _) in &batch {
+        waiting.remove(&start);
+    }
+    batch
+}
+
+pub(super) fn restore_waiting_levels(batch: Vec<(u64, u64)>) {
+    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    restore_levels_to(&mut waiting, batch);
+}
+
+fn restore_levels_to(waiting: &mut std::collections::BTreeMap<u64, u64>, batch: Vec<(u64, u64)>) {
+    for (start, since) in batch {
+        // A later failed upload can have queued the same address.
+        waiting.entry(start).or_insert(since);
+    }
 }
 
 /// Placed textures (by the start of their memory) filled while the runtime
@@ -812,8 +844,8 @@ impl Spans {
         self.by_start.get(&start).map(|span| span.1.iter().copied().collect()).unwrap_or_default()
     }
 
-    fn short_read_slots(&self, starts: &std::collections::BTreeSet<u64>) -> Vec<u32> {
-        let mut slots: Vec<_> = starts.iter().flat_map(|&start| self.slots_at(start)).collect();
+    fn retry_slots(&self, starts: impl Iterator<Item = u64>) -> Vec<u32> {
+        let mut slots: Vec<_> = starts.flat_map(|start| self.slots_at(start)).collect();
         slots.sort_unstable();
         slots.dedup();
         slots
@@ -2868,20 +2900,21 @@ impl HostHeap {
         slots.len()
     }
 
-    /// Schedules this heap's slots for the shared batch of short reads.
-    pub(super) fn texture_slots_short(&self, frame: u64, starts: &std::collections::BTreeSet<u64>) {
+    /// Requeues this heap's bindless slots for a shared batch of texture addresses.
+    pub(super) fn retry_texture_slots(&self, frame: u64, starts: impl Iterator<Item = u64>) -> usize {
         let mut slots = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            placed.short_read_slots(starts)
+            placed.retry_slots(starts)
         };
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
         if slots.is_empty() {
-            return;
+            return 0;
         }
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
         }
+        slots.len()
     }
 
     /// Takes the ranges of title memory written behind the guards' back
@@ -3013,64 +3046,6 @@ impl HostHeap {
     /// its draw. Returns how many it made.
     /// shortcut: the starts are kept in one place for all heaps; the heap
     /// whose pass runs first takes them (a title has one view heap).
-    /// Levels on demand (`crate::tiles`): the card has room, so the slots
-    /// of up to [`Self::WAITING_A_PASS`] placed textures whose upload left
-    /// a held level without tiles at least a second ago
-    /// ([`levels_waiting`]) are due again from the next frame, as memory
-    /// mapped under them would make them
-    /// ([`HostHeap::texture_slots_remapped`]): the upload then gives the
-    /// level its tiles. To be called only while the card has room: without
-    /// it the upload would give nothing again. Slots tables read are left
-    /// to their draws (`texture.rs` `upload` asks again for those). Returns
-    /// how many slots it made due.
-    /// shortcut: kept in one place for all heaps, as the starts below.
-    pub(crate) fn texture_slots_waiting(&self, frame: u64) -> usize {
-        if self.sampler {
-            return 0;
-        }
-        let starts: Vec<u64> = {
-            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-            if waiting.is_empty() {
-                return 0;
-            }
-            let starts: Vec<u64> = waiting
-                .iter()
-                .filter(|&(_, &since)| crate::host::long_ago(since, 1000, 2))
-                .map(|(&start, _)| start)
-                .take(Self::WAITING_A_PASS)
-                .collect();
-            for start in &starts {
-                waiting.remove(start);
-            }
-            starts
-        };
-        if starts.is_empty() {
-            return 0;
-        }
-        let mut slots: Vec<u32> = {
-            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
-        };
-        slots.sort_unstable();
-        slots.dedup();
-        slots.retain(|&slot| !self.tabled_lately(slot, frame));
-        if slots.is_empty() {
-            return 0;
-        }
-        let mut textures = self.queue(super::queue_site::MADE_DUE);
-        for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
-        }
-        crate::tiles::STATS[10].fetch_add(slots.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        slots.len()
-    }
-
-    /// Textures a pass asks again for their levels
-    /// ([`HostHeap::texture_slots_waiting`]): the first ones given tiles
-    /// may take the room the others were asked for, and an upload that
-    /// gives nothing is a whole texture staged and copied for nothing.
-    const WAITING_A_PASS: usize = 128;
-
     pub(crate) fn texture_views_remade(&self) -> usize {
         if self.sampler {
             return 0;
@@ -6431,8 +6406,22 @@ mod tests {
         second.note(2, 0x20000, 0x22000, true);
         second.note(4, 0x40000, 0x42000, true);
         let pending = std::collections::BTreeSet::from([0x20000, 0x40000]);
-        assert_eq!(first.short_read_slots(&pending), [7]);
-        assert_eq!(second.short_read_slots(&pending), [2, 4]);
+        assert_eq!(first.retry_slots(pending.iter().copied()), [7]);
+        assert_eq!(second.retry_slots(pending.iter().copied()), [2, 4]);
+    }
+
+    #[test]
+    fn waiting_level_batch_keeps_its_limit_and_newer_requests() {
+        let mut waiting = (1..=130).map(|address| (address, 1)).collect();
+        waiting.insert(0, 9);
+        let batch = super::take_due_levels(&mut waiting, |since| since < 5);
+        assert_eq!(batch.len(), super::WAITING_A_PASS);
+        assert_eq!(waiting.keys().copied().collect::<Vec<_>>(), [0, 129, 130]);
+        waiting.insert(1, 8);
+        super::restore_levels_to(&mut waiting, batch);
+        assert_eq!(waiting.len(), 131);
+        assert_eq!(waiting[&1], 8);
+        assert_eq!(waiting[&2], 1);
     }
 
     /// A null texture UAV keeps the title's dimension (3D for the world's
