@@ -11,7 +11,8 @@ pub(super) struct MemorySample {
     pub(super) system_commit: Option<[u64; 2]>,
     pub(super) video_memory: [Option<u64>; 5],
     pub(super) staging: u64,
-    pub(super) snapshots: u64,
+    pub(super) idle_snapshots: u64,
+    pub(super) attached_snapshots: u64,
     pub(super) list_uploads: u64,
     pub(super) scratch: u64,
     pub(super) ahead_bytes: [u64; 2],
@@ -34,7 +35,7 @@ impl MemoryLog {
         let mut file = BufWriter::new(File::create_new(path)?);
         writeln!(
             file,
-            "frame,elapsed_ms,physical_available_bytes,commit_available_bytes,process_working_set_bytes,process_private_commit_bytes,dxgi_local_budget_bytes,dxgi_local_used_bytes,dxgi_shared_budget_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,texture_staging_bytes,idle_snapshots_bytes,idle_list_uploads_bytes,idle_scratch_bytes,pressure,critical,idle_ahead_shared_bytes,idle_ahead_card_bytes,system_commit_used_bytes,system_commit_limit_bytes,tile_heap_bytes,mapped_tile_bytes"
+            "frame,elapsed_ms,physical_available_bytes,commit_available_bytes,process_working_set_bytes,process_private_commit_bytes,dxgi_local_budget_bytes,dxgi_local_used_bytes,dxgi_shared_budget_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,texture_staging_bytes,idle_snapshots_bytes,idle_list_uploads_bytes,idle_scratch_bytes,pressure,critical,idle_ahead_shared_bytes,idle_ahead_card_bytes,system_commit_used_bytes,system_commit_limit_bytes,tile_heap_bytes,mapped_tile_bytes,attached_snapshot_bytes"
         )?;
         Ok(Self {
             file,
@@ -58,7 +59,7 @@ impl MemoryLog {
             self.file,
             ",{},{},{},{},{},{},{},{}",
             memory.staging,
-            memory.snapshots,
+            memory.idle_snapshots,
             memory.list_uploads,
             memory.scratch,
             u8::from(memory.pressured),
@@ -71,7 +72,7 @@ impl MemoryLog {
         } else {
             write!(self.file, ",,")?;
         }
-        writeln!(self.file, ",{},{}", memory.tile_heap_bytes, memory.mapped_tile_bytes)?;
+        writeln!(self.file, ",{},{},{}", memory.tile_heap_bytes, memory.mapped_tile_bytes, memory.attached_snapshots)?;
         self.file.flush()
     }
 }
@@ -334,6 +335,8 @@ mod tests {
             system_commit: Some([50, 200]),
             tile_heap_bytes: 67_108_864,
             mapped_tile_bytes: 65_536,
+            idle_snapshots: 128,
+            attached_snapshots: 256,
             video_memory: [Some(100), Some(0), None, None, Some(90)],
             ahead_bytes: [131_072, 65_536],
             pressured: true,
@@ -364,15 +367,15 @@ mod tests {
         let text = std::fs::read_to_string(dir.path().join("frames-memory.csv")).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].split(',').count(), 23);
-        assert!(lines[0].ends_with(",system_commit_used_bytes,system_commit_limit_bytes,tile_heap_bytes,mapped_tile_bytes"));
+        assert_eq!(lines[0].split(',').count(), 24);
+        assert!(lines[0].ends_with(",system_commit_used_bytes,system_commit_limit_bytes,tile_heap_bytes,mapped_tile_bytes,attached_snapshot_bytes"));
         assert_eq!(
             lines[1],
-            "1,0.000,10,20,5,,100,0,,,90,0,0,0,0,1,0,131072,65536,50,200,67108864,65536"
+            "1,0.000,10,20,5,,100,0,,,90,0,128,0,0,1,0,131072,65536,50,200,67108864,65536,256"
         );
-        assert_eq!(lines[2].split(',').count(), 23);
+        assert_eq!(lines[2].split(',').count(), 24);
         assert!(lines[2].starts_with("3,1000.000,"));
-        assert!(lines[2].ends_with(",,,0,0"));
+        assert!(lines[2].ends_with(",,,0,0,0"));
     }
 
     #[test]

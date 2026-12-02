@@ -1,3 +1,39 @@
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// CPU snapshot capacity attached to a shadow, including between submissions.
+pub(super) struct Attached<'a> {
+    buffer: Vec<u8>,
+    bytes: &'a AtomicU64,
+}
+
+impl<'a> Attached<'a> {
+    pub(super) fn new(buffer: Vec<u8>, bytes: &'a AtomicU64) -> Self {
+        bytes.fetch_add(buffer.capacity() as u64, Relaxed);
+        Self { buffer, bytes }
+    }
+
+    pub(super) fn as_ptr(&self) -> *const u8 {
+        self.buffer.as_ptr()
+    }
+
+    pub(super) fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.buffer.as_mut_ptr()
+    }
+
+    pub(super) fn into_buffer(mut self) -> Vec<u8> {
+        self.bytes.fetch_sub(self.buffer.capacity() as u64, Relaxed);
+        std::mem::take(&mut self.buffer)
+    }
+}
+
+impl Drop for Attached<'_> {
+    fn drop(&mut self) {
+        if self.buffer.capacity() != 0 {
+            self.bytes.fetch_sub(self.buffer.capacity() as u64, Relaxed);
+        }
+    }
+}
+
 /// Returned CPU snapshots, sorted largest first, with owned capacity counted.
 pub(super) struct Pool {
     buffers: Vec<Vec<u8>>,
@@ -58,8 +94,26 @@ impl Pool {
 
 #[cfg(test)]
 mod tests {
-    use super::Pool;
+    use super::{Attached, Pool};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[test]
+    fn attached_snapshot_capacity_follows_checkout_return_and_drop() {
+        let bytes = AtomicU64::new(0);
+        let mut pool = Pool::new();
+        pool.give(Vec::with_capacity(64), 256, 8);
+        let first = Attached::new(pool.take(32).unwrap(), &bytes);
+        let second = Attached::new(Vec::with_capacity(128), &bytes);
+        assert_eq!(pool.usage(), (0, 0));
+        assert_eq!(bytes.load(Relaxed), 192);
+        assert!(pool.give(first.into_buffer(), 256, 8).is_empty());
+        assert_eq!(pool.usage(), (1, 64));
+        assert_eq!(bytes.load(Relaxed), 128);
+        drop(second);
+        assert_eq!(bytes.load(Relaxed), 0);
+        assert_eq!(pool.usage(), (1, 64));
+    }
 
     #[test]
     fn oversized_snapshot_never_bypasses_byte_limit() {

@@ -253,6 +253,7 @@ pub(crate) fn refresh() {
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
+            let [idle_snapshots, attached_snapshots] = crate::shadow::snapshot_bytes();
             tracing::warn!(
                 pid = std::process::id(),
                 frame = crate::frame::current(),
@@ -261,7 +262,8 @@ pub(crate) fn refresh() {
                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
-                idle_snapshots_mib = crate::shadow::idle_snapshot_bytes() >> 20,
+                idle_snapshots_mib = idle_snapshots >> 20,
+                attached_snapshots_mib = attached_snapshots >> 20,
                 idle_list_uploads_mib = crate::host::idle_list_upload_bytes() >> 20,
                 game_filled_gpu_texture_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
                 "host memory pressure: limiting texture prefetch and idle upload storage"

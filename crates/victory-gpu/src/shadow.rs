@@ -66,7 +66,7 @@ pub(crate) struct Shadow {
     /// shaders write (`pending`), each at its offset in the copy: what the
     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
     /// are set (and read).
-    before: Mutex<Option<Vec<u8>>>,
+    before: Mutex<Option<snapshots::Attached<'static>>>,
     /// Held shared while pieces of the copy are landed (`crate::land`), each
     /// its own bytes of it on several threads, and alone while title bytes
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
@@ -1651,12 +1651,17 @@ mod snapshots;
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<snapshots::Pool> = Mutex::new(snapshots::Pool::new());
+static ATTACHED_SNAPSHOT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size. Allocation happens outside the pool lock.
-fn pooled(n: usize) -> Vec<u8> {
-    let reuse = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(n);
-    reuse.unwrap_or_else(|| Vec::with_capacity(n))
+fn pooled(n: usize) -> snapshots::Attached<'static> {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(buffer) = pool.take(n) {
+        return snapshots::Attached::new(buffer, &ATTACHED_SNAPSHOT_BYTES);
+    }
+    drop(pool);
+    snapshots::Attached::new(Vec::with_capacity(n), &ATTACHED_SNAPSHOT_BYTES)
 }
 
 /// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`; `8`: as
@@ -1684,14 +1689,17 @@ fn snapshot_pool_limit() -> usize {
 }
 
 /// Returns a snapshot buffer for reuse. Deallocation can take milliseconds.
-fn give_back(v: Vec<u8>) {
-    let gone = POOL.lock().unwrap_or_else(|e| e.into_inner())
-        .give(v, snapshot_pool_limit(), snapshots_kept());
+fn give_back(snapshot: snapshots::Attached<'static>) {
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.give(snapshot.into_buffer(), snapshot_pool_limit(), snapshots_kept())
+    };
     drop(gone);
 }
 
-pub(crate) fn idle_snapshot_bytes() -> u64 {
-    POOL.lock().unwrap_or_else(|e| e.into_inner()).usage().1
+pub(crate) fn snapshot_bytes() -> [u64; 2] {
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    [pool.usage().1, ATTACHED_SNAPSHOT_BYTES.load(Ordering::Relaxed)]
 }
 
 fn trim_snapshot_pool(mut pool: std::sync::MutexGuard<'_, snapshots::Pool>, limit: usize, count: usize) -> u64 {
@@ -5575,7 +5583,7 @@ impl Shadow {
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.
-        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
+        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(snapshots::Attached::as_mut_ptr) else {
             return 0;
         };
         // SAFETY: inside the copy's mapping (checked above), which only the

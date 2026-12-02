@@ -183,6 +183,7 @@ struct Memory {
     peak_pools: [Option<u64>; 6],
     peak_tile_heap: Option<u64>,
     peak_mapped_tiles: Option<u64>,
+    peak_attached_snapshots: Option<u64>,
 }
 
 #[derive(Default)]
@@ -233,6 +234,7 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
     let shared_budget = csv.column("dxgi_shared_budget_bytes").ok();
     let tile_heap = csv.column("tile_heap_bytes").ok();
     let mapped_tiles = csv.column("mapped_tile_bytes").ok();
+    let attached_snapshots = csv.column("attached_snapshot_bytes").ok();
     let pools = [
         "texture_staging_bytes",
         "idle_snapshots_bytes",
@@ -295,6 +297,10 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
         out.peak_shared = max(out.peak_shared, shared_used);
         out.peak_tile_heap = max(out.peak_tile_heap, tile_heap.map(bytes).transpose()?.flatten());
         out.peak_mapped_tiles = max(out.peak_mapped_tiles, mapped_tiles.map(bytes).transpose()?.flatten());
+        out.peak_attached_snapshots = max(
+            out.peak_attached_snapshots,
+            attached_snapshots.map(bytes).transpose()?.flatten(),
+        );
         for (peak, column) in out.peak_pools.iter_mut().zip(pools) {
             if let Some(column) = column {
                 *peak = max(*peak, bytes(column)?);
@@ -709,6 +715,11 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         mib(b, |m| m.peak_pools[1]),
     );
     row(
+        "Peak attached CPU snapshots (MiB)",
+        mib(a, |m| m.peak_attached_snapshots),
+        mib(b, |m| m.peak_attached_snapshots),
+    );
+    row(
         "Peak idle list uploads (MiB)",
         mib(a, |m| m.peak_pools[2]),
         mib(b, |m| m.peak_pools[2]),
@@ -1002,6 +1013,31 @@ mod tests {
         let empty = parse_memory(capture, 1000.0, 1000.0).unwrap();
         assert_eq!(empty.peak_tile_heap, Some(0));
         assert_eq!(empty.peak_mapped_tiles, Some(0));
+    }
+
+    #[test]
+    fn attached_snapshot_peak_is_independent_of_idle_and_optional() {
+        let legacy = concat!(
+            "elapsed_ms,physical_available_bytes,commit_available_bytes,process_private_commit_bytes,dxgi_local_used_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,pressure,critical,idle_snapshots_bytes\n",
+            "1000,,,,,,,0,0,64\n",
+        );
+        let current = concat!(
+            "elapsed_ms,physical_available_bytes,commit_available_bytes,process_private_commit_bytes,dxgi_local_used_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,pressure,critical,idle_snapshots_bytes,attached_snapshot_bytes\n",
+            "0,,,,,,,0,0,900,999\n",
+            "1000,,,,,,,0,0,64,0\n",
+            "1500,,,,,,,0,0,32,128\n",
+            "2000,,,,,,,0,0,96,\n",
+        );
+        let old = parse_memory(legacy, 1000.0, 2000.0).unwrap();
+        assert_eq!(old.peak_pools[1], Some(64));
+        assert_eq!(old.peak_attached_snapshots, None);
+        let new = parse_memory(current, 1000.0, 2000.0).unwrap();
+        assert_eq!(new.peak_pools[1], Some(96));
+        assert_eq!(new.peak_attached_snapshots, Some(128));
+        assert_eq!(
+            parse_memory(current, 1000.0, 1000.0).unwrap().peak_attached_snapshots,
+            Some(0)
+        );
     }
 
     #[test]

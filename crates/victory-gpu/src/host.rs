@@ -1157,13 +1157,15 @@ fn private_bytes() -> u64 {
 
 fn sample_frame_memory() -> frame_log::MemorySample {
     let groups = host_made().map_or([None; 2], Host::video_memory_groups);
+    let [idle_snapshots, attached_snapshots] = crate::shadow::snapshot_bytes();
     frame_log::MemorySample {
         ram_and_commit: crate::residency::available_memory(),
         process_memory: process_memory(),
         system_commit: system_commit(),
         video_memory: video_memory_columns(groups, vram_budget_cap()),
         staging: crate::texture::live_staging_bytes(),
-        snapshots: crate::shadow::idle_snapshot_bytes(),
+        idle_snapshots,
+        attached_snapshots,
         list_uploads: idle_list_upload_bytes(),
         scratch: ALIVE[4].load(Ordering::Relaxed),
         ahead_bytes: crate::ahead::idle_bytes(),
