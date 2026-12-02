@@ -2,6 +2,12 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.11
+
+- Reuse texture and upload blocks as they leave quarantine before trimming idle capacity (`e40a60`).
+- Remove temporary sorting and redundant free-range searches from texture placement (`b4e6bf`, `32f4bf`).
+- Report local texture pool backing, quarantined bytes, and contiguous free space in memory captures (`706f29`).
+
 ## v0.1.0-preview.10
 
 - Keep the DXGI budget interface when the selected adapter matches the device and a later enumeration fails (`1f44e6`).
