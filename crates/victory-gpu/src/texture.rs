@@ -429,6 +429,10 @@ fn fill_unlocked() -> bool {
 /// got less than was mapped (their slots are looked at again).
 pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Capture totals survive the periodic reset of the text log counters.
+pub(crate) static REFRESH_DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static REFRESH_SHORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Since the last frame-rate line, exact refreshes (for a bake) that found
 /// the runtime remapping title memory ([`exact_unlocked`]): read whole
 /// through the kernel without waiting, and those that had to wait (a page
@@ -1810,6 +1814,7 @@ impl Staging {
             self.fill(last, size)
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
+            REFRESH_DEFERRED.fetch_add(1, Relaxed);
             last.asked = 0;
             0
         }
@@ -1873,6 +1878,7 @@ impl Staging {
         UNLOCKED[2].fetch_add(1, Relaxed);
         if got < there.max(self.expected.load(Relaxed)) {
             UNLOCKED[3].fetch_add(1, Relaxed);
+            REFRESH_SHORT.fetch_add(1, Relaxed);
             last.asked = 0;
             crate::descriptor::host::read_short(start);
         } else {

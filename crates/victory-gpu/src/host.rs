@@ -1188,6 +1188,8 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
         oom_idle_pool_bytes: OOM_IDLE_POOL_BYTES.load(Ordering::Relaxed),
         sweep_copy_pool_bytes: SWEEP_COPY_POOL_BYTES.load(Ordering::Relaxed),
         oom_copy_pool_bytes: OOM_COPY_POOL_BYTES.load(Ordering::Relaxed),
+        texture_refresh_deferred: crate::texture::REFRESH_DEFERRED.load(Ordering::Relaxed),
+        texture_refresh_short: crate::texture::REFRESH_SHORT.load(Ordering::Relaxed),
     }
 }
 
