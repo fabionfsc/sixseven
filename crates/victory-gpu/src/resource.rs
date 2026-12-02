@@ -1265,6 +1265,8 @@ pub(crate) struct HostTexture {
     /// Whether its contents come from title memory ([`fills`]): counted in
     /// [`KINDS`] while it lives.
     filled: bool,
+    /// Allocated through the explicit L0 fallback path.
+    in_pc: bool,
     /// Made without memory of its own (`crate::tiles`): the tiles its
     /// levels have been given. Its `bytes` are 0: what it holds of the card
     /// is counted there.
@@ -1845,6 +1847,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
         host.filled = fills(&r.desc);
+        host.in_pc = in_pc;
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
@@ -2443,7 +2446,9 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>) {
             crate::host::retire(made);
         }
     }
-    let memory = crate::host::host().and_then(|h| h.video_memory());
+    let host = crate::host::host();
+    let memory = host.and_then(crate::host::Host::video_memory);
+    let memory_is_uma = host.and_then(|host| host.memory_is_uma);
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
@@ -2516,7 +2521,8 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>) {
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                texture_matches_sweep_target(most != u64::MAX, memory_is_uma, host.in_pc)
+                    && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -2563,6 +2569,22 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>) {
             )
         });
     }
+}
+
+/// An explicit L0 copy spends the non-local budget on a discrete adapter.
+#[cfg(any(windows, test))]
+fn texture_matches_sweep_target(local_target: bool, memory_is_uma: Option<bool>, in_pc: bool) -> bool {
+    !local_target || memory_is_uma != Some(false) || !in_pc
+}
+
+#[cfg(test)]
+#[test]
+fn local_texture_sweep_does_not_spend_its_target_on_discrete_l0_copies() {
+    assert!(texture_matches_sweep_target(true, Some(false), false));
+    assert!(!texture_matches_sweep_target(true, Some(false), true));
+    assert!(texture_matches_sweep_target(true, Some(true), true));
+    assert!(texture_matches_sweep_target(true, None, true));
+    assert!(texture_matches_sweep_target(false, Some(false), true));
 }
 
 /// Host copies made in the PC's memory while the card had no room
@@ -2859,6 +2881,7 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
             filled: false,
+            in_pc: false,
             tiled: None,
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
@@ -2884,6 +2907,7 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
             filled: false,
+            in_pc: false,
             tiled: Some(tiled),
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,

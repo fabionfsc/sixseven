@@ -58,6 +58,8 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Whether node 0 has unified memory, when the D3D12 query succeeds.
+    pub(crate) memory_is_uma: Option<bool>,
     /// Whether that adapter is a software one (WARP or the basic render
     /// driver), which may advertise a feature it does not enforce.
     pub(crate) software: bool,
@@ -1540,7 +1542,16 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-        tracing::info!(software, "host D3D12 device ready");
+        let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        let memory_is_uma = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&raw mut architecture).cast(),
+                size_of_val(&architecture) as u32,
+            )
+            .ok()
+            .map(|()| architecture.UMA.as_bool());
+        tracing::info!(software, ?memory_is_uma, "host D3D12 device ready");
         Ok(Host {
             device,
             queue,
@@ -1556,6 +1567,7 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            memory_is_uma,
             software,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
