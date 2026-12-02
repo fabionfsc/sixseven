@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Reflection;
 using System.Threading;
@@ -31,6 +32,7 @@ namespace SixSeven
                 PathArgument(@"\\server\game files\");
             ManagedCommitWarning();
             AdapterSettings();
+            RecommendedSettings();
             Console.WriteLine("Launcher tests passed.");
         }
 
@@ -57,6 +59,29 @@ namespace SixSeven
                     "An empty explicit adapter must restore automatic selection.");
             }
             finally { Environment.SetEnvironmentVariable("VICTORY_ADAPTER", previous); }
+        }
+
+        static void RecommendedSettings()
+        {
+            var store = new Store();
+            store.Set("resolution", "4k");
+            var notes = new List<string>();
+            string found;
+            var integrated = new Card { Name = "Integrated Graphics", VendorId = 0x1002 };
+            var picks = Recommended.For(store, integrated, 3840, 2160, 60, 32, 12, out found, notes);
+            Check(found.Contains("Integrated Graphics, 0 GB dedicated"), "Zero dedicated VRAM must still show the detected adapter.");
+            Check(picks.Find(p => p.Key == "resolution").Value == "1080", "An adapter without dedicated VRAM must receive the lighter profile.");
+            Check(picks.Find(p => p.Key == "fps").Value == "title", "Recommendations must preserve the default frame-rate target.");
+            Check(picks.Find(p => p.Key == "vram").Value == "auto", "Recommendations must use the Windows memory budget.");
+
+            picks = Recommended.For(store, new Card(), 3840, 2160, 60, 32, 12, out found, notes);
+            Check(found.Contains("Graphics card: not found"), "An unknown adapter must be identified as such.");
+            Check(picks.Find(p => p.Key == "resolution").Value == "4k", "An unknown adapter must preserve the existing resolution.");
+
+            var ampere = new Card { Name = "NVIDIA GeForce RTX 3070", VendorId = 0x10de, Gb = 8 };
+            picks = Recommended.For(store, ampere, 3840, 2160, 60, 32, 12, out found, notes);
+            Check(found.Contains("NVIDIA GeForce RTX 3070, 8 GB dedicated"), "Recommendations must identify the discrete adapter and its memory.");
+            Check(picks.Find(p => p.Key == "resolution").Value == "1080", "The 8 GB profile must retain its existing resolution recommendation.");
         }
 
         static void BeforeStart()

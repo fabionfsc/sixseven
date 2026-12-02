@@ -337,6 +337,8 @@ namespace SixSeven
         public string Name = "";
         public double Gb;
         public uint VendorId;
+        public bool Detected { get { return Name.Length > 0; } }
+        public string Description { get { return Detected ? string.Format("{0}, {1:0.#} GB dedicated", Name, Gb) : "not found"; } }
         public bool Nvidia { get { return VendorId == 0x10de || VendorId == 0 && Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0; } }
         public bool Rtx50 { get { return Nvidia && Regex.IsMatch(Name, @"RTX\s*50\d\d"); } }
         public bool Amd { get { return VendorId == 0x1002 || VendorId == 0x1022 || VendorId == 0 &&
@@ -431,12 +433,11 @@ namespace SixSeven
     {
         public static Opt[] Options(Card card)
         {
-            string cardText = card.Name.Length == 0 ? "not found" : card.Gb > 0 ? string.Format("{0}, {1:0.#} GB dedicated", card.Name, card.Gb) : card.Name;
             return new Opt[] {
                 new Opt("resolution", "Resolution", false, "1440",
                     new string[] { "1080", "1440", "4k" },
-                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (tested)", "4K: Series X profile" },
-                    "The console profile the title is told it runs on, and its output size. Series S: the title's own low-resolution scene (1080p output), the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. 4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
+                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile", "4K: Series X profile" },
+                    "Sets the console profile and output size. The 1080p option uses less graphics memory. In the 4K profile, the default internal resolution is 1440p and DLSS can change it."),
                 new Opt("dlss", "DLSS", false, "balanced",
                     new string[] { "off", "dlaa", "quality", "balanced", "performance" },
                     new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
@@ -456,8 +457,8 @@ namespace SixSeven
                     "How the game's window is shown (the game sets it when it starts). Exclusive fullscreen is not available."),
                 new Opt("vram", "VRAM limit", false, "auto",
                     new string[] { "auto", "6", "8", "10", "12", "16", "20", "24" },
-                    new string[] { "Auto (what Windows gives; card: " + cardText + ")", "6 GB", "8 GB", "10 GB", "12 GB", "16 GB", "20 GB", "24 GB" },
-                    "The most of the card's memory the layer plans with. Auto: the budget Windows reports. A lower limit leaves memory to other programs and keeps a small card from overflowing into the PC's memory (which is slow). The tested setup uses 11.6 GB at 1440p; under 12 GB choose the Series S profile."),
+                    new string[] { "Auto (Windows budget; " + card.Description + ")", "6 GB", "8 GB", "10 GB", "12 GB", "16 GB", "20 GB", "24 GB" },
+                    "Auto follows the budget reported by Windows. A lower limit leaves more headroom for other programs."),
                 new Opt("textures", "Texture loading", false, "auto",
                     new string[] { "auto", "sharp", "ondemand" },
                     new string[] { "Auto (all detail)", "All detail loaded (sharp)", "Detail on demand (less VRAM, blurry or missing textures)" },
@@ -470,10 +471,10 @@ namespace SixSeven
                     new string[] { "0.6", "0.8", "1.0", "1.3", "1.6" },
                     new string[] { "Darker (0.6)", "As tested (0.8)", "Brighter (1.0)", "Bright (1.3)", "Brightest (1.6)" },
                     "Ray tracing is off: an estimate stands in for the light that reaches rooms and shadows indirectly. This is the share of that estimate that is used; a higher value lifts dark rooms and shadows."),
-                new Opt("fps", "Frame rate", false, "title",
+                new Opt("fps", "Frame rate target", false, "title",
                     new string[] { "title", "40", "60" },
-                    new string[] { "30 fps (the title's own)", "40 fps (experimental)", "60 fps (up to 60; uneven in busy scenes)" },
-                    "The rate the title is told to run at (its own setting is 30; its frame time, its limiter and its simulation step follow, so the game is not faster, only smoother). The layer needs about 26 ms a frame in gameplay on the tested PC, so 40 is near what it reaches and 60 is not reached yet; frames then come as fast as they are made. Frame Generation doubles what is shown. Experimental: with 60 fps and DLSS two runs stopped where the world first loads (\"Failed to allocate upload buffer\", issue #9); at 30 fps one PC did too, with its memory for programs (RAM and page file) nearly used up."),
+                    new string[] { "30 fps (title default)", "40 fps (experimental)", "60 fps (experimental)" },
+                    "Actual rendered FPS varies by scene and hardware. Frame Generation adds interpolated frames to the output."),
                 new Opt("profile", "Profile", false, "1",
                     new string[] { "1", "2", "3", "4" },
                     new string[] { "Profile 1 (the saves so far)", "Profile 2", "Profile 3", "Profile 4" },
@@ -727,10 +728,7 @@ namespace SixSeven
         }
     }
 
-    // The "Recommended settings" button: looks at the graphics card (model, memory), the monitor (pixels, refresh
-    // rate), the RAM, the processor's threads and Windows' GPU scheduling, and picks the lists' values for the
-    // highest frame rate that keeps the picture. Measured on one PC only (RTX 4070 SUPER 12 GB, 1440p, 32 GB,
-    // 16 threads): what is chosen for other hardware follows the rules below, not tests, and the window says so.
+    // Starting settings based on the detected adapter, memory and display.
     static class Recommended
     {
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -769,39 +767,27 @@ namespace SixSeven
             return m.Success ? int.Parse(m.Groups[1].Value) : 0;
         }
 
-        // Windows' hardware-accelerated GPU scheduling, which DLSS Frame Generation needs: 1 on, 0 off, -1 not known.
-        static int GpuScheduling()
-        {
-            try
-            {
-                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\GraphicsDrivers"))
-                {
-                    object v = k == null ? null : k.GetValue("HwSchMode");
-                    if (v == null) return -1;
-                    return Convert.ToInt32(v) == 2 ? 1 : 0;
-                }
-            }
-            catch (Exception) { return -1; }
-        }
-
         // What was found, the values to set (list key, value) in the lists' order, and what the user should know.
         public static List<KeyValuePair<string, string>> For(Store store, Card card, out string found, List<string> notes)
         {
             int width, height, hz;
             Monitor(out width, out height, out hz);
-            double ram = MemoryCheck.RamGb();
-            int threads = Environment.ProcessorCount;
+            return For(store, card, width, height, hz, MemoryCheck.RamGb(), Environment.ProcessorCount, out found, notes);
+        }
+
+        internal static List<KeyValuePair<string, string>> For(Store store, Card card, int width, int height, int hz,
+            double ram, int threads, out string found, List<string> notes)
+        {
             found = string.Format("Graphics card: {0}\nMonitor: {1}\nRAM: {2}\nProcessor: {3} threads",
-                card.Gb > 0 ? string.Format("{0}, {1:0.#} GB", card.Name, card.Gb) : "not found",
+                card.Description,
                 width > 0 ? string.Format("{0} x {1}{2}", width, height, hz > 1 ? ", " + hz + " Hz" : "") : "not found",
                 // (Windows reports a little less than is installed: 31.2 of 32 GB.)
                 ram > 0 ? string.Format("{0:0} GB", Math.Ceiling(ram)) : "not found",
                 threads);
             List<KeyValuePair<string, string>> picks = new List<KeyValuePair<string, string>>();
-            // The console profile and the output: by the card's memory, then by the monitor (v0.8.2 tiers; measured on a
-            // 12 GB card only, the others follow from memory use: the Series X profile takes about 11.6 GB at 1440p).
+            // Choose a starting profile from the memory capacity and display.
             string res = store.Get("resolution", "1440");
-            if (card.Gb <= 0) notes.Add("No graphics card was found: the resolution is left as it is.");
+            if (!card.Detected) notes.Add("Resolution stays at its current setting because the graphics adapter could not be identified.");
             else if (card.Amd && ram > 0 && ram < 17)
             {
                 res = "1080";
@@ -810,12 +796,12 @@ namespace SixSeven
             else if (card.Gb < 10)
             {
                 res = "1080";
-                notes.Add(string.Format("{0:0} GB of card memory: the Series S profile (1080p inside), the lightest on memory. Close other programs that use the graphics card.", card.Gb));
+                notes.Add("The 1080p Series S profile reduces graphics memory demand.");
             }
             else if (card.Gb >= 15.5 && height >= 2160)
             {
                 res = "4k";
-                notes.Add("4K monitor and 16 GB or more of card memory: 4K output. Not tested on the development PC, which has a 1440p monitor.");
+                notes.Add("4K output matches the monitor.");
             }
             else
             {
@@ -824,10 +810,8 @@ namespace SixSeven
                 else if (height >= 2160) notes.Add("4K monitor, but under 16 GB of card memory: 1440p, scaled to the monitor.");
             }
             picks.Add(new KeyValuePair<string, string>("resolution", res));
-            // DLSS: the scene's size. The processor is the limit on the tested PC, so the sharper modes cost little.
             bool usable = Settings.DlssUsable(store, card);
             int series = RtxSeries(card);
-            bool generate = false;
             if (usable)
             {
                 // Under 10 GB: Performance (memory); 10 to 19 GB: Balanced (4K: Performance); 20 GB and more: Quality (4K: Balanced).
@@ -835,33 +819,17 @@ namespace SixSeven
                     : card.Gb >= 19.5 ? (res == "4k" ? "balanced" : "quality")
                     : res == "4k" ? "performance" : "balanced";
                 picks.Add(new KeyValuePair<string, string>("dlss", mode));
-                // Frame Generation: left off. On the tested PC (2026-11-29) it held the title at 14 fps (the present
-                // call blocked about 67 ms a frame), cost 1.4 GB of card memory and smeared the interface when
-                // the picture without it was missing.
-                if (series >= 40)
-                    notes.Add("Frame Generation is left off: on the tested PC it dropped the game to 14 fps and smeared the interface. It can still be turned on by hand.");
-                picks.Add(new KeyValuePair<string, string>("framegen", generate ? "1" : "0"));
+                picks.Add(new KeyValuePair<string, string>("framegen", "0"));
             }
             else if (card.Nvidia && series >= 20 && Settings.StreamlineDir(store).Length == 0)
                 notes.Add("DLSS is not set up: choose the Streamline folder above, then press this button again.");
-            // 60: the title's limit lifted. On the tested PC (2026-11-30, 300 s from the bench save) gameplay went from
-            // 30.0 to 38.8 fps median (never under 33.5 there), busy scenes from 30.0 to 31.7, the picture the same.
-            // The two stops with 60 (issue #9) were PCs short of memory for programs: 60 only with 30 GB of RAM or
-            // more and 12 processor threads or more.
-            // v0.8.2 (user's choice, 2026-11-30): a steady 30 is recommended for everyone; 60 raises light scenes
-            // only and makes the rate swing between them and busy ones.
             picks.Add(new KeyValuePair<string, string>("fps", "title"));
-            if (ram >= 30 && threads >= 12) notes.Add("Frame rate 30, steady. 60 can be chosen by hand: more frames in light scenes (about 39 fps tested), busy city scenes stay near 20-30, so the rate swings.");
-            else notes.Add("Frame rate 30, steady (60 also needs 30 GB of RAM and 12 processor threads or more).");
             picks.Add(new KeyValuePair<string, string>("vram", "auto"));
             picks.Add(new KeyValuePair<string, string>("textures", "auto"));
             picks.Add(new KeyValuePair<string, string>("ambient", "0.8"));
             // v0.8.2 fixed the water's dark blocks: its lighting is on again for everyone.
             picks.Add(new KeyValuePair<string, string>("water", "light"));
-            if (card.Amd) notes.Add("AMD card: no DLSS; the game's own FidelityFX upscaling is used. AMD FSR 3 frame generation can be turned on by hand (smoother, some artefacts in rain and on edges).");
-            if (generate) notes.Add("Frame rate 30 with Frame Generation: 60 frames a second are shown.");
-            if (ram > 0 && ram < 30) notes.Add(string.Format("{0:0} GB of RAM: the tested PC has 32 GB, and the game uses about 48 GB of memory in all. The page file must cover the rest (Play warns when it cannot).", ram));
-            if (threads < 12) notes.Add(string.Format("{0} processor threads (tested: 16): the processor is the limit in busy scenes, expect under 30 fps there.", threads));
+            if (card.Amd) notes.Add("The title uses its own FidelityFX upscaling on AMD.");
             return picks;
         }
 
@@ -891,7 +859,6 @@ namespace SixSeven
                 text.Append("\nNotes\n");
                 foreach (string note in notes) text.Append("- ").Append(note).Append("\n");
             }
-            text.Append("\nMeasured on one PC (RTX 4070 SUPER 12 GB, 1440p). For other hardware these are rules, not test results.");
             if (changes == 0)
             {
                 if (quiet) return false;
@@ -1598,7 +1565,7 @@ namespace SixSeven
             cacheBox = PathRow("Cache folder", x, y, w, PickCache);
             y += 42;
             card = Card.Detect(store);
-            if (!store.Has("resolution") && card.Gb > 0 && card.Gb < 11) store.Set("resolution", "1080");
+            if (!store.Has("resolution") && card.Detected && card.Gb < 11) store.Set("resolution", "1080");
             if (!store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
             panel = new OptionsPanel(store, card, false, w);
             panel.Location = new Point(x, y);
