@@ -776,13 +776,17 @@ thread_local! {
     pub(crate) static PICKING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+pub(crate) fn speculative_staging() -> bool {
+    PICKING.get().is_some() && !BAKING.get()
+}
+
 /// Allocate backing memory for staging. Required draws and bakes need their
 /// upload immediately; the speculative queue can retry later.
 pub(crate) fn allocate_staging(
     host: &crate::host::Host,
     bytes: u64,
 ) -> Option<(ID3D12Resource, *mut u8)> {
-    if PICKING.get().is_some() && !BAKING.get() {
+    if speculative_staging() {
         crate::residency::with_host_growth_budget(bytes, || {
             let fits = crate::residency::staging_fits_segment_budget(host.shared_video_memory(), bytes, || host.local_video_memory());
             if !fits {
