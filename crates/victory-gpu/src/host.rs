@@ -661,9 +661,12 @@ fn bury_lag() -> u64 {
     })
 }
 
-fn take_retired<T>(retired: &mut BTreeMap<u64, Vec<T>>, finished: u64) -> Vec<T> {
+fn take_retired<T>(retired: &mut BTreeMap<u64, Vec<T>>, finished: u64, lag: u64) -> Vec<T> {
+    let Some(eligible) = finished.checked_sub(lag) else {
+        return Vec::new();
+    };
     let mut ready = Vec::new();
-    while retired.first_key_value().is_some_and(|(&at, _)| at <= finished) {
+    while retired.first_key_value().is_some_and(|(&at, _)| at <= eligible) {
         let (_, mut batch) = retired.pop_first().expect("there is a completed batch");
         if ready.is_empty() {
             ready = batch;
@@ -680,18 +683,28 @@ fn unfinished_retirement_does_not_block_earlier_submissions() {
     for (at, object) in [(10, 'a'), (4, 'b'), (7, 'c'), (4, 'd')] {
         retired.entry(at).or_default().push(object);
     }
-    assert!(take_retired(&mut retired, 3).is_empty());
-    assert_eq!(take_retired(&mut retired, 7), ['b', 'd', 'c']);
-    assert_eq!(take_retired(&mut retired, 10), ['a']);
+    assert!(take_retired(&mut retired, 3, 0).is_empty());
+    assert_eq!(take_retired(&mut retired, 7, 0), ['b', 'd', 'c']);
+    assert_eq!(take_retired(&mut retired, 10, 0), ['a']);
+    assert!(retired.is_empty());
+}
+
+#[test]
+fn retirement_before_the_first_submission_waits_for_the_full_lag() {
+    let mut retired = BTreeMap::from([(0, vec!['a']), (1, vec!['b'])]);
+    assert!(take_retired(&mut retired, 1, 16).is_empty());
+    assert!(take_retired(&mut retired, 15, 16).is_empty());
+    assert_eq!(take_retired(&mut retired, 16, 16), ['a']);
+    assert_eq!(take_retired(&mut retired, 17, 16), ['b']);
     assert!(retired.is_empty());
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]).
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
+    let lag = bury_lag();
     let done = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        take_retired(&mut retired, finished)
+        take_retired(&mut retired, finished, lag)
     };
     if done.is_empty() {
         return;
