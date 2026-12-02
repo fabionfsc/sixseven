@@ -556,43 +556,99 @@ pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Relaxed), LET_GO[1].load(Relaxed)]
 }
 
-/// Lets go of the staging buffers no list recorded a use of for `IDLE_MS`
-/// and `IDLE_FRAMES` frames and no list holds: a staging buffer is system memory the size of its
+const IDLE_STAGING_FRAMES: u64 = 4;
+
+fn drain_idle_staging<T>(
+    map: &mut HashMap<usize, Arc<T>>,
+    eligible: impl Fn(&T) -> bool,
+) -> Vec<Arc<T>> {
+    let mut gone = Vec::new();
+    if map.is_empty() {
+        return gone;
+    }
+    // Command lists retain their staging state until reset.
+    let mut idle = map.extract_if(|_, staging| Arc::strong_count(staging) == 1 && eligible(staging));
+    while gone.try_reserve(1).is_ok() {
+        let Some((_, staging)) = idle.next() else { break };
+        gone.push(staging);
+    }
+    gone
+}
+
+fn drop_idle_staging(gone: Vec<Arc<Staging>>) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if gone.is_empty() {
+        return 0;
+    }
+    let count = gone.len() as u64;
+    // A pooled piece returns to its quarantine. Its backing has not been freed.
+    let (bytes, dedicated) = gone.iter().fold((0, 0), |(bytes, dedicated), staging| {
+        let released = if staging._piece.is_none() { staging.bytes } else { 0 };
+        (bytes + staging.bytes, dedicated + released)
+    });
+    drop(gone);
+    LET_GO[0].fetch_add(count, Relaxed);
+    LET_GO[1].fetch_add(bytes, Relaxed);
+    crate::host::trail(|| format!("released {count} idle staging buffers ({} KiB)", bytes >> 10));
+    dedicated
+}
+
+fn staging_idle(staging: &Staging, idle_ms: u64) -> bool {
+    crate::host::long_ago(
+        staging.used.load(std::sync::atomic::Ordering::Relaxed),
+        idle_ms,
+        IDLE_STAGING_FRAMES,
+    )
+}
+
+/// Release old, dedicated staging buffers before an allocation retry. The caller
+/// may already hold the staging table, so skip it if the lock is unavailable.
+pub(crate) fn reclaim_idle_staging() -> u64 {
+    let Ok(mut table) = STAGING.try_lock() else { return 0 };
+    let Some(map) = table.as_mut() else { return 0 };
+    let gone = drain_idle_staging(map, |s| {
+        s._piece.is_none() && staging_idle(s, crate::residency::HOST_CACHE_PRESSURE_IDLE_MS)
+    });
+    drop(table);
+    drop_idle_staging(gone)
+}
+
+#[test]
+fn staging_drain_keeps_referenced_and_ineligible_entries() {
+    let in_use = Arc::new(true);
+    let mut staging = HashMap::from([
+        (0, Arc::new(true)),
+        (1, Arc::clone(&in_use)),
+        (2, Arc::new(false)),
+    ]);
+    let gone = drain_idle_staging(&mut staging, |&eligible| eligible);
+    assert_eq!(gone.len(), 1);
+    assert!(!staging.contains_key(&0));
+    assert!(Arc::ptr_eq(&staging[&1], &in_use));
+    assert!(!*staging[&2]);
+}
+
+#[test]
+fn allocation_reclaim_skips_a_locked_staging_table() {
+    let _table = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(reclaim_idle_staging(), 0);
+}
+
+/// Lets go of the staging buffers no list used for the chosen timeout and
+/// `IDLE_STAGING_FRAMES` frames and no list holds. A staging buffer is system memory the size of its
 /// texture, kept so that an unchanged texture is not uploaded again, and
 /// those of textures no longer sampled were kept for the run (2,246 of
 /// them, 2.1 GB, at the end of run 24). The next list that samples such a
 /// texture makes a staging buffer anew, detiles and uploads once more.
 /// Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle(host_cache_idle_ms: Option<u64>) {
-    use std::sync::atomic::Ordering::Relaxed;
-    const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
-        return;
-    };
-    if map.is_empty() {
-        return;
-    }
     let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom())
         .min(host_cache_idle_ms.unwrap_or(u64::MAX));
-    // A list that recorded an upload or a check holds the staging until it
-    // is reset: one only the table holds is named by no list, recorded or
-    // running.
-    let (mut went, mut bytes) = (0u64, 0u64);
-    map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
-        if !keep {
-            LET_GO[0].fetch_add(1, Relaxed);
-            LET_GO[1].fetch_add(s.bytes, Relaxed);
-            went += 1;
-            bytes += s.bytes;
-        }
-        keep
-    });
-    if went > 0 {
-        crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
-    }
+    let mut table = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = table.as_mut() else { return };
+    let gone = drain_idle_staging(map, |s| staging_idle(s, idle_ms));
+    drop(table);
+    drop_idle_staging(gone);
 }
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
