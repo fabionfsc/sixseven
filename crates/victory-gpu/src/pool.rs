@@ -333,7 +333,8 @@ impl<B: Clone> Pool<B> {
         if len == 0 || len > if ripe.ahead > 0 { block_size } else { block_size / 2 } {
             return None;
         }
-        self.rested(now);
+        let limit = if self.host_memory { &HOST_SPARES } else { &SPARES };
+        let trim = self.update_spares(now, limit.load(Ordering::Relaxed));
         let mut found = None;
         if pack() {
             // The ripe block with the fewest free bytes that has a place.
@@ -361,6 +362,11 @@ impl<B: Clone> Pool<B> {
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        }
+        // An empty block that satisfies this request is live once its range
+        // is reserved. Trim the remaining spares before considering growth.
+        if trim {
+            self.trim_empty();
         }
         // A failed block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
@@ -428,14 +434,14 @@ impl<B: Clone> Pool<B> {
         block.free.give(piece.start, piece.len);
     }
 
-    /// Makes the pieces that rested long enough free, and lets go of empty
-    /// blocks past [`SPARE`].
-    fn rested(&mut self, now: u64) {
-        let limit = if self.host_memory { &HOST_SPARES } else { &SPARES };
-        self.reclaim(now, limit.load(Ordering::Relaxed), false);
+    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> u64 {
+        let trim = self.update_spares(now, limit);
+        if sweep || trim { self.trim_empty() } else { 0 }
     }
 
-    fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> u64 {
+    /// Brings expired pieces back into the free ranges and updates the spare limit.
+    /// Returns whether empty blocks should be checked against that limit.
+    fn update_spares(&mut self, now: u64, limit: usize) -> bool {
         let block_size = self.size();
         let mut any = false;
         while let Some(&(ready, piece)) = self.resting.front()
@@ -448,19 +454,21 @@ impl<B: Clone> Pool<B> {
                 any |= block.free.whole(block_size);
             }
         }
-        // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
         let previous = std::mem::replace(&mut self.spare, most);
+        any || most < previous
+    }
+
+    fn trim_empty(&mut self) -> u64 {
+        let block_size = self.size();
         let mut released = 0;
-        if sweep || any || most < previous {
-            let mut spare = 0;
-            for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(block_size)) {
-                    spare += 1;
-                    if spare > most {
-                        *block = None;
-                        released += block_size;
-                    }
+        let mut spare = 0;
+        for block in &mut self.blocks {
+            if block.as_ref().is_some_and(|b| b.free.whole(block_size)) {
+                spare += 1;
+                if spare > self.spare {
+                    *block = None;
+                    released += block_size;
                 }
             }
         }
@@ -1296,6 +1304,26 @@ mod tests {
     }
 
     #[test]
+    fn allocation_reuses_a_rested_block_before_trimming_empty_spares() {
+        for mut pool in [Pool::new(0, BLOCK), Pool::new(0, BLOCK).in_host_memory()] {
+            let (first, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+            let (second, _, _) = pool.take(BLOCK / 2, 1, 0, || None).unwrap();
+            pool.give(first, 0);
+            pool.give(second, 0);
+            assert!(pool.take(BLOCK / 2, 1, REST - 1, || None).is_none());
+
+            let spare = pool.add(2, 0);
+            let (reused, memory, again) = pool.take(BLOCK / 2, 1, REST, || None).unwrap();
+            assert_eq!((reused, memory, again), (first, 1, true));
+            assert!(pool.blocks[spare].is_none());
+            assert_eq!(pool.blocks(), 1);
+
+            pool.give(reused, REST);
+            assert_eq!(pool.reclaim(2 * REST, 0, true), BLOCK);
+        }
+    }
+
+    #[test]
     fn budget_tick_reclaims_idle_blocks_without_reusing_live_or_resting_pieces() {
         let mut pool = Pool::new(STAGING_KEPT, BLOCK);
         let (held, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
@@ -1366,7 +1394,7 @@ mod tests {
         for p in taken.drain(1..).chain([p, q]) {
             pool.give(p, 20);
         }
-        pool.rested(20 + REST);
+        pool.reclaim(20 + REST, SPARE, false);
         assert_eq!(pool.blocks(), blocks.min(SPARE));
         // Too big for a block, and a block that cannot be made.
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
@@ -1455,7 +1483,7 @@ mod tests {
             assert!(at.is_multiple_of(512));
             std::ptr::write_bytes(data, 0xAB, 4096);
             drop(piece);
-            lock(&STAGING).rested(u64::MAX);
+            lock(&STAGING).reclaim(u64::MAX, HOST_SPARES.load(Ordering::Relaxed), false);
             let (_piece, _, _, data) = staging(host, 4096).unwrap();
             assert!((0..4096).all(|i| *data.add(i) == 0));
             // SAFETY: plain query.
