@@ -938,11 +938,20 @@ pub(crate) fn upload_listed(list: &HostList, copy: &crate::resource::HostTexture
     list.texture_upload_covers(copy.serial, first.max(copy.base))
 }
 
-thread_local! {
-    /// Set by [`upload_from`] when it found or made the texture's staging
-    /// buffer (its upload is recorded or checked at submission): for a
-    /// caller that must know the upload happened.
-    pub(crate) static UPLOAD_STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadResult {
+    Recorded((u64, u64)),
+    Ready,
+    Missing,
+}
+
+impl UploadResult {
+    pub(crate) fn span(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Recorded(span) => Some(span),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -951,14 +960,14 @@ pub(crate) enum StagingCache {
     ReuseOnly,
 }
 
-/// Prepares a texture upload and returns the title-memory span it covers.
+/// Reports recorded uploads, already usable contents, and missing uploads.
 pub(crate) fn upload_from(
     list: &HostList,
     resource: This,
     copy: &Arc<crate::resource::HostTexture>,
     first: u32,
     cache: StagingCache,
-) -> Option<(u64, u64)> {
+) -> UploadResult {
     let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
         .lock()
@@ -968,18 +977,17 @@ pub(crate) fn upload_from(
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
     if host_written {
-        return None;
+        return UploadResult::Ready;
     }
     if list.texture_upload_covers(copy.serial, first.max(copy.base)) {
-        return None;
+        return UploadResult::Ready;
     }
     ahead::listed(&copy.ahead);
-    let staging = staging(resource, copy, first, cache, |_| true)?;
-    let span = Some(staging.title_span());
-    let note = || {
-        list.note_texture_upload(resource as usize, copy.serial, staging.first);
-        UPLOAD_STAGED.set(true);
+    let Some(staging) = staging(resource, copy, first, cache, |_| true) else {
+        return UploadResult::Missing;
     };
+    let recorded = UploadResult::Recorded(staging.title_span());
+    let note = || list.note_texture_upload(resource as usize, copy.serial, staging.first);
     use std::sync::atomic::Ordering::Relaxed;
     let baking = BAKING.get();
     if baking {
@@ -1039,7 +1047,7 @@ pub(crate) fn upload_from(
                     "linear planes the CPU writes: uploads left out as their memory had not changed (VICTORY_PLANE_SAME=0: all made)"
                 );
             }
-            return span;
+            return recorded;
         }
         PLANES[0].fetch_add(1, Relaxed);
         let plane = staging.clone();
@@ -1047,12 +1055,12 @@ pub(crate) fn upload_from(
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
         }) else {
             once!("no upload buffer for a CPU-written movie plane");
-            return None;
+            return UploadResult::Missing;
         };
         record_upload(list, resource, copy, &staging, &source, 0);
         staging.uploaded.store(true, Relaxed);
         note();
-        return span;
+        return recorded;
     }
     note();
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
@@ -1067,7 +1075,7 @@ pub(crate) fn upload_from(
             staging.expected.store(there, Relaxed);
         }
         list.defer_prelude_upload(PreludeUpload { staging, copy: copy.clone() });
-        return span;
+        return recorded;
     }
     // The host texture has the staging buffer's contents: only the check
     // at submission is left, and what it finds changed the next list that
@@ -1079,7 +1087,7 @@ pub(crate) fn upload_from(
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
-        return span;
+        return recorded;
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::TexUploads, 1);
@@ -1116,7 +1124,7 @@ pub(crate) fn upload_from(
     list.defer_texture(staging.clone());
     let copy = copy.clone();
     list.defer_host(move || staging.finish_upload(&copy));
-    span
+    recorded
 }
 
 /// Whether title textures that lists sample are uploaded on each list's

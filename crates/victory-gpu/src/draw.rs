@@ -2660,8 +2660,10 @@ impl State {
                             && (sync.is_some() || !crate::texture::unchanged(resource, first))
                         {
                             let _ = crate::residency::take_staging_deferred();
-                            let _ = readable_with_cache(list, sampled.kind, &view, crate::texture::StagingCache::ReuseOnly);
-                            let failed = crate::residency::take_staging_deferred() || crate::residency::upload_refused();
+                            let upload = readable_with_cache(list, sampled.kind, &view, crate::texture::StagingCache::ReuseOnly);
+                            let failed = crate::residency::take_staging_deferred()
+                                || crate::residency::upload_refused()
+                                || upload == crate::texture::UploadResult::Missing;
                             if failed {
                                 host.restore_pending_list_flip(item);
                                 continue;
@@ -2895,13 +2897,12 @@ impl State {
                 continue;
             }
             let _ = crate::residency::take_staging_deferred();
-            crate::texture::UPLOAD_STAGED.set(false);
-            let _ = readable_with_cache(list, ResourceType::Srv, &view, crate::texture::StagingCache::ReuseOnly);
+            let upload = readable_with_cache(list, ResourceType::Srv, &view, crate::texture::StagingCache::ReuseOnly);
             let why = if crate::residency::take_staging_deferred() {
                 Some("its staging buffer was deferred")
             } else if crate::residency::upload_refused() {
                 Some("uploads are refused for a moment after the host ran out of memory")
-            } else if !crate::texture::UPLOAD_STAGED.get() {
+            } else if upload == crate::texture::UploadResult::Missing {
                 Some("no upload was recorded (no console layout, an XOR mode, or no staging buffer)")
             } else {
                 None
@@ -3679,7 +3680,8 @@ impl State {
                 None
             };
             use crate::texture::ahead::Taken;
-            let mut span = if let Some(ahead) = &ahead {
+            use crate::texture::UploadResult;
+            let mut upload = if let Some(ahead) = &ahead {
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 rest(3, || {
                     if let Some(handle) = heap.handle(index) {
@@ -3689,9 +3691,9 @@ impl State {
                         crate::texture::ahead::send(job);
                     }
                 });
-                Some(job.title_span())
+                UploadResult::Recorded(job.title_span())
             } else {
-                None
+                UploadResult::Missing
             };
             if ahead.is_none() && crate::residency::upload_refused() {
                 served = false;
@@ -3705,7 +3707,7 @@ impl State {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
-                span = timed(3, || readable_with_cache(list, sampled.kind, view, crate::texture::StagingCache::ReuseOnly));
+                upload = timed(3, || readable_with_cache(list, sampled.kind, view, crate::texture::StagingCache::ReuseOnly));
                 crate::texture::PICKING.set(None);
             }
             // A failed or deferred staging allocation leaves this slot due.
@@ -3717,13 +3719,12 @@ impl State {
                     served = false;
                     break;
                 }
-                if deferred {
+                if deferred || upload == UploadResult::Missing {
                     served = false;
-                    if required || baking || sync.is_some() {
+                    if deferred && (required || baking || sync.is_some()) {
                         break;
                     }
-                    // This upload may need more backing than the next one.
-                    // Keep its slot due for a retry without blocking the pass.
+                    // Retain the slot for a retry without blocking the pass.
                     outcome(slot_outcome::HELD);
                     tells.tell(index, write, Told::Later(frame, most));
                     continue;
@@ -3769,6 +3770,7 @@ impl State {
                 crate::host::log_removal_context();
                 return false;
             }
+            let span = upload.span();
             let whole = there.is_some() || span.is_none_or(|span| rest(5, || crate::texture::staged_range_is_mapped(resource, span)));
             // Not all of it there: looked at again next frame, and from
             // then on as a slot with nothing new (a placed texture: until
@@ -5944,7 +5946,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     let _ = readable_with_cache(list, kind, view, crate::texture::StagingCache::Keep);
 }
 
-fn readable_with_cache(list: &HostList, kind: ResourceType, view: &View, cache: crate::texture::StagingCache) -> Option<(u64, u64)> {
+fn readable_with_cache(list: &HostList, kind: ResourceType, view: &View, cache: crate::texture::StagingCache) -> crate::texture::UploadResult {
+    use crate::texture::UploadResult;
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -5976,10 +5979,9 @@ fn readable_with_cache(list: &HostList, kind: ResourceType, view: &View, cache: 
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
             let copy = crate::resource::host_copy(*resource as This);
-            let span = if !aliased
-                && let Some(t) = &copy
-                && t.flags() & 0x7 == 0
-            {
+            let upload = if aliased {
+                UploadResult::Ready
+            } else if let Some(t) = &copy {
                 // (A texture the title writes: no target, depth or unordered
                 // access, `crate::texture::title_written`.)
                 // Of a texture the title placed, the levels the view shows.
@@ -5987,9 +5989,13 @@ fn readable_with_cache(list: &HostList, kind: ResourceType, view: &View, cache: 
                     (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
                     _ => 0,
                 };
-                crate::texture::upload_from(list, *resource as This, t, first, cache)
+                if t.flags() & 0x7 == 0 {
+                    crate::texture::upload_from(list, *resource as This, t, first, cache)
+                } else {
+                    UploadResult::Ready
+                }
             } else {
-                None
+                UploadResult::Missing
             };
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(*resource as This, false, false);
@@ -6019,7 +6025,7 @@ fn readable_with_cache(list: &HostList, kind: ResourceType, view: &View, cache: 
                     );
                 }
             }
-            span
+            upload
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
@@ -6030,9 +6036,9 @@ fn readable_with_cache(list: &HostList, kind: ResourceType, view: &View, cache: 
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
-            None
+            UploadResult::Ready
         }
-        _ => None
+        _ => UploadResult::Missing,
     }
 }
 
