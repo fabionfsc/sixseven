@@ -160,18 +160,10 @@ impl Mapped {
         Some(mapped)
     }
 
-    /// A new file of `len` bytes at `path` (replacing what is there),
-    /// mapped for writing.
-    fn create(path: &std::path::Path, len: usize) -> Option<Mapped> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .ok()?;
+    /// Sizes an exclusively owned staging file and maps it for writing.
+    fn create(file: &std::fs::File, len: usize) -> Option<Mapped> {
         file.set_len(len as u64).ok()?;
-        Mapped::map(&file, len, true)
+        Mapped::map(file, len, true)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -701,54 +693,51 @@ pub(crate) fn save(now: bool) {
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     const SAVE_EVERY_PRESSURED: std::time::Duration = std::time::Duration::from_secs(600);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let every = if crate::residency::pressured() { SAVE_EVERY_PRESSURED } else { SAVE_EVERY };
-        if !now && last.is_some_and(|t| t.elapsed() < every) {
-            return;
-        }
-        *last = Some(std::time::Instant::now());
-    }
-    if let Err(e) = std::fs::create_dir_all(dir) {
-        tracing::warn!(error = %e, "host pipeline library not saved");
+    // The shutdown save waits for publication. Workers skip an ongoing save
+    // so they can continue making pipelines.
+    let lock = if now { LAST.lock().map_err(std::sync::TryLockError::from) } else { LAST.try_lock() };
+    let mut last = match lock {
+        Ok(last) => last,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let every = if crate::residency::pressured() { SAVE_EVERY_PRESSURED } else { SAVE_EVERY };
+    if !now && last.is_some_and(|t| t.elapsed() < every) {
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
-    // The bytes of the library written to `tmp`; 0 when no pipeline was
-    // added: the library on disk is then what it was, and only the early
-    // list is written (a title pipeline first drawn with wrote all 1,352 MB
-    // of the library again: run 60's second save).
-    let bytes = {
-        let _all = one_call();
-        // No store between asking the size and writing; loads go on.
-        let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
-        let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
-            return;
+    *last = Some(std::time::Instant::now());
+    let used_changed = USED_CHANGED.swap(false, Ordering::Relaxed);
+    if !used_changed && library.added.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if let Err(e) = save_to(dir, library) {
+        if used_changed {
+            USED_CHANGED.store(true, Ordering::Relaxed);
         }
-        if added == 0 {
-            0
-        } else {
+        tracing::warn!(error = %e, "host pipeline library not saved");
+    }
+}
+
+fn save_to(dir: &std::path::Path, library: &Library) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let bytes = if library.added.load(Ordering::Relaxed) == 0 {
+        0
+    } else {
+        let (bytes, in_place) = write_library(dir, &library.added, |file| {
+            let _all = one_call();
+            // No store between asking the size and writing; loads go on.
+            let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+            let added = library.added.load(Ordering::Relaxed);
             // SAFETY: a plain query.
             let size = unsafe { library.library.GetSerializedSize() };
-            let _call = call("serialise", "the whole library");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
-                tracing::warn!(error = %e, "host pipeline library not serialised");
-                let _ = std::fs::remove_file(&tmp);
-                return;
+            if size == 0 {
+                return Err(std::io::Error::other("host pipeline library is empty"));
             }
-            library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
-            size
-        }
-    };
-    // Through `used`: a process that asked for none yet (`victory shaders`)
-    // must not write the earlier runs' list over with nothing.
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
-    if bytes > 0 && library_written.is_ok() {
-        // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
+            let _call = call("serialise", "the whole library");
+            serialise(&library.library, file, size)?;
+            Ok((size, added))
+        })?;
+        SAVED.store(bytes as u64, Ordering::Relaxed);
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
             REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
             REPLACED[0].fetch_add(1, Ordering::Relaxed);
@@ -759,70 +748,113 @@ pub(crate) fn save(now: bool) {
                 if in_place { "renamed over the library's file" } else { "left beside the library's file for the next start" }
             )
         });
-    }
+        bytes
+    };
+    // Load the previous early list even if the title did not request a pipeline.
+    let used: Vec<String> = used().iter().flatten().cloned().collect();
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
-    let written = library_written
-        .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
+    let written = write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes())
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
-    match written {
-        Ok(()) => tracing::info!(
-            bytes,
-            early = used.len(),
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            started_early = EARLY.load(Ordering::Relaxed),
-            "host pipeline library saved"
-        ),
-        Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
+    if written.is_err() {
+        USED_CHANGED.store(true, Ordering::Relaxed);
     }
+    written?;
+    tracing::info!(
+        bytes,
+        early = used.len(),
+        made = MADE.load(Ordering::Relaxed),
+        loaded = LOADED.load(Ordering::Relaxed),
+        started_early = EARLY.load(Ordering::Relaxed),
+        "host pipeline library saved"
+    );
+    Ok(())
 }
 
-/// Writes the library's `size` serialised bytes to the file `tmp`: through
+/// Writes the library's `size` serialised bytes to the staging file: through
 /// a mapping of that file, so that the bytes are the file's pages and not
 /// 1.3 GB more of the process's own memory for the seconds a save takes;
 /// through a buffer where the file cannot be mapped (and with
 /// `VICTORY_LIBRARY_MAP=0`).
-fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usize) -> std::io::Result<()> {
+fn serialise(library: &ID3D12PipelineLibrary1, file: &mut std::fs::File, size: usize) -> std::io::Result<()> {
+    use std::io::Write;
     let failed = |e: windows::core::Error| std::io::Error::other(e.to_string());
     if mapped()
-        && let Some(mut file) = Mapped::create(tmp, size)
+        && let Some(mut mapping) = Mapped::create(file, size)
     {
         // SAFETY: a buffer of the size the library asks for.
-        return unsafe { library.Serialize(file.bytes_mut()) }.map_err(failed);
+        return unsafe { library.Serialize(mapping.bytes_mut()) }.map_err(failed);
     }
     let mut bytes = vec![0u8; size];
     // SAFETY: a buffer of the size the library asks for.
     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
-    std::fs::write(tmp, &bytes)
+    file.write_all(&bytes)
 }
 
-/// Renames the written library `tmp` over the library's file in `dir`. This
+/// Stages the complete library for publication, then tries to make it active. This
 /// run may have that file mapped: Windows 11 replaces a mapped file, and
 /// the mapping goes on reading the old one for as long as a handle on it
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
-fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<bool> {
+    let next = dir.join(NEXT_FILE);
+    // The newest publication supersedes any pending one before promotion.
+    std::fs::rename(tmp, &next)?;
+    Ok(std::fs::rename(next, dir.join(LIBRARY_FILE)).is_ok())
+}
+
+fn write_library(
+    dir: &std::path::Path,
+    added: &AtomicU64,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<(usize, u64)>,
+) -> std::io::Result<(usize, bool)> {
+    let (tmp, mut file) = staging_file(&dir.join(LIBRARY_FILE))?;
+    let written = write(&mut file);
+    drop(file);
+    let result = written.and_then(|(bytes, count)| {
+        let in_place = replace_library(dir, &tmp)?;
+        // Stores after serialization belong to the next snapshot.
+        added.fetch_sub(count, Ordering::Relaxed);
+        Ok((bytes, in_place))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part. Serialised so concurrent worker and
 /// shutdown saves do not race on the same staging file or target rename.
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::AtomicU64;
-    static WRITING: Mutex<()> = Mutex::new(());
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".tmp-{}-{n}", std::process::id()));
-    let tmp = path.with_file_name(name);
-    let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    use std::io::Write;
+    static RENAMING: Mutex<()> = Mutex::new(());
+    let (tmp, mut file) = staging_file(path)?;
+    let written = file.write_all(bytes);
+    drop(file);
+    let res = written.and_then(|()| {
+        let _rename = RENAMING.lock().unwrap_or_else(|e| e.into_inner());
+        std::fs::rename(&tmp, path)
+    });
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+fn staging_file(path: &std::path::Path) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".tmp-{}-{n}", std::process::id()));
+        let tmp = path.with_file_name(name);
+        match std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// How long each title pipeline that took long to make took, in ms (beside
@@ -921,6 +953,81 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn concurrent_staged_libraries_use_distinct_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let stage = |bytes: &[u8]| {
+            let (tmp, mut file) = staging_file(&path).unwrap();
+            file.write_all(bytes).unwrap();
+            tmp
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| stage(b"worker A"));
+            let second = stage(b"worker B");
+            (worker.join().unwrap(), second)
+        });
+        assert_ne!(first, second);
+        replace_library(dir.path(), &first).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"worker A");
+        assert_eq!(std::fs::read(&second).unwrap(), b"worker B");
+        replace_library(dir.path(), &second).unwrap();
+        assert_eq!(Blob::of(dir.path()).bytes(), b"worker B");
+    }
+
+    #[test]
+    fn failed_library_publication_keeps_dirty_pipelines_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join(LIBRARY_FILE);
+        let next = dir.path().join(NEXT_FILE);
+        std::fs::write(&active, b"previous").unwrap();
+        std::fs::create_dir(&next).unwrap();
+        let added = AtomicU64::new(3);
+        let write = |file: &mut std::fs::File| {
+            file.write_all(b"snapshot")?;
+            Ok((8, 3))
+        };
+        assert!(write_library(dir.path(), &added, write).is_err());
+        assert_eq!(std::fs::read(&active).unwrap(), b"previous");
+        assert_eq!(added.load(Ordering::Relaxed), 3);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        std::fs::remove_dir(&next).unwrap();
+        assert_eq!(write_library(dir.path(), &added, write).unwrap(), (8, true));
+        assert_eq!(added.load(Ordering::Relaxed), 0);
+        assert_eq!(Blob::of(dir.path()).bytes(), b"snapshot");
+    }
+
+    #[test]
+    fn later_library_supersedes_pending_bytes_and_keeps_new_stores_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        std::fs::create_dir(&path).unwrap();
+        let added = AtomicU64::new(1);
+        assert_eq!(
+            write_library(dir.path(), &added, |file| {
+                file.write_all(b"older")?;
+                Ok((5, 1))
+            })
+            .unwrap(),
+            (5, false)
+        );
+        std::fs::remove_dir(path).unwrap();
+        assert_eq!(std::fs::read(dir.path().join(NEXT_FILE)).unwrap(), b"older");
+        added.store(2, Ordering::Relaxed);
+        assert_eq!(
+            write_library(dir.path(), &added, |file| {
+                file.write_all(b"newer")?;
+                added.fetch_add(1, Ordering::Relaxed);
+                Ok((5, 2))
+            })
+            .unwrap(),
+            (5, true)
+        );
+        assert_eq!(Blob::of(dir.path()).bytes(), b"newer");
+        assert_eq!(added.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn library_names_preserve_the_length_framing_at_the_buffer_limit() {
@@ -1011,12 +1118,13 @@ mod tests {
         assert!(matches!(blob, Blob::Mapped(_)) || !mapped());
         assert_eq!(blob.bytes(), &old[..]);
         // A save while the old file is mapped.
-        let tmp = path.with_extension("tmp");
+        let (tmp, file) = staging_file(&path).unwrap();
         let new: Vec<u8> = (0..300_000u32).map(|i| (i * 7) as u8).collect();
         {
-            let mut file = Mapped::create(&tmp, new.len()).expect("a new file, mapped");
-            file.bytes_mut().copy_from_slice(&new);
+            let mut mapping = Mapped::create(&file, new.len()).expect("a new file, mapped");
+            mapping.bytes_mut().copy_from_slice(&new);
         }
+        drop(file);
         assert_eq!(std::fs::read(&tmp).unwrap(), new);
         replace_library(dir.path(), &tmp).unwrap();
         assert!(!tmp.exists());
@@ -1083,11 +1191,12 @@ mod tests {
         }
         let mapped = Mapped::open_holding(&path, true).expect("the file, mapped");
         // A save: the new library, renamed over the mapped one.
-        let tmp = path.with_extension("tmp");
+        let (tmp, file) = staging_file(&path).unwrap();
         {
-            let mut file = Mapped::create(&tmp, LEN).expect("a new file, mapped");
-            file.bytes_mut().fill(0xEE);
+            let mut mapping = Mapped::create(&file, LEN).expect("a new file, mapped");
+            mapping.bytes_mut().fill(0xEE);
         }
+        drop(file);
         replace_library(dir.path(), &tmp).unwrap();
         // Every page of the old mapping, read for the first time now.
         let mut expected = vec![0u8; 4096];
