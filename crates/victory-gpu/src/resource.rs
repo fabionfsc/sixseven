@@ -2675,9 +2675,9 @@ fn trim_shared_textures(
         let used = r.host.used.load(Relaxed);
         let idle = used != 0
             && crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES)
-            && !crate::texture::host_wrote(at)
             && std::sync::Arc::strong_count(host) == 1
-            && crate::host::references(&host.texture) == 1;
+            && crate::host::references(&host.texture) == 1
+            && !crate::texture::host_wrote(at);
         // A large idle copy can still be reclaimed on its own under pressure.
         if !idle || (host.bytes > room - bytes && (!pressured || went != 0)) {
             return Keep;
