@@ -2647,31 +2647,53 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let mut cursor = 0;
+    std::iter::from_fn(|| next_changed_run(now, was, &mut cursor)).collect()
+}
+
+fn next_changed_run(now: &[u8], was: &[u8], cursor: &mut usize) -> Option<(usize, usize)> {
     let n = now.len().min(was.len());
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < n {
-        // Equal bytes, many at a time while they last (a page looked at
-        // under a flight's writes hardly ever differs at all).
-        while i + 512 <= n && now[i..i + 512] == was[i..i + 512] {
-            i += 512;
-        }
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
-        }
-        while i < n && now[i] == was[i] {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let first = i;
-        while i < n && now[i] != was[i] {
-            i += 1;
-        }
-        runs.push((first, i - first));
+    let mut i = *cursor;
+    // Equal bytes, many at a time while they last (a page looked at
+    // under a flight's writes hardly ever differs at all).
+    while i + 512 <= n && now[i..i + 512] == was[i..i + 512] {
+        i += 512;
     }
-    runs
+    while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+        i += 8;
+    }
+    while i < n && now[i] == was[i] {
+        i += 1;
+    }
+    if i >= n {
+        return None;
+    }
+    let first = i;
+    while i < n && now[i] != was[i] {
+        i += 1;
+    }
+    *cursor = i;
+    Some((first, i - first))
+}
+
+struct MergedPage {
+    /// Only card-backed pages need to keep the dirty ranges for a later upload.
+    dirty: Vec<(usize, usize)>,
+    runs: usize,
+    bytes: u64,
+}
+
+fn merge_mapped_page(title: &[u8], snapshot: &mut [u8], mut write: impl FnMut(usize, &[u8])) -> MergedPage {
+    let mut merged = MergedPage { dirty: Vec::new(), runs: 0, bytes: 0 };
+    let mut cursor = 0;
+    while let Some((from, len)) = next_changed_run(title, snapshot, &mut cursor) {
+        let content = &title[from..from + len];
+        write(from, content);
+        snapshot[from..from + len].copy_from_slice(content);
+        merged.runs += 1;
+        merged.bytes += len as u64;
+    }
+    merged
 }
 
 /// The kernel's page.
@@ -3300,6 +3322,33 @@ mod merge_tests {
             assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 < w[1].0), "{changes:?}");
         }
         assert!(changed_runs(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn mapped_page_merge_preserves_bytes_written_beside_title_changes() {
+        let mut snapshot = vec![0x31; 1027];
+        let mut title = snapshot.clone();
+        let mut mapped = vec![0x72; snapshot.len()];
+        let edits = [(0, 2), (511, 513), (520, 521), (1026, 1027)];
+        for (from, to) in edits {
+            title[from..to].fill(0x94);
+        }
+        let mut stores = Vec::new();
+        let merged = merge_mapped_page(&title, &mut snapshot, |from, bytes| {
+            let to = from + bytes.len();
+            stores.push((from, to));
+            mapped[from..to].copy_from_slice(bytes);
+        });
+        assert_eq!(stores, edits);
+        assert_eq!(snapshot, title);
+        assert_eq!((merged.runs, merged.bytes), (4, 6));
+        assert!(merged.dirty.is_empty());
+        for (at, &value) in mapped.iter().enumerate() {
+            let changed = edits.iter().any(|&(from, to)| (from..to).contains(&at));
+            assert_eq!(value, if changed { 0x94 } else { 0x72 }, "byte {at}");
+        }
+        let clean = merge_mapped_page(&title, &mut snapshot, |_, _| panic!("unchanged bytes must stay untouched"));
+        assert_eq!((clean.runs, clean.bytes), (0, 0));
     }
 }
 
@@ -4484,7 +4533,7 @@ impl Shadow {
             enum PageMerge {
                 Unread,
                 Over,
-                Merged(Vec<(usize, usize)>, u64),
+                Merged(MergedPage),
             }
             struct UnderSlots(Vec<std::cell::UnsafeCell<PageMerge>>);
             // SAFETY: each worker writes exclusively to its own index `i`.
@@ -4507,7 +4556,7 @@ impl Shadow {
                     // locks held above keep out what else writes them, and
                     // no two pages are the same.
                     let outcome = match unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) } {
-                        Ok(Some((runs, bytes))) => PageMerge::Merged(runs, bytes),
+                        Ok(Some(page)) => PageMerge::Merged(page),
                         Ok(None) => PageMerge::Unread,
                         Err(()) => {
                             over.store(true, Ordering::Relaxed);
@@ -4529,8 +4578,8 @@ impl Shadow {
             let done: Vec<PageMerge> = done.0.into_iter().map(std::cell::UnsafeCell::into_inner).collect();
             let mut total_runs = 0usize;
             for entry in &done {
-                if let PageMerge::Merged(runs, _) = entry {
-                    total_runs += runs.len();
+                if let PageMerge::Merged(page) = entry {
+                    total_runs += page.runs;
                 }
             }
             if total_runs > 0
@@ -4539,15 +4588,15 @@ impl Shadow {
                 let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
                 dirty.reserve(total_runs);
                 for (i, entry) in done.iter().enumerate() {
-                    let PageMerge::Merged(runs, _) = entry else {
+                    let PageMerge::Merged(page) = entry else {
                         continue;
                     };
-                    if runs.is_empty() {
+                    if page.dirty.is_empty() {
                         continue;
                     }
                     let lo = (stale[i] * PAGE).max(a);
                     let base_off = lo - start;
-                    push_dirty_runs(&mut dirty, runs.iter().map(|&(r, m)| (base_off + r, base_off + r + m)));
+                    push_dirty_runs(&mut dirty, page.dirty.iter().map(|&(r, m)| (base_off + r, base_off + r + m)));
                 }
                 // (Under the lock: what takes the list sees it or finds it set.)
                 if !card.touched.swap(true, Ordering::AcqRel)
@@ -4569,9 +4618,9 @@ impl Shadow {
                             pages_read += 1;
                             continue;
                         }
-                        PageMerge::Merged(_, bytes) => {
+                        PageMerge::Merged(page) => {
                             pages_read += 1;
-                            total_bytes += *bytes;
+                            total_bytes += page.bytes;
                         }
                     }
                     let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
@@ -4617,7 +4666,7 @@ impl Shadow {
         n: usize,
         held: *mut u8,
         left: &std::sync::atomic::AtomicI64,
-    ) -> Result<Option<(Vec<(usize, usize)>, u64)>, ()> {
+    ) -> Result<Option<MergedPage>, ()> {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -4652,19 +4701,15 @@ impl Shadow {
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at, &was, held);
                 }
-                return Ok(Some((runs, bytes)));
+                return Ok(Some(MergedPage { runs: runs.len(), dirty: runs, bytes }));
             }
-            let runs = changed_runs(title, held);
-            let mut bytes = 0u64;
-            for &(r, m) in &runs {
+            let merged = merge_mapped_page(title, held, |from, content| {
                 // SAFETY: inside the copy's mapping. The card may be
                 // writing the copy beside these bytes; they are
                 // written here and nothing around them.
-                unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
-                held[r..r + m].copy_from_slice(&title[r..r + m]);
-                bytes += m as u64;
-            }
-            Ok(Some((runs, bytes)))
+                unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), self.data.add(at + from), content.len()) };
+            });
+            Ok(Some(merged))
         })
     }
 
