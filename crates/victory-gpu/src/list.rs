@@ -1238,6 +1238,52 @@ impl CopyLocation {
     }
 }
 
+/// Records a region copy and restores a shared texture's tracked state.
+///
+/// # Safety
+/// The list must be open, and its locations and box must be valid for a copy.
+/// The caller retains both resources through execution and prepares their
+/// copy states. For an in-place copy the whole texture must be in COPY_SOURCE
+/// and `in_place` must name the destination texture and subresource.
+#[cfg(windows)]
+pub(crate) unsafe fn record_texture_region(
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    to: *const windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION,
+    [x, y, z]: [u32; 3],
+    from: *const windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION,
+    source_box: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_BOX>,
+    in_place: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
+) {
+    use crate::host::transition_subresource;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    };
+    if let Some((texture, index)) = in_place {
+        // SAFETY: only the destination subresource changes state.
+        unsafe {
+            list.ResourceBarrier(&[transition_subresource(
+                texture,
+                index,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )])
+        };
+    }
+    // SAFETY: the caller prepared the locations and states.
+    unsafe { list.CopyTextureRegion(to, x, y, z, from, source_box) };
+    if let Some((texture, index)) = in_place {
+        // SAFETY: restore the resource-wide state tracked by the host list.
+        unsafe {
+            list.ResourceBarrier(&[transition_subresource(
+                texture,
+                index,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )])
+        };
+    }
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer uses a deferred readback.
 extern "system" fn copy_texture_region(
@@ -1304,8 +1350,9 @@ extern "system" fn copy_texture_region(
             return;
         };
         let mut from = src;
-        // Both sides are the same subresource of one host texture (set below).
+        // Alias checks use host subresource indices after mip remapping.
         let mut same = false;
+        let mut in_place = None;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -1350,15 +1397,18 @@ extern "system" fn copy_texture_region(
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
             // noted as before.
-            same = texture.as_raw() == to.as_raw()
-                && src.kind != FOOTPRINT
-                && dst.kind != FOOTPRINT
-                && location.footprint.offset as u32 == to_location.footprint.offset as u32;
+            if texture.as_raw() == to.as_raw() && src.kind == 0 && dst.kind == 0 {
+                let index = to_location.footprint.offset as u32;
+                same = location.footprint.offset as u32 == index;
+                if !same {
+                    in_place = Some((to, index));
+                }
+            }
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
             }
-            if !same {
+            if !same && in_place.is_none() {
                 ensure_state_copy(list, &copy, COPY_SOURCE);
             }
             from = location;
@@ -1383,7 +1433,7 @@ extern "system" fn copy_texture_region(
             Ok("title") => 1,
             _ => 2,
         });
-        if over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
+        if in_place.is_none() && over != 0 && crate::texture::title_written(to) && !crate::texture::host_wrote(dst.resource as usize) {
             // One a list uploaded, or a draw sampled, holds the title's.
             if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
                 if let Some(host) = crate::host::host() {
@@ -1409,7 +1459,7 @@ extern "system" fn copy_texture_region(
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
-        ensure_state_copy(list, &to_copy, COPY_DEST);
+        ensure_state_copy(list, &to_copy, if in_place.is_some() { COPY_SOURCE } else { COPY_DEST });
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
@@ -1438,13 +1488,13 @@ extern "system" fn copy_texture_region(
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
         unsafe {
-            list.list.CopyTextureRegion(
+            record_texture_region(
+                &list.list,
                 (&raw const to_location).cast(),
-                x,
-                y,
-                z,
+                [x, y, z],
                 (&raw const from).cast(),
                 host_box,
+                in_place,
             )
         };
     }

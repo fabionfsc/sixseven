@@ -432,7 +432,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn copy_mip_tail_preserves_pixels() {
+    fn texture_copy_preserves_pixels() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 
         let device = crate::host::warp_adapter().and_then(|adapter| {
@@ -557,8 +557,57 @@ mod tests {
                     );
                 }
             }
+
+            // Copy one texel between the two mips of `to`. Reading both mips
+            // directly afterward also exercises restoration to COPY_SOURCE.
+            let one_texel = D3D12_BOX {
+                right: 1,
+                bottom: 1,
+                back: 1,
+                ..Default::default()
+            };
+            // SAFETY: both mips start in COPY_SOURCE. The queue worker waits for readback.
+            worker
+                .run(|list| unsafe {
+                    crate::list::record_texture_region(
+                        list,
+                        &sub_location(&to, 1),
+                        [0; 3],
+                        &sub_location(&to, 0),
+                        Some(&one_texel),
+                        Some((&to, 1)),
+                    );
+                    for (index, &layout) in (0..).zip(&dst_rows) {
+                        list.CopyTextureRegion(
+                            &placed_location(&readback, layout),
+                            0,
+                            0,
+                            0,
+                            &sub_location(&to, index),
+                            None,
+                        );
+                    }
+                })
+                .unwrap();
+            for rows in dst_rows {
+                for y in 0..rows.Footprint.Height as usize {
+                    let start = rows.Offset as usize + y * rows.Footprint.RowPitch as usize;
+                    // SAFETY: readback is complete and the row fits in its mapped footprint.
+                    let row = unsafe {
+                        std::slice::from_raw_parts(
+                            read.add(start),
+                            rows.Footprint.Width as usize * 4,
+                        )
+                    };
+                    assert!(
+                        row.iter().all(|&x| x == 0x33),
+                        "in-place copy, source base {base}, row {y}: {row:?}"
+                    );
+                }
+            }
         }
         println!("mip tail pixel check passed on WARP for both source chains");
+        println!("in-place mip copy and subsequent readback passed on WARP");
     }
 
     #[test]
