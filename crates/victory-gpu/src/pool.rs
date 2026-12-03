@@ -1071,7 +1071,7 @@ unsafe fn texture_in_with(
                 })
         } else if speculative {
             crate::residency::with_host_growth_budget(block_size, || {
-                crate::resource::shared_texture_allocation_fits(host.and_then(crate::host::Host::shared_video_memory), block_size)
+                crate::resource::shared_texture_allocation_fits(host, block_size)
                     .then(make).flatten()
             })
         } else {

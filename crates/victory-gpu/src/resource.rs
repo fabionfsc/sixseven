@@ -1988,8 +1988,14 @@ pub(crate) fn with_local_texture_growth_budget<T>(
 }
 
 #[cfg(windows)]
-pub(crate) fn shared_texture_allocation_fits(memory: Option<[u64; 2]>, bytes: u64) -> bool {
-    vram_guards::shared_allocation_fits(memory, bytes)
+fn shared_texture_budget(host: Option<&crate::host::Host>) -> Option<[u64; 2]> {
+    let host = host?;
+    vram_guards::non_local_texture_budget(host.memory_is_uma, || host.shared_video_memory())
+}
+
+#[cfg(windows)]
+pub(crate) fn shared_texture_allocation_fits(host: Option<&crate::host::Host>, bytes: u64) -> bool {
+    vram_guards::shared_allocation_fits(shared_texture_budget(host), bytes)
 }
 
 /// Committed textures deferred until a later descriptor pass.
@@ -3023,9 +3029,7 @@ pub(crate) fn textures_in_pc() -> bool {
 /// Whether the queue can fall back to shared memory when local admission closes.
 #[cfg(windows)]
 pub(crate) fn pc_room(local_room: bool, host: Option<&crate::host::Host>) -> bool {
-    vram_guards::shared_fallback(local_room, textures_in_pc(), || {
-        host.and_then(crate::host::Host::shared_video_memory)
-    })
+    vram_guards::shared_fallback(local_room, textures_in_pc(), || shared_texture_budget(host))
 }
 
 #[cfg(windows)]
@@ -3402,7 +3406,7 @@ fn host_texture_as(
         let host_desc = unsafe { &*(&raw const d).cast::<D3D12_RESOURCE_DESC>() };
         let bytes = unsafe { host.device.GetResourceAllocationInfo(0, std::slice::from_ref(host_desc)) }.SizeInBytes;
         if !pc && bytes != u64::MAX && !texture_allocation_fits(host.local_video_memory(), bytes) {
-            if !textures_in_pc() || !shared_texture_allocation_fits(host.shared_video_memory(), bytes.max(1)) {
+            if !textures_in_pc() || !shared_texture_allocation_fits(Some(host), bytes.max(1)) {
                 let n = TEXTURE_GROWTH_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if n.is_power_of_two() {
                     tracing::info!(count = n, bytes, "texture allocation deferred by the video memory budget");
@@ -3472,7 +3476,7 @@ fn host_texture_as(
         };
         if pc && speculative {
             let Some(made) = crate::residency::with_host_growth_budget(allocation_bytes, || {
-                shared_texture_allocation_fits(host.shared_video_memory(), allocation_bytes).then(&mut make)
+                shared_texture_allocation_fits(Some(host), allocation_bytes).then(&mut make)
             }) else {
                 return Err(TextureCreationFailure::Deferred);
             };

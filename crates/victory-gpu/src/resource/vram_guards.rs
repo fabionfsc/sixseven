@@ -36,6 +36,15 @@ pub(super) fn shared_allocation_fits(memory: Option<[u64; 2]>, bytes: u64) -> bo
     memory.is_some_and(|[budget, used]| budget != 0 && bytes <= shared_headroom(budget, used))
 }
 
+pub(super) fn non_local_texture_budget(
+    memory_is_uma: Option<bool>,
+    sample: impl FnOnce() -> Option<[u64; 2]>,
+) -> Option<[u64; 2]> {
+    // On UMA, both the default texture heap and custom L0 backing use the
+    // local segment. The non-local budget cannot admit either allocation.
+    (memory_is_uma != Some(true)).then(sample).flatten()
+}
+
 pub(super) fn shared_fallback(
     local_room: bool,
     enabled: bool,
@@ -122,6 +131,20 @@ mod tests {
         assert!(!shared_fallback(false, true, || Some([8_000 * MIB, 6_000 * MIB])));
         assert!(!shared_fallback(true, true, || panic!("local admission is open")));
         assert!(!shared_fallback(false, false, || panic!("shared fallback is disabled")));
+    }
+
+    #[test]
+    fn unified_memory_has_no_non_local_texture_fallback() {
+        let shared = || Some([8_000 * MIB, 5_992 * MIB]);
+        let known_uma = non_local_texture_budget(Some(true), || panic!("UMA does not query non-local memory"));
+        assert!(!shared_fallback(false, true, || known_uma));
+        assert!(!shared_allocation_fits(known_uma, 8 * MIB));
+        for architecture in [Some(false), None] {
+            let budget = non_local_texture_budget(architecture, shared);
+            assert!(shared_fallback(false, true, || budget));
+            assert!(shared_allocation_fits(budget, 8 * MIB));
+        }
+        assert_eq!(non_local_texture_budget(None, || None), None);
     }
 
     #[test]
