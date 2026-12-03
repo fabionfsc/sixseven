@@ -1046,15 +1046,41 @@ fn unlike(dst: This, src: This) -> bool {
 #[cfg(windows)]
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Source host levels that can cover an entire partial destination.
+#[cfg(windows)]
+fn copy_tail_levels(
+    to: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    from: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    to_base: u32,
+    from_base: u32,
+) -> Option<std::ops::Range<u32>> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    let first = to_base.checked_sub(from_base)?;
+    let count = u32::from(to.MipLevels);
+    let end = first.checked_add(count)?;
+    (count != 0
+        && end == u32::from(from.MipLevels)
+        && to.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && from.Dimension == to.Dimension
+        && to.DepthOrArraySize == 1
+        && from.DepthOrArraySize == 1
+        && to.SampleDesc.Count == 1
+        && from.SampleDesc == to.SampleDesc
+        && to.Format == from.Format
+        && from.Width.checked_shr(first)?.max(1) == to.Width
+        && from.Height.checked_shr(first)?.max(1) == to.Height)
+        .then_some(first..end)
+}
+
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
             return;
         };
-        if let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+        if let (Some(to_copy), Some(from_copy)) = (
+            crate::resource::host_copy(dst),
+            crate::resource::host_copy(src),
         ) {
             if unlike(dst, src) {
                 return;
@@ -1069,7 +1095,22 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // Only the two state changes and the copy are left out: what
             // is noted of the textures stays as it was. After
             // triippywhale 6e502b3b.
+            let (to, from) = (&to_copy.texture, &from_copy.texture);
             let same = windows::core::Interface::as_raw(to) == windows::core::Interface::as_raw(from);
+            let tail = if !same && to_copy.base != from_copy.base {
+                // SAFETY: both copies own the live textures described here.
+                let (to_desc, from_desc) = unsafe { (to.GetDesc(), from.GetDesc()) };
+                let Some(levels) = copy_tail_levels(to_desc, from_desc, to_copy.base, from_copy.base) else {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(?dst, ?src, dst_base = to_copy.base, src_base = from_copy.base, "copy resource cannot fill the destination mip chain");
+                    });
+                    return;
+                };
+                Some(levels)
+            } else {
+                None
+            };
             // A source the title fills itself is uploaded first (upstream
             // PR #671): a copy read whatever the host texture held.
             if crate::texture::title_written(from) {
@@ -1094,12 +1135,28 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
-            ensure_state(list, dst, COPY_DEST);
-            ensure_state(list, src, COPY_SOURCE);
+            ensure_state_copy(list, &to_copy, COPY_DEST);
+            ensure_state_copy(list, &from_copy, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
-            list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-            // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
+            list.note_op(|| format!("copy resource {src:?} to {dst:?}, source mip range {tail:?}"));
+            if let Some(levels) = tail {
+                use windows::Win32::Graphics::Direct3D12::*;
+                let location = |texture: &ID3D12Resource, index| D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: a borrowed pointer that the location never releases.
+                    pResource: unsafe { std::mem::transmute_copy(texture) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+                };
+                for (dst_index, src_index) in (0..).zip(levels) {
+                    // SAFETY: the list holds both copies, and each pair of levels has matching dimensions.
+                    unsafe {
+                        list.list.CopyTextureRegion(&location(to, dst_index), 0, 0, 0, &location(from, src_index), None);
+                    }
+                }
+            } else {
+                // SAFETY: an open list and live textures.
+                unsafe { list.list.CopyResource(to, from) };
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -2569,6 +2626,31 @@ mod tests {
         assert_eq!(copy_subresource(9, 2, 7), None);
         assert_eq!(copy_subresource(u32::MAX, 2, 7), None);
         assert_eq!(copy_subresource(14, 0, 7), Some(14));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copy_resource_requires_the_full_destination_mip_range() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        let full = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 128,
+            DepthOrArraySize: 1,
+            MipLevels: 9,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let source = D3D12_RESOURCE_DESC { Width: 128, Height: 64, MipLevels: 8, ..full };
+        let tail = D3D12_RESOURCE_DESC { Width: 64, Height: 32, MipLevels: 7, ..full };
+        assert_eq!(copy_tail_levels(tail, full, 2, 0), Some(2..9));
+        assert_eq!(copy_tail_levels(tail, source, 2, 1), Some(1..8));
+        assert_eq!(copy_tail_levels(full, tail, 0, 2), None);
+        assert_eq!(copy_tail_levels(tail, D3D12_RESOURCE_DESC { Height: 256, ..full }, 2, 0), None);
+        assert_eq!(copy_tail_levels(tail, D3D12_RESOURCE_DESC { MipLevels: 8, ..full }, 2, 0), None);
+        assert_eq!(copy_tail_levels(tail, D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..full }, 2, 0), None);
     }
 
     #[test]
