@@ -1446,14 +1446,16 @@ static TOLD: Bits = Bits::new();
 /// read-only for another view, one sees the other.
 static ALIASED: Bits = Bits::new();
 
-/// A block a write fault opened without the guards' lock, when, the other
-/// views of its page it told as written ([`TOLD`]), and [`hot`] as the
-/// faulting thread found it.
+/// A block a write fault tried to open without the guards' lock, when,
+/// the other views it told as written ([`TOLD`]), and [`hot`] as found
+/// by the faulting thread.
 struct Opened {
     block: usize,
     at: std::time::Instant,
     others: Vec<usize>,
     hot: Option<std::time::Duration>,
+    /// Only a successful read-only to read-write transition owns the guard.
+    removed_guard: bool,
 }
 
 /// Those whose notes are not settled yet ([`settle`]), and how many.
@@ -1550,7 +1552,7 @@ fn open_unlocked(block: usize) -> bool {
     // After the protection: who settles it may let the block be guarded again.
     {
         let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
-        opened.push(Opened { block, at, others, hot: hot() });
+        opened.push(Opened { block, at, others, hot: hot(), removed_guard: done && old == PAGE_READONLY });
         TO_SETTLE.store(opened.len(), SeqCst);
     }
     #[cfg(feature = "diagnostics")]
@@ -1580,7 +1582,7 @@ fn settle(g: &mut Guards) {
         TO_SETTLE.store(0, SeqCst);
         std::mem::take(&mut *opened)
     };
-    for Opened { block, at, mut others, hot } in opened {
+    for Opened { block, at, mut others, hot, removed_guard } in opened {
         if g.aliased.contains(block) {
             if others.is_empty() {
                 // Guarded with its other views after the fault looked: they
@@ -1592,18 +1594,25 @@ fn settle(g: &mut Guards) {
                     .filter(|&other| other != block)
                     .collect();
             }
-            g.unalias(block);
+            if removed_guard {
+                g.unalias(block);
+            }
         }
         for &other in &others {
             g.clean.remove(other);
             PUBLISHED.clear(other);
         }
-        if g.protected.remove(block) {
+        if removed_guard || g.protected.contains(block) {
             g.clean.remove(block);
             PUBLISHED.clear(block);
-            PROTECTED.clear(block);
         }
-        g.opened_at(block, at, hot);
+        // If the page was already writable, a new guard may have been
+        // installed before settlement. A failed open also leaves its guard.
+        if removed_guard {
+            g.protected.remove(block);
+            PROTECTED.clear(block);
+            g.opened_at(block, at, hot);
+        }
         // (Another fault may have told the same views: they are not clean
         // now, and its own block keeps them so, `protect_alias`.)
         for &other in &others {
@@ -5267,9 +5276,16 @@ mod tests {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe { windows_sys::Win32::System::Memory::VirtualProtect(two as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+        OPEN_DONE.set(block(two));
         {
             let mut opened = OPENED.lock().unwrap();
-            opened.push(Opened { block: block(two), at: std::time::Instant::now(), others: vec![block(one)], hot: None });
+            opened.push(Opened {
+                block: block(two),
+                at: std::time::Instant::now(),
+                others: vec![block(one)],
+                hot: None,
+                removed_guard: true,
+            });
             TO_SETTLE.store(opened.len(), SeqCst);
         }
         assert_eq!(guard(one, one + BLOCK), Some(vec![block(one)]));
@@ -5278,6 +5294,66 @@ mod tests {
         assert!(!writable(two) && !writable(one));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         assert_eq!(guard(two, two + BLOCK), Some(Vec::new()));
+        drop_views(section, &[one, two], BLOCK);
+    }
+
+    #[test]
+    fn a_failed_unlocked_open_remains_guarded_for_locked_retry() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (section, one, two) = two_views(BLOCK);
+        assert_eq!(guard(one, one + BLOCK), Some(vec![one / BLOCK]));
+        let block = one / BLOCK;
+        let mut g = guards();
+        assert!(g.protected.contains(block) && g.aliased.contains(block));
+        assert!(!writable(one));
+
+        // Publish the attempt without changing protection or setting OPEN_DONE.
+        assert!(!OPENING.swap_on(block));
+        {
+            let mut opened = OPENED.lock().unwrap();
+            opened.push(Opened {
+                block,
+                at: std::time::Instant::now(),
+                others: vec![two / BLOCK],
+                hot: None,
+                removed_guard: false,
+            });
+            TO_SETTLE.store(opened.len(), SeqCst);
+        }
+        settle(&mut g);
+
+        assert!(!unsettled(block, block + 1));
+        assert!(g.protected.contains(block) && g.aliased.contains(block));
+        assert!(PROTECTED.any(block, block + 1));
+        assert_eq!(open(&mut g, one, one + 1), 1);
+        assert!(writable(one));
+        assert!(!PROTECTED.any(block, block + 1));
+        drop(g);
+        drop_views(section, &[one, two], BLOCK);
+    }
+
+    #[test]
+    fn a_late_unlocked_open_does_not_remove_a_new_guard() {
+        let (section, one, two) = two_views(BLOCK);
+        let block = one / BLOCK;
+        let mut g = guards();
+        assert!(writable(one));
+
+        // Start a new protection while a fault from an older one is being
+        // handled. The guard bit is visible before VirtualProtect runs.
+        PROTECTED.set(block);
+        assert!(open_unlocked(block));
+        assert!(OPEN_DONE.any(block, block + 1));
+        protect_here(&mut g, block, block + 1);
+        assert!(!writable(one));
+        settle(&mut g);
+
+        assert!(g.protected.contains(block));
+        assert!(!g.clean.contains(block));
+        assert!(PROTECTED.any(block, block + 1));
+        assert_eq!(open(&mut g, one, one + 1), 1);
+        assert!(writable(one));
+        drop(g);
         drop_views(section, &[one, two], BLOCK);
     }
 
