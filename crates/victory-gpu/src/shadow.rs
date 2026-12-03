@@ -889,19 +889,23 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
 }
 
-/// Ranges in order, those that overlap or touch as one.
+/// Ranges in order, with adjacent and overlapping ranges compacted in place.
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut kept = 0;
+    for index in 0..ranges.len() {
+        let (from, to) = ranges[index];
+        if kept > 0 && from <= ranges[kept - 1].1 {
+            ranges[kept - 1].1 = ranges[kept - 1].1.max(to);
+        } else {
+            ranges[kept] = (from, to);
+            kept += 1;
         }
     }
-    out
+    ranges.truncate(kept);
+    ranges
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -1232,7 +1236,14 @@ mod card_tests {
 
     #[test]
     fn ranges_join_where_they_touch() {
-        assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
+        let ranges = vec![
+            (8, 12), (0, 4), (4, 6), (10, 20), (30, 31), (0, 4), (8, 9),
+            (usize::MAX - 1, usize::MAX),
+        ];
+        let storage = ranges.as_ptr();
+        let merged = joined(ranges);
+        assert_eq!(merged, [(0, 6), (8, 20), (30, 31), (usize::MAX - 1, usize::MAX)]);
+        assert_eq!(merged.as_ptr(), storage);
         assert!(joined(Vec::new()).is_empty());
     }
 }
