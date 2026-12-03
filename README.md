@@ -2,7 +2,7 @@
 
 SixSeven is an experimental Windows x64 compatibility layer for an Xbox Series title. It is a fork of VIctory focused on memory management and stability.
 
-[Latest release](https://github.com/fabionfsc/sixseven/releases/tag/v0.1.0-preview.13) · [All releases](https://github.com/fabionfsc/sixseven/releases) · [Changelog](CHANGELOG.md) · [Launcher guide](launcher/README.txt)
+[Latest release](https://github.com/fabionfsc/sixseven/releases/tag/v0.1.0-preview.14) · [All releases](https://github.com/fabionfsc/sixseven/releases) · [Changelog](CHANGELOG.md) · [Launcher guide](launcher/README.txt)
 
 ## Requirements
 
@@ -13,7 +13,7 @@ SixSeven is an experimental Windows x64 compatibility layer for an Xbox Series t
 
 ## Quick start
 
-1. Download `sixseven-windows-x64.zip` from Releases and extract it.
+1. Download `sixseven-windows-x64.zip` from **Latest release** and extract it.
 2. Keep `sixlauncher.exe` and `sixseven.exe` together. Open `sixlauncher.exe` and select the folder containing your copy of the title.
 3. Choose a profile and press **Play**. Start with **1080p class** on systems with less RAM or VRAM.
 
