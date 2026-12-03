@@ -40,3 +40,7 @@ jobs:
         run: cargo test --workspace --locked
       - name: D3D12 texture readback
         run: cargo test -p victory-gpu --lib --features diagnostics --locked replay::gpu::tests::texture_ -- --nocapture
+      - name: D3D12 placed texture growth
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: cargo test -p victory-gpu --lib --features diagnostics --locked placed_texture_growth_preserves_gpu_writes -- --nocapture

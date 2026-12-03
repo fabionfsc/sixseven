@@ -399,7 +399,7 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true).and_then(|made| made.1)
+    hosted(this, HostUse::Read).and_then(|made| made.1)
 }
 
 /// The twin's texture, for the unordered access views of `this`.
@@ -410,7 +410,7 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let (_, twin) = hosted(this, HostUse::Read)?;
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
     twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
@@ -425,7 +425,7 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let (_, twin) = hosted(this, HostUse::Read)?;
     let twin = twin?;
     // SAFETY: as in `twin_resource`.
     twin.plane
@@ -1274,6 +1274,8 @@ pub(crate) struct HostTexture {
     /// The title's level its level 0 is ([`held_only`]): larger levels have
     /// no place in it.
     pub(crate) base: u32,
+    /// Recordings that may write this partial copy. Incremented under `Hosted::made`.
+    pending_writes: std::sync::atomic::AtomicUsize,
     /// Tells host copies apart that one texture had one after the other.
     pub(crate) serial: u64,
     /// Made in place of one with fewer levels: the slots that show that one
@@ -1443,7 +1445,8 @@ pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::
 /// A view of the placed texture `this` that starts at level `first` is made
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
-/// one go on showing it until that is done).
+/// one go on showing it until that is done). GPU-written mips cannot be
+/// restored from title memory, so their backing stays in place.
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1459,7 +1462,11 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    if host.base == 0
+        || host.base <= base_level(&r.desc, first)
+        || host.pending_writes.load(std::sync::atomic::Ordering::Acquire) != 0
+        || crate::texture::host_wrote(this as usize)
+    {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1729,10 +1736,17 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
-/// The host side of title texture `this`: made now if it is not there and
-/// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
-fn hosted(this: This, make: bool) -> Option<Made> {
+enum HostUse {
+    Existing,
+    Read,
+    Write,
+}
+
+/// The host side of title texture `this`. A read or write can create it.
+/// `None` for buffers and for textures the host refuses.
+#[cfg(windows)]
+fn hosted(this: This, use_kind: HostUse) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
@@ -1740,7 +1754,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
+        if matches!(use_kind, HostUse::Existing) || r.host.refused.load(Relaxed) {
             return None;
         }
         if r.host.retry_after_oom.load(Relaxed) && crate::residency::upload_refused() {
@@ -1869,7 +1883,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
     }
-    made.clone()
+    let (host, twin) = made.as_ref()?;
+    if matches!(use_kind, HostUse::Write) && host.base != 0 {
+        host.pending_writes.fetch_add(1, Relaxed);
+    }
+    Some((host.clone(), twin.clone()))
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -1881,7 +1899,7 @@ pub(crate) fn host_made<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, false)?;
+    let (host, _) = hosted(this, HostUse::Existing)?;
     // SAFETY: as in `host_resource`.
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
@@ -2534,6 +2552,7 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>) {
                     && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
+                    && !crate::texture::host_wrote(at)
             });
             if idle {
                 // Under the lock: the next use must not find the staging
@@ -2902,6 +2921,7 @@ impl HostTexture {
             in_pc: false,
             tiled: None,
             base: 0,
+            pending_writes: Default::default(),
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
@@ -2928,6 +2948,7 @@ impl HostTexture {
             in_pc: false,
             tiled: Some(tiled),
             base: 0,
+            pending_writes: Default::default(),
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
@@ -2962,7 +2983,7 @@ pub(crate) fn placed_textures() -> u64 {
 #[cfg(windows)]
 pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u32)> {
     use windows::core::Interface;
-    let (host, _) = hosted(this, true)?;
+    let (host, _) = hosted(this, HostUse::Read)?;
     let before = host
         .state
         .swap(wanted, std::sync::atomic::Ordering::Relaxed);
@@ -2979,7 +3000,7 @@ pub(crate) fn host_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted(this, true)?;
+    let (host, _) = hosted(this, HostUse::Read)?;
     // SAFETY: the resource holds the host copy until the title releases it
     // (lists and slots that name the texture hold it past that), or until
     // `let_go_idle` takes it: only from a texture the title fills, that no
@@ -3002,7 +3023,30 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true).map(|made| made.0)
+    hosted(this, HostUse::Read).map(|made| made.0)
+}
+
+/// Keeps a partial destination current while its write is being recorded.
+/// A successful write is marked by the caller before this guard is dropped.
+#[cfg(windows)]
+pub(crate) struct TextureWrite(pub(crate) std::sync::Arc<HostTexture>);
+
+#[cfg(windows)]
+impl Drop for TextureWrite {
+    fn drop(&mut self) {
+        if self.0.base != 0 {
+            // Publish host-written status before a view can replace the copy.
+            self.0.pending_writes.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn texture_write(this: This) -> Option<TextureWrite> {
+    if this.is_null() {
+        return None;
+    }
+    hosted(this, HostUse::Write).map(|(host, _)| TextureWrite(host))
 }
 
 /// A title texture's host copy if it is made; not made here.
@@ -3011,7 +3055,7 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
-    hosted(this, false).map(|made| made.0)
+    hosted(this, HostUse::Existing).map(|made| made.0)
 }
 
 /// Host copies of textures the title fills, made while the card has no room
@@ -3539,7 +3583,7 @@ pub(crate) fn host_tiled(this: This) -> Option<OnDemand> {
     if this.is_null() || !crate::tiles::wanted() {
         return None;
     }
-    hosted(this, false).map(|(host, _)| host).filter(|host| host.tiled.is_some()).map(OnDemand)
+    hosted(this, HostUse::Existing).map(|(host, _)| host).filter(|host| host.tiled.is_some()).map(OnDemand)
 }
 
 /// The first level a view of title texture `this` may show, if its host
@@ -3698,7 +3742,7 @@ fn hand_out_resource(
                 .insert(resource.data() as u64, at);
         }
         if !lazy() {
-            let _ = hosted(at as This, true);
+            let _ = hosted(at as This, HostUse::Read);
         }
     }
     #[cfg(windows)]
@@ -5857,13 +5901,19 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_kept(most, 1325 * MIB, 600_000, 20_000), 1747 * MIB);
     }
 
-    /// A placed texture viewed from a later level has a host copy of that
-    /// and the smaller levels; a view from an earlier one gets another.
+    /// A placed texture can grow while CPU-backed and keeps its allocation
+    /// across a GPU write and subsequent requests for larger mips.
     #[cfg(windows)]
     #[test]
-    fn a_placed_texture_is_kept_from_the_level_viewed() {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    fn placed_texture_growth_preserves_gpu_writes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
         if crate::host::host().is_none() || !held_only() {
+            assert!(
+                !cfg!(feature = "diagnostics") || !crate::switch::on("VICTORY_D3D12_WARP"),
+                "WARP and partial mip backing must be available for this check"
+            );
             return;
         }
         // 256x256 BC7, nine levels, 4 KiB blocks.
@@ -5872,9 +5922,20 @@ float4 lit() : SV_Target { return 1.0; }
         let part = placed_bytes_from(&desc, 2).unwrap();
         assert!(part * 8 < whole, "{part} of {whole}");
         assert_eq!(placed_bytes_from(&desc, 0), Some(whole));
-        // SAFETY: memory of our own that stays.
-        let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-        let texture = texture_at(at as u64, &desc).unwrap();
+        // SAFETY: this test owns the memory until it releases the resource.
+        let at = unsafe {
+            VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        // SAFETY: the words are in ResourceDesc layout.
+        let desc = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        let mut texture = std::ptr::null();
+        assert_eq!(
+            create_at_address(
+                std::ptr::null(), at as u64, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut texture,
+            ),
+            S_OK
+        );
+        resource(texture).host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
         want_level(texture, 2);
         let copy = host_copy(texture).unwrap();
         // SAFETY: a live texture.
@@ -5882,11 +5943,32 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!((copy.base, d.Width, d.Height, d.MipLevels), (2, 64, 64, 7));
         want_level(texture, 5);
         assert_eq!(host_copy(texture).unwrap().serial, copy.serial);
+        // Releasing one recording leaves the other recording's protection.
+        let write = texture_write(texture).unwrap();
+        let other_write = texture_write(texture).unwrap();
+        drop(write);
         want_level(texture, 0);
+        assert_eq!(host_copy(texture).unwrap().serial, copy.serial);
+        // Recordings that wrote nothing stop protecting the copy on release.
+        drop(other_write);
+
+        want_level(texture, 1);
         let more = host_copy(texture).unwrap();
-        // SAFETY: as above.
+        // SAFETY: a live texture.
         let d = unsafe { more.texture.GetDesc() };
-        assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
+        assert_eq!((more.base, d.Width, d.MipLevels), (1, 128, 8));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+
+        let write = texture_write(texture).unwrap();
+        assert_eq!(write.0.serial, more.serial);
+        crate::texture::host_written(texture);
+        drop(write);
+        want_level(texture, 0);
+        assert_eq!(host_copy(texture).unwrap().serial, more.serial);
+
+        assert_eq!(resource_release(texture), 0);
+        // SAFETY: this test owns the reservation and has released the resource.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+        println!("placed texture growth preserves partial GPU write destinations");
     }
 }

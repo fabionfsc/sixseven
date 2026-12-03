@@ -1114,10 +1114,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
-        if let (Some(to_copy), Some(from_copy)) = (
-            crate::resource::host_copy(dst),
+        if let (Some(destination), Some(from_copy)) = (
+            crate::resource::texture_write(dst),
             crate::resource::host_copy(src),
         ) {
+            let to_copy = &destination.0;
             if unlike(dst, src) {
                 return;
             }
@@ -1171,7 +1172,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
-            ensure_state_copy(list, &to_copy, COPY_DEST);
+            ensure_state_copy(list, to_copy, COPY_DEST);
             ensure_state_copy(list, &from_copy, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}, source mip range {tail:?}"));
@@ -1308,7 +1309,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
-        let Some(to_copy) = crate::resource::host_copy(dst.resource) else {
+        let Some(destination) = crate::resource::texture_write(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -1345,8 +1346,9 @@ extern "system" fn copy_texture_region(
         if unlike(dst.resource, src.resource) {
             return;
         }
+        let to_copy = &destination.0;
         let to = &to_copy.texture;
-        let Some(to_location) = dst.for_host_texture(&to_copy) else {
+        let Some(to_location) = dst.for_host_texture(to_copy) else {
             return;
         };
         let mut from = src;
@@ -1437,7 +1439,7 @@ extern "system" fn copy_texture_region(
             // One a list uploaded, or a draw sampled, holds the title's.
             if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
                 if let Some(host) = crate::host::host() {
-                    ensure_state_copy(list, &to_copy, COPY_DEST);
+                    ensure_state_copy(list, to_copy, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
                     crate::texture::zeros(list, host, to);
                 }
@@ -1446,7 +1448,7 @@ extern "system" fn copy_texture_region(
             }
             // (Done before the title's copy writes over it.)
             if list.used(dst.resource as usize) {
-                ensure_state_copy(list, &to_copy, COPY_SOURCE);
+                ensure_state_copy(list, to_copy, COPY_SOURCE);
             }
         }
         // A destination made level by level gets the level's memory ahead
@@ -1459,7 +1461,7 @@ extern "system" fn copy_texture_region(
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
-        ensure_state_copy(list, &to_copy, if in_place.is_some() { COPY_SOURCE } else { COPY_DEST });
+        ensure_state_copy(list, to_copy, if in_place.is_some() { COPY_SOURCE } else { COPY_DEST });
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
@@ -1662,8 +1664,8 @@ extern "system" fn resolve(
 ) {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
-        && let (Some(to_copy), Some(from_copy)) = (
-            crate::resource::host_copy(dst),
+        && let (Some(destination), Some(from_copy)) = (
+            crate::resource::texture_write(dst),
             crate::resource::host_copy(src),
         )
     {
@@ -1671,6 +1673,7 @@ extern "system" fn resolve(
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
+        let to_copy = &destination.0;
         let (to, from) = (&to_copy.texture, &from_copy.texture);
         if unlike(dst, src) || to.as_raw() == from.as_raw() {
             return;
@@ -1696,7 +1699,7 @@ extern "system" fn resolve(
         list.twin_use(src, false, false);
         // As for a copy (`crate::tiles`).
         crate::texture::card_writes(list, dst, to, Some(dst_sub));
-        ensure_state_copy(list, &to_copy, RESOLVE_DEST);
+        ensure_state_copy(list, to_copy, RESOLVE_DEST);
         ensure_state_copy(list, &from_copy, RESOLVE_SOURCE);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
