@@ -2,6 +2,13 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.16
+
+- Keep existing memory mappings intact when a contiguous or scattered request contains an invalid physical page (`e5501b`, `9e8f10`).
+- Reduce work under texture pool and staging locks, and reuse buffer update storage while preserving GPU-written bytes (`3204a7`, `60158e`, `28c81f`, `8dbb63`).
+- Preserve complete PSO cache snapshots during concurrent saves and defer buffered saves under RAM or commit pressure (`1397c6`, `fcbbf4`).
+- Record texture sweep work and final DXGI presentation outcomes in frame captures and benchmark reports (`bf7b8e`, `8b8911`).
+
 ## v0.1.0-preview.15
 
 - Preserve GPU-written mips when a view requests a larger texture and protect the same backing during shared-memory reclaim (`dd8c97`, `208a84`).
