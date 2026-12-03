@@ -2664,7 +2664,7 @@ impl State {
                             readable(list, sampled.kind, &view);
                             let failed = crate::residency::take_staging_deferred() || crate::residency::upload_refused();
                             if !was_staged {
-                                crate::texture::unstage(resource);
+                                drop(crate::texture::unstage(resource as usize));
                             }
                             if failed {
                                 host.restore_pending_list_flip(item);
@@ -2912,7 +2912,7 @@ impl State {
                 None
             };
             if !was_staged {
-                crate::texture::unstage(resource);
+                drop(crate::texture::unstage(resource as usize));
             }
             if let Some(why) = why {
                 n[8] += 1;
@@ -3806,7 +3806,7 @@ impl State {
                 let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
                 memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
             });
-            rest(6, || crate::texture::unstage(resource));
+            rest(6, || drop(crate::texture::unstage(resource as usize)));
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
             if since_asked >= 32 << 20 && (room || pc_room) {

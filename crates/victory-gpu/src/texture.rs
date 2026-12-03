@@ -735,10 +735,7 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&resource);
-    }
+    drop(unstage(resource));
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
@@ -1947,14 +1944,30 @@ impl Staging {
     }
 }
 
-/// Lets go of a title texture's staging buffer (lists that recorded an
-/// upload from it hold it until they have run); the next upload makes one
-/// anew.
-pub(crate) fn unstage(resource: This) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
+/// Detaches the upload state while the caller invalidates the host copy.
+/// The caller releases the returned reference outside its lock.
+pub(crate) fn unstage(resource: usize) -> Option<Arc<Staging>> {
+    take_staging(&STAGING, resource)
+}
+
+fn take_staging<T>(table: &Mutex<Option<HashMap<usize, T>>>, resource: usize) -> Option<T> {
+    table.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&resource)
+}
+
+#[test]
+fn detaching_staging_releases_its_lock_before_destruction() {
+    type Table = Mutex<Option<HashMap<usize, Probe>>>;
+    struct Probe(std::sync::Weak<Table>);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let table = self.0.upgrade().unwrap();
+            let map = table.try_lock().expect("drop can enter the driver");
+            assert!(!map.as_ref().unwrap().contains_key(&1));
+        }
     }
+    let table = Arc::new(Mutex::new(Some(HashMap::new())));
+    table.lock().unwrap().as_mut().unwrap().insert(1, Probe(Arc::downgrade(&table)));
+    drop(take_staging(&table, 1).unwrap());
 }
 
 /// Where a staged title texture's memory is: address and bytes.
@@ -2310,8 +2323,8 @@ fn staging(
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
+    let mut table = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = table.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize))
         && s.first <= first.max(copy.base)
         && s.serial == copy.serial
@@ -2416,7 +2429,9 @@ fn staging(
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
-    map.insert(resource as usize, s.clone());
+    let replaced = map.insert(resource as usize, s.clone());
+    drop(table);
+    drop(replaced);
     Some(s)
 }
 

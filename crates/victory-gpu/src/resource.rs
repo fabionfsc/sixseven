@@ -1471,13 +1471,15 @@ pub(crate) fn want_level(this: This, first: u32) {
     }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
-    crate::texture::unstage(this);
+    let staging = crate::texture::unstage(this as usize);
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
         IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).remove(this as usize);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
+    drop(made);
+    drop(staging);
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -2545,7 +2547,7 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>) {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago_at(now, used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
-        let gone = {
+        let (gone, staging) = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 texture_matches_sweep_target(most != u64::MAX, memory_is_uma, host.in_pc)
@@ -2557,7 +2559,7 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>) {
             if idle {
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
+                let staging = crate::texture::unstage(at);
                 r.host.wanted.store(u32::MAX, Relaxed);
                 // Not used since: the looks pass it by (`used == 0`) until
                 // a use makes its copy again. Kept, it stayed idle and every
@@ -2565,14 +2567,15 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>) {
                 // to let go: a look cost 3 ms after a minute and 14 ms after
                 // 30 (issue #12). The next use stamps it under this lock.
                 r.host.used.store(0, Relaxed);
+                r.host.gone.store(true, Relaxed);
                 IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).remove(at);
-                made.take()
+                (made.take(), staging)
             } else {
-                None
+                (None, None)
             }
         };
+        drop(staging);
         if let Some((host, _)) = gone {
-            r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -2684,11 +2687,14 @@ fn trim_shared_textures(
         }
         // As the sweep lets one go (`let_go_idle`): its staging state with
         // it, under the lock, so that the next use uploads it again.
-        crate::texture::unstage(at as This);
+        let staging = crate::texture::unstage(at);
         r.host.wanted.store(u32::MAX, Relaxed);
         r.host.used.store(0, Relaxed);
-        if let Some((host, _)) = made.take() {
-            r.host.gone.store(true, Relaxed);
+        r.host.gone.store(true, Relaxed);
+        let gone = made.take();
+        drop(made);
+        drop(staging);
+        if let Some((host, _)) = gone {
             went += 1;
             bytes += host.bytes;
             crate::host::retire(host);
