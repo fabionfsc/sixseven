@@ -2425,15 +2425,12 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
-/// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
+/// `VICTORY_TEXTURE_SWEEP=0` keeps current copies. Replaced copies still
+/// retire after their grace period.
 #[cfg(windows)]
 pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
-        return;
-    }
     let began = std::time::Instant::now();
     // Copies replaced by ones with more levels, as any let go.
     {
@@ -2445,6 +2442,10 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>) {
         for (_, made) in gone {
             crate::host::retire(made);
         }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
+        return;
     }
     let host = crate::host::host();
     let memory = host.and_then(crate::host::Host::video_memory);
