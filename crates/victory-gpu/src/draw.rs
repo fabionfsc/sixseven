@@ -2659,13 +2659,9 @@ impl State {
                             && !crate::texture::ahead::there(resource)
                             && (sync.is_some() || !crate::texture::unchanged(resource, first))
                         {
-                            let was_staged = crate::texture::is_staged(resource);
                             let _ = crate::residency::take_staging_deferred();
-                            readable(list, sampled.kind, &view);
+                            readable_with_cache(list, sampled.kind, &view, crate::texture::StagingCache::ReuseOnly);
                             let failed = crate::residency::take_staging_deferred() || crate::residency::upload_refused();
-                            if !was_staged {
-                                drop(crate::texture::unstage(resource as usize));
-                            }
                             if failed {
                                 host.restore_pending_list_flip(item);
                                 continue;
@@ -2898,10 +2894,9 @@ impl State {
                 sync.publish.push((index, handle, key));
                 continue;
             }
-            let was_staged = crate::texture::is_staged(resource);
             let _ = crate::residency::take_staging_deferred();
             crate::texture::UPLOAD_STAGED.set(false);
-            readable(list, ResourceType::Srv, &view);
+            readable_with_cache(list, ResourceType::Srv, &view, crate::texture::StagingCache::ReuseOnly);
             let why = if crate::residency::take_staging_deferred() {
                 Some("its staging buffer was deferred")
             } else if crate::residency::upload_refused() {
@@ -2911,9 +2906,6 @@ impl State {
             } else {
                 None
             };
-            if !was_staged {
-                drop(crate::texture::unstage(resource as usize));
-            }
             if let Some(why) = why {
                 n[8] += 1;
                 bake_source_failed(index, &view, why);
@@ -5946,6 +5938,10 @@ impl RecordHash {
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    readable_with_cache(list, kind, view, crate::texture::StagingCache::Keep);
+}
+
+fn readable_with_cache(list: &HostList, kind: ResourceType, view: &View, cache: crate::texture::StagingCache) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -5988,7 +5984,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
                     _ => 0,
                 };
-                crate::texture::upload_from(list, *resource as This, t, first);
+                crate::texture::upload_from(list, *resource as This, t, first, cache);
             }
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(*resource as This, false, false);

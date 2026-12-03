@@ -830,7 +830,7 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, copy: &Arc<crate::resource::HostTexture>) {
-    upload_from(list, resource, copy, 0);
+    upload_from(list, resource, copy, 0, StagingCache::Keep);
 }
 
 thread_local! {
@@ -945,11 +945,18 @@ thread_local! {
     pub(crate) static UPLOAD_STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum StagingCache {
+    Keep,
+    ReuseOnly,
+}
+
 pub(crate) fn upload_from(
     list: &HostList,
     resource: This,
     copy: &Arc<crate::resource::HostTexture>,
     first: u32,
+    cache: StagingCache,
 ) {
     let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
@@ -966,7 +973,7 @@ pub(crate) fn upload_from(
         return;
     }
     ahead::listed(&copy.ahead);
-    let Some(staging) = staging(resource, copy, first, |_| true) else {
+    let Some(staging) = staging(resource, copy, first, cache, |_| true) else {
         return;
     };
     let note = || {
@@ -2359,6 +2366,7 @@ fn staging(
     resource: This,
     copy: &crate::resource::HostTexture,
     first: u32,
+    cache: StagingCache,
     admit: impl FnOnce(u64) -> bool,
 ) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
@@ -2477,6 +2485,11 @@ fn staging(
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
+    // A one-off bake owns a missing upload through its command list.
+    // Publishing it and later removing it would race with live recordings.
+    if matches!(cache, StagingCache::ReuseOnly) {
+        return Some(s);
+    }
     // An older recording can use its new staging buffer locally. Keep the
     // newer cached entry available to recordings that use the current copy.
     let replaced = match map.entry(resource as usize) {

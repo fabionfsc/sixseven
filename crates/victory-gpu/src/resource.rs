@@ -6003,6 +6003,12 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(list.transition_copy(&copy, COPY_SOURCE).is_none());
         // Exercise the direct recorder even if prelude uploads were requested.
         let was_baking = crate::texture::BAKING.replace(true);
+        let bake = host.new_list().unwrap();
+        crate::texture::upload_from(&bake, texture, &more, 0, crate::texture::StagingCache::ReuseOnly);
+        assert!(crate::texture::upload_listed(&bake, &more, 0));
+        assert_eq!(crate::texture::cached_staging_serial(texture), None);
+        assert_eq!(bake.transition_copy(&more, COPY_SOURCE).map(|(_, before)| before), Some(COPY_DEST));
+        drop(bake);
         crate::texture::upload(&newer_list, texture, &more);
         assert_eq!(crate::texture::cached_staging_serial(texture), Some(more.serial));
         crate::texture::upload(&list, texture, &copy);

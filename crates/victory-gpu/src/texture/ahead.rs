@@ -126,7 +126,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     super::PICKING.set(Some(there));
     let mut reservation = None;
-    let staging = super::staging(resource, &copy, first, |bytes| {
+    let staging = super::staging(resource, &copy, first, super::StagingCache::Keep, |bytes| {
         reservation = StagingReservation::new(&STAGING_IN_FLIGHT, bytes, most);
         reservation.is_some()
     });
@@ -481,7 +481,7 @@ mod tests {
             return;
         }
         assert!(!there(texture));
-        assert!(super::super::staging(texture, &copy, 0, |_| false).is_none());
+        assert!(super::super::staging(texture, &copy, 0, super::super::StagingCache::Keep, |_| false).is_none());
         assert!(!super::super::is_staged(texture));
         let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
         let (told, heard) = std::sync::mpsc::channel();
