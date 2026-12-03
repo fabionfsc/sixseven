@@ -52,6 +52,7 @@ impl<'a> Csv<'a> {
 struct Frame {
     elapsed_ms: f64,
     frame_ms: f64,
+    present: Option<PresentOutcome>,
     draws: Option<u64>,
     skipped_work: [Option<u64>; SKIPPED_WORK_COLUMNS.len()],
     urgent_sweeps: Option<u64>,
@@ -62,6 +63,36 @@ struct Frame {
     allocation_oom: [Option<u64>; ALLOCATION_OOM_COLUMNS.len()],
     reclaimed_bytes: [Option<u64>; RECLAIM_BYTES_COLUMNS.len()],
     texture_activity: [Option<u64>; TEXTURE_ACTIVITY_COLUMNS.len()],
+}
+
+#[derive(Clone, Copy)]
+enum PresentOutcome {
+    Accepted,
+    Held,
+    Occluded,
+    Failed,
+    OtherStatus,
+}
+
+const PRESENT_OUTCOME_LABELS: [&str; 5] = [
+    "Accepted DXGI presents",
+    "Held presents",
+    "Occluded presents",
+    "Failed presents",
+    "Other DXGI status",
+];
+
+impl PresentOutcome {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "accepted" => Ok(Self::Accepted),
+            "held" => Ok(Self::Held),
+            "occluded" => Ok(Self::Occluded),
+            "failed" => Ok(Self::Failed),
+            "other_status" => Ok(Self::OtherStatus),
+            _ => anyhow::bail!("invalid present outcome {value:?}"),
+        }
+    }
 }
 
 const RECLAIM_BYTES_COLUMNS: [(&str, &str); 8] = [
@@ -135,6 +166,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
     let csv = Csv::parse(text).with_context(|| format!("parsing {}", path.display()))?;
     let elapsed = csv.column("elapsed_ms")?;
     let duration = csv.column("frame_ms")?;
+    let present = csv.column("present_outcome").ok();
     let draws = csv.column("draws").ok();
     let skipped_columns = SKIPPED_WORK_COLUMNS.map(|(name, _)| csv.column(name).ok());
     let urgent = csv.column("urgent_memory_sweeps").ok();
@@ -167,6 +199,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
             Ok(Frame {
                 elapsed_ms: milliseconds(row[elapsed])?,
                 frame_ms: milliseconds(row[duration])?,
+                present: present.map(|column| PresentOutcome::parse(row[column])).transpose()?,
                 draws: draws.map(|column| row[column].parse()).transpose()?,
                 skipped_work,
                 urgent_sweeps: urgent
@@ -390,6 +423,7 @@ impl TimeSamples {
 
 struct Timing {
     count: usize,
+    present: Option<PresentTiming>,
     draws: Option<u64>,
     skipped_work: [Option<u64>; SKIPPED_WORK_COLUMNS.len()],
     average_fps: Option<f64>,
@@ -410,6 +444,13 @@ struct Timing {
     allocation_oom: [Option<u64>; ALLOCATION_OOM_COLUMNS.len()],
     reclaimed_bytes: [Option<u64>; RECLAIM_BYTES_COLUMNS.len()],
     texture_activity: [Option<u64>; TEXTURE_ACTIVITY_COLUMNS.len()],
+}
+
+#[derive(Default)]
+struct PresentTiming {
+    counts: [u64; PRESENT_OUTCOME_LABELS.len()],
+    accepted_per_second: Option<f64>,
+    longest_gap_ms: Option<f64>,
 }
 
 struct FpsLow {
@@ -433,6 +474,8 @@ fn fps_low(sorted_times: &[f64], denominator: usize) -> FpsLow {
 
 fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let mut times = Vec::new();
+    let mut presents = None;
+    let mut last_accepted = None;
     let mut draws: Option<u64> = None;
     let mut skipped_work = [None::<u64>; SKIPPED_WORK_COLUMNS.len()];
     let mut urgent_sweeps: Option<u64> = None;
@@ -451,6 +494,16 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
             && frame.start_ms() + START_ROUNDING_MS >= start
     }) {
         times.push(frame.frame_ms);
+        if let Some(outcome) = frame.present {
+            let presents = presents.get_or_insert_with(PresentTiming::default);
+            presents.counts[outcome as usize] += 1;
+            if matches!(outcome, PresentOutcome::Accepted)
+                && let Some(previous) = last_accepted.replace(frame.elapsed_ms)
+            {
+                let gap = frame.elapsed_ms - previous;
+                presents.longest_gap_ms = Some(presents.longest_gap_ms.map_or(gap, |old| old.max(gap)));
+            }
+        }
         if let Some(recorded) = frame.draws {
             draws = Some(draws.unwrap_or(0).saturating_add(recorded));
         }
@@ -491,12 +544,19 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     }
     let count = times.len();
     ensure!(count > 0, "no frames in the selected interval");
+    if let Some(presents) = &mut presents {
+        let elapsed = times.iter().sum::<f64>();
+        if elapsed > 0.0 {
+            presents.accepted_per_second = Some(presents.counts[PresentOutcome::Accepted as usize] as f64 * 1000.0 / elapsed);
+        }
+    }
     times.sort_unstable_by(f64::total_cmp);
     let percentile = |p: usize| times[(count * p).div_ceil(1000) - 1];
     let above =
         |ms| 100.0 * (count - times.partition_point(|time| *time <= ms)) as f64 / count as f64;
     Ok(Timing {
         count,
+        present: presents,
         draws,
         skipped_work,
         average_fps: average_fps(&times),
@@ -554,7 +614,7 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         end / 1000.0
     );
     println!("{:<32} {:>12} {:>12}", "Metric", "Baseline", "Candidate");
-    row("Rendered frames", a_timing.count, b_timing.count);
+    row("Runtime frame samples", a_timing.count, b_timing.count);
     let optional_count = |value: Option<u64>| value.map_or_else(|| "—".into(), |n| n.to_string());
     let draws_per_frame = |timing: &Timing| {
         timing
@@ -579,19 +639,35 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         );
     }
     let fps = |value: Option<f64>| value.map_or_else(|| "—".into(), |n| format!("{n:.2}"));
+    let a_present = a_timing.present.as_ref();
+    let b_present = b_timing.present.as_ref();
+    if a_present.is_some() || b_present.is_some() {
+        for (i, label) in PRESENT_OUTCOME_LABELS.into_iter().enumerate() {
+            row(label, optional_count(a_present.map(|p| p.counts[i])), optional_count(b_present.map(|p| p.counts[i])));
+        }
+        row(
+            "Accepted DXGI presents/s",
+            fps(a_present.and_then(|p| p.accepted_per_second)),
+            fps(b_present.and_then(|p| p.accepted_per_second)),
+        );
+        let gap = |present: Option<&PresentTiming>| {
+            present.and_then(|p| p.longest_gap_ms).map_or_else(|| "—".into(), |ms| format!("{ms:.3}"))
+        };
+        row("Longest accepted gap (ms)", gap(a_present), gap(b_present));
+    }
     row(
-        "Average FPS",
+        "Average FPS (runtime)",
         fps(a_timing.average_fps),
         fps(b_timing.average_fps),
     );
     let low = |value: &FpsLow| format!("{} ({})", fps(value.fps), value.frames);
     row(
-        "1% low FPS (frames)",
+        "1% low FPS (runtime samples)",
         low(&a_timing.low_1),
         low(&b_timing.low_1),
     );
     row(
-        "0.1% low FPS (frames)",
+        "0.1% low FPS (runtime samples)",
         low(&a_timing.low_point_1),
         low(&b_timing.low_point_1),
     );
@@ -964,6 +1040,7 @@ mod tests {
         let frames = [1.0, 10.0, 30.0, 51.0, 101.0, 150.0].map(|frame_ms| Frame {
             elapsed_ms: frame_ms * 10.0,
             frame_ms,
+            present: None,
             draws: None,
             skipped_work: [None; SKIPPED_WORK_COLUMNS.len()],
             urgent_sweeps: None,
@@ -986,6 +1063,40 @@ mod tests {
     }
 
     #[test]
+    fn present_counts_and_gaps_capture_held_and_failed_runtime_frames() {
+        let path = Path::new("frames.csv");
+        let frames = parse_frames(
+            concat!(
+                "elapsed_ms,frame_ms,present_outcome\n",
+                "10,10,accepted\n",
+                "20,10,accepted\n",
+                "30,10,held\n",
+                "40,10,occluded\n",
+                "50,10,failed\n",
+                "60,10,other_status\n",
+                "70,10,accepted\n",
+                "80,10,held\n",
+                "90,10,failed\n",
+            ),
+            path,
+        )
+        .unwrap();
+        let measured = timing(&frames, 10.0, 80.0).unwrap();
+        assert_eq!(measured.average_fps, Some(100.0));
+        let present = measured.present.unwrap();
+        assert_eq!(present.counts, [2, 2, 1, 1, 1]);
+        assert_eq!(present.accepted_per_second, Some(2000.0 / 70.0));
+        assert_eq!(present.longest_gap_ms, Some(50.0));
+
+        let held = timing(&frames, 70.0, 80.0).unwrap().present.unwrap();
+        assert_eq!(held.accepted_per_second, Some(0.0));
+        assert_eq!(held.longest_gap_ms, None);
+
+        let legacy = parse_frames("elapsed_ms,frame_ms\n10,10\n", path).unwrap();
+        assert!(timing(&legacy, 0.0, 10.0).unwrap().present.is_none());
+    }
+
+    #[test]
     fn fps_uses_elapsed_time_and_the_slowest_frame_intervals() {
         let mut elapsed_ms = 0.0;
         let frames: Vec<_> = std::iter::repeat_n(10.0, 1980)
@@ -996,6 +1107,7 @@ mod tests {
                 Frame {
                     elapsed_ms,
                     frame_ms,
+                    present: None,
                     draws: None,
                     skipped_work: [None; SKIPPED_WORK_COLUMNS.len()],
                     urgent_sweeps: None,

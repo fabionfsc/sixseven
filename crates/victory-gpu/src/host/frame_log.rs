@@ -4,6 +4,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use super::PresentResult;
+
 #[derive(Default)]
 pub(super) struct MemorySample {
     pub(super) ram_and_commit: Option<[u64; 2]>,
@@ -139,7 +141,7 @@ impl FrameLog {
         let mut file = BufWriter::new(File::create_new(path)?);
         writeln!(
             file,
-            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes"
+            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes,present_outcome,present_hresult,present_retried"
         )?;
         let memory = MemoryLog::create(path, now)
             .inspect_err(
@@ -161,6 +163,7 @@ impl FrameLog {
         &mut self,
         now: Instant,
         drawn: u64,
+        present: PresentResult,
         reclaim: ReclaimSample,
         memory_sample: impl FnOnce() -> MemorySample,
     ) -> io::Result<()> {
@@ -210,12 +213,18 @@ impl FrameLog {
         let [local_target, local_retired, shared_target, shared_retired] = std::array::from_fn(|i| {
             reclaim.texture_sweep_bytes[i].saturating_sub(self.reclaim.texture_sweep_bytes[i])
         });
-        writeln!(
+        write!(
             self.file,
-            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes},{sweep_us},{fence_wait_us},{no_retry},{recovered},{retry_failed},{sweep_idle_bytes},{oom_idle_bytes},{sweep_copy_bytes},{oom_copy_bytes},{concurrent_recovered},{concurrent_failed},{sweep_settle_us},{refresh_deferred},{refresh_short},{dropped},{indirect},{omitted},{new_local_heaps},{sampled_commits},{local_candidates},{local_visited},{shared_visited},{local_target},{local_retired},{shared_target},{shared_retired}",
+            "{},{elapsed:.3},{ms:.3},{},{completed_sweeps},{retired_bytes},{sweep_us},{fence_wait_us},{no_retry},{recovered},{retry_failed},{sweep_idle_bytes},{oom_idle_bytes},{sweep_copy_bytes},{oom_copy_bytes},{concurrent_recovered},{concurrent_failed},{sweep_settle_us},{refresh_deferred},{refresh_short},{dropped},{indirect},{omitted},{new_local_heaps},{sampled_commits},{local_candidates},{local_visited},{shared_visited},{local_target},{local_retired},{shared_target},{shared_retired},{}",
             self.frame,
-            drawn.saturating_sub(self.drawn)
+            drawn.saturating_sub(self.drawn),
+            present.outcome()
         )?;
+        if let Some(status) = present.status {
+            writeln!(self.file, ",{:#010x},{}", status.0 as u32, u8::from(present.retried))?;
+        } else {
+            writeln!(self.file, ",,0")?;
+        }
         let sample_due = self
             .memory
             .as_ref()
@@ -285,6 +294,7 @@ mod tests {
         log.present(
             start + Duration::from_millis(12),
             14,
+            PresentResult { status: Some(windows::Win32::Foundation::S_OK), retried: true },
             ReclaimSample {
                 urgent_sweeps: 4,
                 shared_texture_bytes: 10,
@@ -312,6 +322,7 @@ mod tests {
         log.present(
             start + Duration::from_millis(27),
             19,
+            PresentResult::default(),
             ReclaimSample {
                 urgent_sweeps: 6,
                 shared_texture_bytes: 10,
@@ -344,6 +355,7 @@ mod tests {
         log.present(
             start + Duration::from_millis(30),
             19,
+            PresentResult { status: Some(windows::Win32::Foundation::DXGI_STATUS_OCCLUDED), retried: false },
             ReclaimSample {
                 urgent_sweeps: 6,
                 shared_texture_bytes: 73,
@@ -379,10 +391,10 @@ mod tests {
         assert_eq!(
             csv,
             concat!(
-                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes\n",
-                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0\n",
-                "2,27.000,15.000,5,2,0,320,500,0,2,0,1000,10,50,0,1,0,80,3,0,3,2,4,2,0,17,4,3,1024,700,512,0\n",
-                "3,30.000,3.000,0,0,63,0,0,2,0,2,0,500,0,210,0,1,0,0,2,4,0,1,0,4,0,0,1,0,0,256,63\n"
+                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes,present_outcome,present_hresult,present_retried\n",
+                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,accepted,0x00000000,1\n",
+                "2,27.000,15.000,5,2,0,320,500,0,2,0,1000,10,50,0,1,0,80,3,0,3,2,4,2,0,17,4,3,1024,700,512,0,held,,0\n",
+                "3,30.000,3.000,0,0,63,0,0,2,0,2,0,500,0,210,0,1,0,0,2,4,0,1,0,4,0,0,1,0,0,256,63,occluded,0x087a0001,0\n"
             )
         );
     }
@@ -393,7 +405,7 @@ mod tests {
         let path = dir.path().join("frames.csv");
         let start = Instant::now();
         let mut log = FrameLog::create(&path, start, 0, ReclaimSample::default()).unwrap();
-        log.present(start, 0, ReclaimSample::default(), || MemorySample {
+        log.present(start, 0, PresentResult::default(), ReclaimSample::default(), || MemorySample {
             ram_and_commit: Some([10, 20]),
             process_memory: [Some(5), None],
             system_commit: Some([50, 200]),
@@ -417,6 +429,7 @@ mod tests {
         log.present(
             start + Duration::from_millis(999),
             0,
+            PresentResult::default(),
             ReclaimSample::default(),
             || panic!("sampled early"),
         )
@@ -424,6 +437,7 @@ mod tests {
         log.present(
             start + Duration::from_secs(1),
             0,
+            PresentResult::default(),
             ReclaimSample::default(),
             MemorySample::default,
         )
@@ -451,7 +465,7 @@ mod tests {
         std::fs::write(&memory, "prior").unwrap();
         let start = Instant::now();
         let mut log = FrameLog::create(&path, start, 0, ReclaimSample::default()).unwrap();
-        log.present(start, 0, ReclaimSample::default(), || {
+        log.present(start, 0, PresentResult::default(), ReclaimSample::default(), || {
             panic!("memory output was unavailable")
         })
         .unwrap();

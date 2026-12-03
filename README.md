@@ -62,6 +62,8 @@ The report uses complete frame intervals and reads any matching memory CSVs. Ave
 
 Recorded draws and skipped work help identify differences in rendering workload between captures. The report shows dropped commands, dropped indirect executions, and requests to intentionally omitted pipelines. These counters can overlap. Check the scene output as well.
 
+Frame timing describes the runtime loop. New captures also record held, occluded and failed presents, the final DXGI result, and retries without tearing. The report gives the rate of successful DXGI presents and the longest interval between them. Measure display cadence separately.
+
 ## Report a problem
 
 Include the SixSeven version, Windows version, RAM, GPU and driver, selected profile, and the steps or scene where the problem occurs. Attach the log from that run. For stutter or memory pressure, enable **Frame timing CSV** before reproducing the issue and attach both CSVs from the same run. [Open an issue](https://github.com/fabionfsc/sixseven/issues/new).

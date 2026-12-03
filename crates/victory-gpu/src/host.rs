@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, LUID, RECT, WPARAM};
+use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HANDLE, HWND, LPARAM, LRESULT, LUID, RECT, S_OK, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -11605,6 +11605,74 @@ fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
     if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
+#[derive(Clone, Copy, Default)]
+struct PresentResult {
+    status: Option<HRESULT>,
+    retried: bool,
+}
+
+impl PresentResult {
+    fn outcome(self) -> &'static str {
+        match self.status {
+            None => "held",
+            Some(S_OK) => "accepted",
+            Some(DXGI_STATUS_OCCLUDED) => "occluded",
+            Some(status) if status.is_err() => "failed",
+            Some(_) => "other_status",
+        }
+    }
+}
+
+fn present_with_tearing(tearing: &mut bool, mut present: impl FnMut(DXGI_PRESENT) -> HRESULT) -> PresentResult {
+    let status = present(if *tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+    if status.is_err() && *tearing {
+        tracing::warn!(error = ?status, "a present shown at once was refused: frames wait for the refresh from here on");
+        *tearing = false;
+        PresentResult { status: Some(present(DXGI_PRESENT(0))), retried: true }
+    } else {
+        PresentResult { status: Some(status), retried: false }
+    }
+}
+
+#[test]
+fn present_outcome_uses_the_final_dxgi_status() {
+    use windows::Win32::Foundation::{E_FAIL, S_FALSE};
+
+    for (status, outcome) in [
+        (S_OK, "accepted"),
+        (DXGI_STATUS_OCCLUDED, "occluded"),
+        (E_FAIL, "failed"),
+        (S_FALSE, "other_status"),
+    ] {
+        let mut flags = [DXGI_PRESENT_ALLOW_TEARING, DXGI_PRESENT(0)].into_iter();
+        let mut tearing = true;
+        let result = present_with_tearing(&mut tearing, |flag| {
+            assert_eq!(Some(flag), flags.next());
+            if flag == DXGI_PRESENT_ALLOW_TEARING { E_FAIL } else { status }
+        });
+        assert!(!tearing);
+        assert!(result.retried);
+        assert_eq!(flags.next(), None);
+        assert_eq!(result.status, Some(status));
+        assert_eq!(result.outcome(), outcome);
+    }
+    let failed = present_with_tearing(&mut false, |flag| {
+        assert_eq!(flag, DXGI_PRESENT(0));
+        E_FAIL
+    });
+    assert!(!failed.retried);
+    assert_eq!(failed.outcome(), "failed");
+    let mut tearing = true;
+    let occluded = present_with_tearing(&mut tearing, |flag| {
+        assert_eq!(flag, DXGI_PRESENT_ALLOW_TEARING);
+        DXGI_STATUS_OCCLUDED
+    });
+    assert!(tearing);
+    assert!(!occluded.retried);
+    assert_eq!(occluded.outcome(), "occluded");
+    assert_eq!(PresentResult::default().outcome(), "held");
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 /// Logs how even the frames since the last line were: the median, the 95th
@@ -11679,8 +11747,8 @@ impl Meter {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
 
-    /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    /// Counts a runtime frame and records its presentation outcome.
+    fn frame(&mut self, hwnd: HWND, present: PresentResult) {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -11692,7 +11760,7 @@ impl Meter {
         }
         let now = std::time::Instant::now();
         if let Some(log) = &mut self.frame_log
-            && let Err(error) = log.present(now, crate::draw::drawn(), sample_frame_reclaim(), sample_frame_memory)
+            && let Err(error) = log.present(now, crate::draw::drawn(), present, sample_frame_reclaim(), sample_frame_memory)
         {
             tracing::warn!(%error, "stopped writing frame CSV");
             self.frame_log = None;
@@ -12464,7 +12532,7 @@ impl Host {
             let mut showing = crate::timeline::span("the host's Present");
             // A first start's frames that lack the pipelines being made: the
             // last whole picture stays (`crate::pipeline::hold_present`).
-            if !crate::pipeline::hold_present() {
+            let result = if !crate::pipeline::hold_present() {
                 // Frame generation: the frame's markers, constants and tags.
                 let presenting = crate::streamline::present_begins(
                     frame,
@@ -12475,20 +12543,17 @@ impl Host {
                     },
                 );
                 let called = crate::streamline::present_called(&presenting);
-                let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
-                if shown.is_err() && p.presents_tearing {
-                    // Refused (full screen, say): at the next refresh from here on.
-                    tracing::warn!(error = ?shown, "a present shown at once was refused: frames wait for the refresh from here on");
-                    p.presents_tearing = false;
-                    let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
-                }
+                let result = present_with_tearing(&mut p.presents_tearing, |flags| p.swap_chain.Present(0, flags));
                 crate::streamline::present_returned(called);
                 crate::streamline::present_ends(presenting);
-            }
+                result
+            } else {
+                PresentResult::default()
+            };
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, result);
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
