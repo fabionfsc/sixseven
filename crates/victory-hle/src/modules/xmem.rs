@@ -1269,6 +1269,26 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     {
         arrange(base, pages);
     }
+    let Some(pages) = pages else {
+        return map_slices(address, n, &[], lazy);
+    };
+    // Pin the backing of every requested page before changing the range.
+    let slices = {
+        let table = page_table();
+        pages.iter().map(|page| table.pages.get(page).cloned().ok_or(*page)).collect::<Result<Vec<_>, _>>()
+    };
+    match slices {
+        Ok(slices) => map_slices(address, n, &slices, lazy),
+        Err(page) => {
+            tracing::warn!(page, "XMemMapPhysicalPages: unknown page");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Replaces `n` pages with already resolved slices, or unmaps when empty.
+fn map_slices(address: *mut c_void, n: usize, slices: &[Slice], lazy: bool) -> *mut c_void {
+    let base = address as usize;
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
@@ -1283,25 +1303,9 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
-    let Some(pages) = pages else {
-        unmap(&mut physical, base, n * PAGE);
-        return address;
-    };
-    // Pin the backing of every requested page before changing the range.
-    let slices = {
-        let table = page_table();
-        pages.iter().map(|page| table.pages.get(page).cloned().ok_or(*page)).collect::<Result<Vec<_>, _>>()
-    };
-    let slices = match slices {
-        Ok(slices) => slices,
-        Err(page) => {
-            tracing::warn!(page, "XMemMapPhysicalPages: unknown page");
-            return std::ptr::null_mut();
-        }
-    };
     unmap(&mut physical, base, n * PAGE);
     let mut i = 0;
-    while i < n {
+    while i < slices.len() {
         let first = &slices[i];
         // One view per run of consecutive slices of one section.
         let run = 1 + slices[i + 1..]
@@ -1328,33 +1332,13 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
-    if side_by_side() > 1 && n > 1 {
-        // Read before any lock is taken, as in `XMemMapPhysicalPages`.
-        let wanted: Vec<(usize, usize)> = (0..n)
-            // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-            .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
-            .collect();
-        if wanted.iter().all(|w| w.0 % PAGE == 0) {
-            return scatter(&wanted).into();
-        }
-    }
-    for i in 0..n {
+    // Read before any lock is taken, as in `XMemMapPhysicalPages`.
+    let wanted: Vec<(usize, usize)> = (0..n)
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
-        let (address, page) = unsafe {
-            (
-                *addresses.add(i),
-                if pages.is_null() || *pages.add(i) == 0 {
-                    std::ptr::null()
-                } else {
-                    pages.add(i)
-                },
-            )
-        };
-        if XMemMapPhysicalPages(address, 1, page).is_null() {
-            return 0;
-        }
-    }
-    1
+        .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
+        .collect();
+    let parallel = side_by_side() > 1 && n > 1 && wanted.iter().all(|&(to, _)| to % PAGE == 0);
+    scatter(&wanted, parallel).into()
 }
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
@@ -1575,7 +1559,39 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
 
 /// Maps (page number not 0) or unmaps each address; false if a page is not
 /// the title's or the host refuses one.
-fn scatter(wanted: &[(usize, usize)]) -> bool {
+fn scatter(wanted: &[(usize, usize)], parallel: bool) -> bool {
+    let resolved = {
+        let table = page_table();
+        wanted.iter().map(|&(_, page)| {
+            if page == 0 {
+                Ok(None)
+            } else {
+                table.pages.get(&page).cloned().map(Some).ok_or(page)
+            }
+        }).collect::<Result<Vec<_>, _>>()
+    };
+    let slices = match resolved {
+        Ok(slices) => slices,
+        Err(page) => {
+            tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
+            return false;
+        }
+    };
+    if !parallel {
+        let lazy = lazy_views() || soft_views() & SOFT_POOL != 0;
+        for ((to, number), slice) in wanted.iter().copied().zip(slices) {
+            let slice = if port_on() && slice.is_some() {
+                arrange(to, &[number]);
+                page_table().pages.get(&number).cloned().or(slice)
+            } else {
+                slice
+            };
+            if map_slices(to as *mut c_void, 1, slice.as_slice(), lazy).is_null() {
+                return false;
+            }
+        }
+        return true;
+    }
     let mut ok = true;
     let mut at = 0;
     while at < wanted.len() {
@@ -1588,18 +1604,12 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
         {
-            let table = page_table();
             let mut touched = std::collections::HashSet::new();
-            for &(to, page) in &wanted[at..] {
+            for (&(to, _), slice) in wanted[at..].iter().zip(&slices[at..]) {
                 if ops.len() == GROUP || !touched.insert(to) {
                     break;
                 }
-                let slice = table.pages.get(&page).cloned();
-                if page != 0 && slice.is_none() {
-                    tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
-                    ok = false;
-                }
-                ops.push(Op::new(to, slice));
+                ops.push(Op::new(to, slice.clone()));
                 at += 1;
             }
         }
@@ -3177,6 +3187,43 @@ mod tests {
         assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
         // SAFETY: the preceding unmap restored the fixture's placeholder.
         assert_ne!(unsafe { VirtualFree(view, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn an_invalid_scatter_preserves_all_previous_pages() {
+        let pages = allocate(4);
+        for (page, marker) in pages.iter().zip([0x51, 0x72, 0x93, 0xa4]) {
+            assert!(write_physical(std::slice::from_ref(page), 0, &[marker]));
+        }
+        for parallel in [false, true] {
+            let view = XMemVirtualAlloc(
+                std::ptr::null_mut(), 3 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE,
+            );
+            assert!(!view.is_null());
+            let base = view as usize;
+            assert_eq!(map_pages(view, 3, pages.as_ptr(), false), view);
+            let invalid = [(base, pages[3]), (base + PAGE, 0), (base + 2 * PAGE, usize::MAX)];
+            assert!(!scatter(&invalid, parallel));
+            {
+                let mapped = physical();
+                for i in 0..3 {
+                    assert_eq!(mapped.slice_at(base + i * PAGE).map(|slice| slice.index), Some(i));
+                }
+            }
+            // SAFETY: all three original views are still live.
+            let read = |i: usize| unsafe { view.cast::<u8>().add(i * PAGE).read() };
+            assert_eq!([read(0), read(1), read(2)], [0x51, 0x72, 0x93]);
+
+            assert!(scatter(&invalid[..2], parallel));
+            assert!(physical().slice_at(base + PAGE).is_none());
+            assert_eq!([read(0), read(2)], [0xa4, 0x93]);
+            assert_eq!(map_pages(view, 3, std::ptr::null(), false), view);
+            // SAFETY: the three placeholders belong to the fixture.
+            assert_ne!(unsafe { VirtualFree(view, 3 * PAGE, MEM_RELEASE | 1 /* MEM_COALESCE_PLACEHOLDERS */) }, 0);
+            // SAFETY: the entire placeholder was restored above.
+            assert_ne!(unsafe { VirtualFree(view, 0, MEM_RELEASE) }, 0);
+        }
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
     }
 
     #[test]
