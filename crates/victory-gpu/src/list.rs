@@ -1125,9 +1125,39 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+#[cfg(any(windows, test))]
+fn copy_subresource(index: u32, base: u32, host_levels: u16) -> Option<u32> {
+    if base == 0 {
+        // Full textures can have array slices and planes after the first chain.
+        return Some(index);
+    }
+    index.checked_sub(base).filter(|&level| level < u32::from(host_levels))
+}
+
+#[cfg(windows)]
+impl CopyLocation {
+    fn for_host_texture(mut self, copy: &crate::resource::HostTexture) -> Option<Self> {
+        use windows::core::Interface;
+        if self.kind == 0 && copy.base != 0 {
+            // SAFETY: `copy` owns the live resource described here.
+            let levels = unsafe { copy.texture.GetDesc() }.MipLevels;
+            let index = self.footprint.offset as u32;
+            let Some(level) = copy_subresource(index, copy.base, levels) else {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(index, base = copy.base, levels, "copy refers to a mip without host backing");
+                });
+                return None;
+            };
+            self.footprint.offset = u64::from(level);
+        }
+        self.resource = copy.texture.as_raw().cast_const().cast();
+        Some(self)
+    }
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
-/// buffer filled at submission. Texture to buffer (read back) is not done
-/// yet.
+/// buffer filled at submission. Texture to buffer uses a deferred readback.
 extern "system" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
@@ -1150,7 +1180,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
-        let Some(to) = crate::resource::host_resource(dst.resource) else {
+        let Some(to_copy) = crate::resource::host_copy(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -1187,6 +1217,10 @@ extern "system" fn copy_texture_region(
         if unlike(dst.resource, src.resource) {
             return;
         }
+        let to = &to_copy.texture;
+        let Some(to_location) = dst.for_host_texture(&to_copy) else {
+            return;
+        };
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
@@ -1223,9 +1257,13 @@ extern "system" fn copy_texture_region(
             }
             _upload = buffer;
         } else {
-            let Some(texture) = crate::resource::host_resource(src.resource) else {
+            let Some(copy) = crate::resource::host_copy(src.resource) else {
                 return;
             };
+            let Some(location) = src.for_host_texture(&copy) else {
+                return;
+            };
+            let texture = &copy.texture;
             // The same subresource of one host texture on both sides (two
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
@@ -1233,15 +1271,15 @@ extern "system" fn copy_texture_region(
             same = texture.as_raw() == to.as_raw()
                 && src.kind != FOOTPRINT
                 && dst.kind != FOOTPRINT
-                && src.footprint.offset as u32 == dst.footprint.offset as u32;
+                && location.footprint.offset as u32 == to_location.footprint.offset as u32;
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
             }
             if !same {
-                ensure_state(list, src.resource, COPY_SOURCE);
+                ensure_state_copy(list, &copy, COPY_SOURCE);
             }
-            from.resource = texture.as_raw().cast_const().cast();
+            from = location;
         }
         // A depth texture shaders also write: what they wrote, first (the
         // source above too).
@@ -1267,7 +1305,7 @@ extern "system" fn copy_texture_region(
             // One a list uploaded, or a draw sampled, holds the title's.
             if over == 2 && !list.used(dst.resource as usize) && !crate::texture::is_staged(dst.resource) {
                 if let Some(host) = crate::host::host() {
-                    ensure_state(list, dst.resource, COPY_DEST);
+                    ensure_state_copy(list, &to_copy, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
                     crate::texture::zeros(list, host, to);
                 }
@@ -1276,7 +1314,7 @@ extern "system" fn copy_texture_region(
             }
             // (Done before the title's copy writes over it.)
             if list.used(dst.resource as usize) {
-                ensure_state(list, dst.resource, COPY_SOURCE);
+                ensure_state_copy(list, &to_copy, COPY_SOURCE);
             }
         }
         // A destination made level by level gets the level's memory ahead
@@ -1289,9 +1327,7 @@ extern "system" fn copy_texture_region(
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
-        ensure_state(list, dst.resource, COPY_DEST);
-        let mut to_location = dst;
-        to_location.resource = to.as_raw().cast_const().cast();
+        ensure_state_copy(list, &to_copy, COPY_DEST);
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
@@ -1365,7 +1401,9 @@ fn read_back(
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let copy = crate::resource::host_copy(src.resource).ok_or("no host texture")?;
+    let from = src.for_host_texture(&copy).ok_or("source mip is not materialized")?;
+    let texture = &copy.texture;
     let buffer = host.read_back_buffer_for_list(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1373,9 +1411,7 @@ fn read_back(
     if crate::texture::title_written(texture) {
         crate::texture::upload(list, src.resource, texture);
     }
-    ensure_state(list, src.resource, COPY_SOURCE);
-    let mut from = src;
-    from.resource = texture.as_raw().cast_const().cast();
+    ensure_state_copy(list, &copy, COPY_SOURCE);
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
@@ -2523,6 +2559,17 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn copy_region_maps_only_materialized_mips() {
+        assert_eq!(copy_subresource(1, 2, 7), None);
+        assert_eq!(copy_subresource(2, 2, 7), Some(0));
+        assert_eq!(copy_subresource(5, 2, 7), Some(3));
+        assert_eq!(copy_subresource(8, 2, 7), Some(6));
+        assert_eq!(copy_subresource(9, 2, 7), None);
+        assert_eq!(copy_subresource(u32::MAX, 2, 7), None);
+        assert_eq!(copy_subresource(14, 0, 7), Some(14));
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
