@@ -432,6 +432,136 @@ mod tests {
     use super::*;
 
     #[test]
+    fn copy_mip_tail_preserves_pixels() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+
+        let device = crate::host::warp_adapter().and_then(|adapter| {
+            let mut device = None;
+            // SAFETY: the adapter is live and the output belongs to this test.
+            unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)? };
+            device.ok_or_else(windows::core::Error::empty)
+        });
+        let device: ID3D12Device = match device {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("mip tail pixel check skipped: WARP unavailable ({error})");
+                return;
+            }
+        };
+        // SAFETY: creating a queue on our test device.
+        let queue =
+            unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap();
+        let mut worker = Worker::new(&device, &queue).unwrap();
+        let texture = |base: u32| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 8 >> base,
+                Height: 8 >> base,
+                DepthOrArraySize: 1,
+                MipLevels: 4 - base as u16,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let mut resource: Option<ID3D12Resource> = None;
+            // SAFETY: the description and output live for the creation call.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut resource,
+                    )
+                    .unwrap();
+            }
+            (resource.unwrap(), desc)
+        };
+        let flags = D3D12_RESOURCE_FLAG_NONE;
+        let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+        let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+        for base in [0, 1] {
+            let (from, from_desc) = texture(base);
+            let (to, to_desc) = texture(2);
+            let (src_rows, upload_size) =
+                footprints(&device, &from_desc, 0, u32::from(from_desc.MipLevels));
+            let (dst_rows, readback_size) =
+                footprints(&device, &to_desc, 0, u32::from(to_desc.MipLevels));
+            let (upload, write) =
+                buffer(&device, D3D12_HEAP_TYPE_UPLOAD, upload_size, flags).unwrap();
+            let (readback, read) =
+                buffer(&device, D3D12_HEAP_TYPE_READBACK, readback_size, flags).unwrap();
+            for (index, rows) in src_rows.iter().enumerate() {
+                for y in 0..rows.Footprint.Height as usize {
+                    let start = rows.Offset as usize + y * rows.Footprint.RowPitch as usize;
+                    // SAFETY: the RGBA8 pixel row fits in this mapped upload footprint.
+                    unsafe {
+                        write.add(start).write_bytes(
+                            0x11 * (1 + base as u8 + index as u8),
+                            rows.Footprint.Width as usize * 4,
+                        )
+                    };
+                }
+            }
+            let levels = crate::list::copy_tail_levels(to_desc, from_desc, 2, base).unwrap();
+            // SAFETY: the queue worker waits before releasing these objects or reading the output.
+            worker
+                .run(|list| unsafe {
+                    for (index, layout) in (0..).zip(src_rows) {
+                        list.CopyTextureRegion(
+                            &sub_location(&from, index),
+                            0,
+                            0,
+                            0,
+                            &placed_location(&upload, layout),
+                            None,
+                        );
+                    }
+                    list.ResourceBarrier(&[transition(&from, wire::ALL, copy_dest, copy_source)]);
+                    crate::list::record_mip_tail_copy(list, &to, &from, levels);
+                    list.ResourceBarrier(&[transition(&to, wire::ALL, copy_dest, copy_source)]);
+                    for (index, &layout) in (0..).zip(&dst_rows) {
+                        list.CopyTextureRegion(
+                            &placed_location(&readback, layout),
+                            0,
+                            0,
+                            0,
+                            &sub_location(&to, index),
+                            None,
+                        );
+                    }
+                })
+                .unwrap();
+            for (index, rows) in dst_rows.iter().enumerate() {
+                for y in 0..rows.Footprint.Height as usize {
+                    let start = rows.Offset as usize + y * rows.Footprint.RowPitch as usize;
+                    // SAFETY: the fence completed and this RGBA8 row fits in the mapped readback footprint.
+                    let row = unsafe {
+                        std::slice::from_raw_parts(
+                            read.add(start),
+                            rows.Footprint.Width as usize * 4,
+                        )
+                    };
+                    assert!(
+                        row.iter().all(|&x| x == 0x11 * (3 + index as u8)),
+                        "source base {base}, destination mip {index}, row {y}: {row:?}"
+                    );
+                }
+            }
+        }
+        println!("mip tail pixel check passed on WARP for both source chains");
+    }
+
+    #[test]
     fn pictures() {
         assert_eq!(rgb(1, 1, 4, 28, &[1, 2, 3, 4]).unwrap(), [1, 2, 3]);
         assert_eq!(rgb(1, 1, 4, 87, &[1, 2, 3, 4]).unwrap(), [3, 2, 1]);

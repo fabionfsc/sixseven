@@ -1048,7 +1048,7 @@ pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic:
 
 /// Source host levels that can cover an entire partial destination.
 #[cfg(windows)]
-fn copy_tail_levels(
+pub(crate) fn copy_tail_levels(
     to: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
     from: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
     to_base: u32,
@@ -1070,6 +1070,42 @@ fn copy_tail_levels(
         && from.Width.checked_shr(first)?.max(1) == to.Width
         && from.Height.checked_shr(first)?.max(1) == to.Height)
         .then_some(first..end)
+}
+
+/// Records copies for the chain selected by [`copy_tail_levels`].
+///
+/// # Safety
+/// The list must be open. The range must come from these resources, which
+/// must be in their copy states and retained until execution finishes.
+#[cfg(windows)]
+pub(crate) unsafe fn record_mip_tail_copy(
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    to: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    from: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    levels: std::ops::Range<u32>,
+) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let location = |texture: &ID3D12Resource, index| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer that the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: index,
+        },
+    };
+    for (dst_index, src_index) in (0..).zip(levels) {
+        // SAFETY: the caller retains both copies and their levels match.
+        unsafe {
+            list.CopyTextureRegion(
+                &location(to, dst_index),
+                0,
+                0,
+                0,
+                &location(from, src_index),
+                None,
+            );
+        }
+    }
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
@@ -1140,19 +1176,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}, source mip range {tail:?}"));
             if let Some(levels) = tail {
-                use windows::Win32::Graphics::Direct3D12::*;
-                let location = |texture: &ID3D12Resource, index| D3D12_TEXTURE_COPY_LOCATION {
-                    // SAFETY: a borrowed pointer that the location never releases.
-                    pResource: unsafe { std::mem::transmute_copy(texture) },
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
-                };
-                for (dst_index, src_index) in (0..).zip(levels) {
-                    // SAFETY: the list holds both copies, and each pair of levels has matching dimensions.
-                    unsafe {
-                        list.list.CopyTextureRegion(&location(to, dst_index), 0, 0, 0, &location(from, src_index), None);
-                    }
-                }
+                // SAFETY: the list holds the copies and the range was checked above.
+                unsafe { record_mip_tail_copy(&list.list, to, from, levels) };
             } else {
                 // SAFETY: an open list and live textures.
                 unsafe { list.list.CopyResource(to, from) };
