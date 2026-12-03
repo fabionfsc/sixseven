@@ -2,6 +2,13 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.17
+
+- Keep texture uploads, barriers and tile preparation tied to the backing selected for each operation, and track upload coverage by host copy and mip (`cedc26`, `abf831`, `cf1505`).
+- Preserve newer cached staging during late recordings and keep transient bake and bindless uploads in the lists or jobs that use them (`8a73f1`, `1f9187`, `d6be73`).
+- Use the recorded bindless upload range for byte accounting, mapping checks and texture rechecks (`d6be73`).
+- Record wait and hold times for texture staging in frame CSVs and benchmark reports (`515f82`).
+
 ## v0.1.0-preview.16
 
 - Keep existing memory mappings intact when a contiguous or scattered request contains an invalid physical page (`e5501b`, `9e8f10`).
