@@ -41,6 +41,8 @@ The frame CSV counts new local texture pool heaps, including spare refill, and c
 
 The frame CSV counts deferred texture refreshes and initial fills that read fewer bytes than expected while title memory was being remapped.
 
+For budgeted texture sweeps, the frame CSV counts local candidates, local and shared queue visits, target bytes and bytes selected for retirement. Shared counts include promotion out of shared memory. Retirement can precede actual reclamation, so compare these totals with the DXGI usage samples.
+
 The memory report shows process commit headroom and system-wide commit charge, limit and headroom.
 
 The frame CSV records elapsed time for completed memory sweeps and completed waits on checked D3D12 fence events. It also records how long the submission thread takes to settle in-flight work specifically for a sweep. This time can overlap with checked fence waits, which are summed across threads.

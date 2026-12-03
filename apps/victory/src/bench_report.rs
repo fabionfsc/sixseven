@@ -60,22 +60,29 @@ struct Frame {
     sweep_settle_us: Option<u64>,
     fence_wait_us: Option<u64>,
     allocation_oom: [Option<u64>; ALLOCATION_OOM_COLUMNS.len()],
-    reclaimed_bytes: [Option<u64>; 4],
+    reclaimed_bytes: [Option<u64>; RECLAIM_BYTES_COLUMNS.len()],
     texture_activity: [Option<u64>; TEXTURE_ACTIVITY_COLUMNS.len()],
 }
 
-const RECLAIM_BYTES_COLUMNS: [(&str, &str); 4] = [
+const RECLAIM_BYTES_COLUMNS: [(&str, &str); 8] = [
     ("sweep_idle_pool_bytes", "Idle pool released by sweeps (MiB)"),
     ("oom_idle_pool_bytes", "Idle pool released on OOM (MiB)"),
     ("sweep_copy_pool_bytes", "Copy pool released by sweeps (MiB)"),
     ("oom_copy_pool_bytes", "Copy pool released on OOM (MiB)"),
+    ("local_texture_sweep_target_bytes", "Local-budget texture sweep target (MiB)"),
+    ("local_texture_sweep_retired_bytes", "Local-budget textures retired (MiB)"),
+    ("shared_texture_sweep_target_bytes", "Shared texture sweep target (MiB)"),
+    ("shared_texture_sweep_retired_bytes", "Shared sweep textures retired (MiB)"),
 ];
 
-const TEXTURE_ACTIVITY_COLUMNS: [(&str, &str); 4] = [
+const TEXTURE_ACTIVITY_COLUMNS: [(&str, &str); 7] = [
     ("texture_refresh_deferred", "Texture refreshes deferred"),
     ("texture_refresh_short", "Texture fills with short reads"),
     ("local_texture_heaps_created", "Local texture heaps created"),
     ("sampled_texture_commits", "Committed sampled textures"),
+    ("local_texture_sweep_candidates", "Local-budget texture sweep candidates"),
+    ("local_texture_sweep_visited", "Local-budget texture sweep visits"),
+    ("shared_texture_sweep_visited", "Shared texture sweep visits"),
 ];
 
 const SKIPPED_WORK_COLUMNS: [(&str, &str); 3] = [
@@ -145,7 +152,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
             for (value, column) in allocation_oom.iter_mut().zip(allocation_oom_columns) {
                 *value = column.map(|column| row[column].parse()).transpose()?;
             }
-            let mut reclaimed_bytes = [None; 4];
+            let mut reclaimed_bytes = [None; RECLAIM_BYTES_COLUMNS.len()];
             for (value, column) in reclaimed_bytes.iter_mut().zip(reclaim_bytes_columns) {
                 *value = column.map(|column| row[column].parse()).transpose()?;
             }
@@ -401,7 +408,7 @@ struct Timing {
     sweep_settle: Option<TimeSamples>,
     fence_wait: Option<TimeSamples>,
     allocation_oom: [Option<u64>; ALLOCATION_OOM_COLUMNS.len()],
-    reclaimed_bytes: [Option<u64>; 4],
+    reclaimed_bytes: [Option<u64>; RECLAIM_BYTES_COLUMNS.len()],
     texture_activity: [Option<u64>; TEXTURE_ACTIVITY_COLUMNS.len()],
 }
 
@@ -433,7 +440,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let mut shared_texture_retired_bytes: Option<u64> = None;
     let (mut sweep, mut sweep_settle, mut fence_wait) = (None, None, None);
     let mut allocation_oom = [None::<u64>; ALLOCATION_OOM_COLUMNS.len()];
-    let mut reclaimed_bytes = [None::<u64>; 4];
+    let mut reclaimed_bytes = [None::<u64>; RECLAIM_BYTES_COLUMNS.len()];
     let mut texture_activity = [None::<u64>; TEXTURE_ACTIVITY_COLUMNS.len()];
     // Both CSV times are rounded to microseconds, so their difference can
     // be one microsecond below the written time of the previous present.
@@ -929,9 +936,27 @@ mod tests {
         );
         let path = Path::new("frames.csv");
         let frames = parse_frames(capture, path).unwrap();
-        assert_eq!(timing(&frames, 100.0, 300.0).unwrap().texture_activity, [Some(7), Some(2), Some(2), Some(4)]);
+        assert_eq!(timing(&frames, 100.0, 300.0).unwrap().texture_activity, [Some(7), Some(2), Some(2), Some(4), None, None, None]);
         let legacy = parse_frames("elapsed_ms,frame_ms,texture_refresh_deferred\n200,100,3\n", path).unwrap();
-        assert_eq!(timing(&legacy, 100.0, 300.0).unwrap().texture_activity, [Some(3), None, None, None]);
+        assert_eq!(timing(&legacy, 100.0, 300.0).unwrap().texture_activity, [Some(3), None, None, None, None, None, None]);
+    }
+
+    #[test]
+    fn texture_sweep_totals_follow_complete_frame_intervals() {
+        let frames = parse_frames(
+            concat!(
+                "elapsed_ms,frame_ms,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes\n",
+                "100,100,99,99,99,99,99,99,99\n",
+                "200,100,17,4,3,1024,700,512,0\n",
+                "300,100,0,0,1,0,0,256,63\n",
+                "400,100,99,99,99,99,99,99,99\n",
+            ),
+            Path::new("frames.csv"),
+        )
+        .unwrap();
+        let selected = timing(&frames, 100.0, 300.0).unwrap();
+        assert_eq!(&selected.texture_activity[4..], &[Some(17), Some(4), Some(4)]);
+        assert_eq!(&selected.reclaimed_bytes[4..], &[Some(1024), Some(700), Some(768), Some(63)]);
     }
 
     #[test]
@@ -947,7 +972,7 @@ mod tests {
             sweep_settle_us: None,
             fence_wait_us: None,
             allocation_oom: [None; ALLOCATION_OOM_COLUMNS.len()],
-            reclaimed_bytes: [None; 4],
+            reclaimed_bytes: [None; RECLAIM_BYTES_COLUMNS.len()],
             texture_activity: [None; TEXTURE_ACTIVITY_COLUMNS.len()],
         });
         let out = timing(&frames, 90.0, 1010.0).unwrap();
@@ -979,7 +1004,7 @@ mod tests {
                     sweep_settle_us: None,
                     fence_wait_us: None,
                     allocation_oom: [None; ALLOCATION_OOM_COLUMNS.len()],
-                    reclaimed_bytes: [None; 4],
+                    reclaimed_bytes: [None; RECLAIM_BYTES_COLUMNS.len()],
                     texture_activity: [None; TEXTURE_ACTIVITY_COLUMNS.len()],
                 }
             })
@@ -1099,19 +1124,19 @@ mod tests {
         ).unwrap();
         let out = timing(&frames, 100.0, 300.0).unwrap();
         assert_eq!(out.allocation_oom, [Some(0), Some(3), Some(5), Some(1), Some(2)]);
-        assert_eq!(out.reclaimed_bytes, [Some(300), Some(0), Some(4), Some(9)]);
+        assert_eq!(out.reclaimed_bytes, [Some(300), Some(0), Some(4), Some(9), None, None, None, None]);
 
         let legacy = parse_frames("elapsed_ms,frame_ms\n100,100\n", path).unwrap();
         let out = timing(&legacy, 0.0, 100.0).unwrap();
         assert_eq!(out.allocation_oom, [None; ALLOCATION_OOM_COLUMNS.len()]);
-        assert_eq!(out.reclaimed_bytes, [None; 4]);
+        assert_eq!(out.reclaimed_bytes, [None; RECLAIM_BYTES_COLUMNS.len()]);
 
         let legacy = parse_frames(
             "elapsed_ms,frame_ms,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes\n100,100,1,2,3,7,11\n",
             path,
         ).unwrap();
         let out = timing(&legacy, 0.0, 100.0).unwrap();
-        assert_eq!(out.reclaimed_bytes, [Some(7), Some(11), None, None]);
+        assert_eq!(out.reclaimed_bytes, [Some(7), Some(11), None, None, None, None, None, None]);
         assert_eq!(out.allocation_oom, [Some(1), Some(2), Some(3), None, None]);
     }
 

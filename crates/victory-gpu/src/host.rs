@@ -598,7 +598,7 @@ fn sweep() {
     let host_cache_idle_ms = crate::residency::host_cache_idle_ms(host_memory);
     let copy_pool_bytes = crate::shadow::let_go_idle(urgent, host_cache_idle_ms);
     crate::texture::let_go_idle(host_cache_idle_ms);
-    crate::resource::let_go_idle(shared);
+    crate::resource::let_go_idle(shared, began.is_some());
     if urgent {
         URGENT_SWEEPS.fetch_add(1, Ordering::Relaxed);
     }
@@ -1226,6 +1226,8 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
         texture_refresh_short: crate::texture::REFRESH_SHORT.load(Ordering::Relaxed),
         local_texture_heaps_created: crate::pool::LOCAL_HEAPS_CREATED.load(Ordering::Relaxed),
         sampled_texture_commits: crate::resource::SAMPLED_TEXTURE_COMMITS.load(Ordering::Relaxed),
+        texture_sweep_activity: crate::resource::TEXTURE_SWEEP_ACTIVITY.each_ref().map(|count| count.load(Ordering::Relaxed)),
+        texture_sweep_bytes: crate::resource::TEXTURE_SWEEP_BYTES.each_ref().map(|count| count.load(Ordering::Relaxed)),
         dropped_commands: crate::draw::dropped_total(),
         dropped_indirect: crate::list::indirect_dropped_total(),
         omitted_pipeline_requests: crate::pipeline::left_out_total(),

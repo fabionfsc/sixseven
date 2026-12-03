@@ -2456,7 +2456,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// `VICTORY_TEXTURE_SWEEP=0` keeps current copies. Replaced copies still
 /// retire after their grace period.
 #[cfg(windows)]
-pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>) {
+pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>, record: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     let began = std::time::Instant::now();
@@ -2586,7 +2586,23 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>) {
             crate::host::retire(host);
         }
     }
-    trim_shared_textures(&all, memory, shared_memory, memory_is_uma);
+    let (shared_visited, shared_target, shared_retired) =
+        trim_shared_textures(&all, memory, shared_memory, memory_is_uma);
+    if record {
+        // The age-only pass has no byte target. Exclude it from the
+        // candidate-to-visit ratio for budgeted local sweeps.
+        let (local_visited, local_target, local_retired) = if most == u64::MAX {
+            (0, 0, 0)
+        } else {
+            (looked as u64, most, bytes)
+        };
+        for (total, delta) in TEXTURE_SWEEP_ACTIVITY.iter().zip([by_age.len() as u64, local_visited, shared_visited]) {
+            total.fetch_add(delta, Relaxed);
+        }
+        for (total, delta) in TEXTURE_SWEEP_BYTES.iter().zip([local_target, local_retired, shared_target, shared_retired]) {
+            total.fetch_add(delta, Relaxed);
+        }
+    }
     let elapsed_us = began.elapsed().as_micros() as u64;
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(elapsed_us, Relaxed);
@@ -2641,7 +2657,7 @@ fn trim_shared_textures(
     memory: Option<[u64; 4]>,
     shared_memory: Option<[u64; 2]>,
     memory_is_uma: Option<bool>,
-) {
+) -> (u64, u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_MS: u64 = 2_000;
     const IDLE_FRAMES: u64 = 4;
@@ -2656,11 +2672,13 @@ fn trim_shared_textures(
         memory_is_uma, shared_memory, texture_budget_cap(), filled_texture_bytes, promotion_budget,
     );
     if room == 0 {
-        return;
+        return (0, 0, 0);
     }
     let (mut went, mut bytes) = (0u64, 0u64);
+    let mut visited = 0;
     SharedTextureQueue::sweep(&IN_PC_LIST, |at, serial| {
         use SharedTextureSweep::{Keep, Remove, RemoveAndStop};
+        visited += 1;
         // Freed: out of the list.
         if !all.contains(&at) {
             return Remove;
@@ -2716,7 +2734,18 @@ fn trim_shared_textures(
             );
         }
     }
+    (visited, room, bytes)
 }
+
+/// Local candidates, local visits, and shared queue visits since capture began.
+#[cfg(windows)]
+pub(crate) static TEXTURE_SWEEP_ACTIVITY: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Target and retired bytes for the local-budget and shared passes.
+#[cfg(windows)]
+pub(crate) static TEXTURE_SWEEP_BYTES: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Texture bytes retired by shared memory pressure since startup.
 #[cfg(windows)]
