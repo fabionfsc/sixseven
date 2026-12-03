@@ -158,8 +158,7 @@ pub(crate) fn reclaim_idle_heaps() -> u64 {
     let Ok(mut pool) = POOL.try_lock() else {
         return 0;
     };
-    let idle = take_idle_heaps(&mut pool, |heap| heap.free_tiles() == HEAP_TILES);
-    let count = idle.len() as u64;
+    let (idle, count) = take_idle_heaps(&mut pool, |heap| heap.free_tiles() == HEAP_TILES);
     let bytes = count * u64::from(HEAP_TILES) * TILE;
     STATS[3].fetch_sub(bytes, Ordering::Relaxed);
     STATS[8].fetch_add(count, Ordering::Relaxed);
@@ -168,23 +167,31 @@ pub(crate) fn reclaim_idle_heaps() -> u64 {
     bytes
 }
 
-fn take_idle_heaps<T>(pool: &mut [Option<T>], is_idle: impl Fn(&T) -> bool) -> Vec<T> {
+fn take_idle_heaps<T>(pool: &mut [Option<T>], is_idle: impl Fn(&T) -> bool) -> (Vec<T>, u64) {
     let mut idle = Vec::new();
+    let mut count = 0;
     for slot in pool {
         if slot.as_ref().is_some_and(&is_idle) {
-            idle.extend(slot.take());
+            count += 1;
+            // Reclaim can be called after allocation fails. If the temporary
+            // list cannot grow, release this heap immediately.
+            if idle.try_reserve(1).is_ok() {
+                idle.extend(slot.take());
+            } else {
+                drop(slot.take());
+            }
         }
     }
-    idle
+    (idle, count)
 }
 
 #[cfg(test)]
 #[test]
 fn urgent_tile_heap_reclaim_preserves_live_slots() {
     let mut pool = [Some(HEAP_TILES), None, Some(HEAP_TILES - 1)];
-    assert_eq!(take_idle_heaps(&mut pool, |&free| free == HEAP_TILES), [HEAP_TILES]);
+    assert_eq!(take_idle_heaps(&mut pool, |&free| free == HEAP_TILES), (vec![HEAP_TILES], 1));
     assert_eq!(pool, [None, None, Some(HEAP_TILES - 1)]);
-    assert!(take_idle_heaps(&mut pool, |&free| free == HEAP_TILES).is_empty());
+    assert_eq!(take_idle_heaps(&mut pool, |&free| free == HEAP_TILES), (Vec::new(), 0));
 }
 
 /// `count` tiles of one heap, in as many runs as it takes, the lowest free
@@ -283,22 +290,45 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
     let Some(Some(h)) = pool.get_mut(index) else {
         return;
     };
-    h.free.extend_from_slice(runs);
-    h.free.sort_unstable();
-    let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
-    for &(from, tiles) in &h.free {
-        match joined.last_mut() {
-            Some(last) if last.0 + last.1 == from => last.1 += tiles,
-            _ => joined.push((from, tiles)),
-        }
-    }
-    h.free = joined;
+    merge_free_runs(&mut h.free, runs);
     let all_free = h.free_tiles() == HEAP_TILES;
     if all_free && pool.iter().flatten().count() > 1 {
-        pool[index] = None;
+        let heap = pool[index].take();
         STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
         STATS[8].fetch_add(1, Ordering::Relaxed);
+        drop(pool);
+        drop(heap);
     }
+}
+
+fn merge_free_runs(free: &mut Vec<(u32, u32)>, returned: &[(u32, u32)]) {
+    free.extend_from_slice(returned);
+    free.sort_unstable();
+    let mut kept = 0;
+    for index in 0..free.len() {
+        let (start, tiles) = free[index];
+        if kept > 0 {
+            let last = &mut free[kept - 1];
+            if last.0 + last.1 == start {
+                last.1 += tiles;
+                continue;
+            }
+        }
+        free[kept] = (start, tiles);
+        kept += 1;
+    }
+    free.truncate(kept);
+}
+
+#[cfg(test)]
+#[test]
+fn returned_tile_runs_merge_in_existing_storage_and_preserve_live_ranges() {
+    let mut free = Vec::with_capacity(8);
+    free.extend([(0, 2), (6, 2), (11, 1)]);
+    let storage = free.as_ptr();
+    merge_free_runs(&mut free, &[(8, 1), (2, 4), (10, 1)]);
+    assert_eq!(free, [(0, 9), (10, 2)]);
+    assert_eq!(free.as_ptr(), storage);
 }
 
 /// What is given so far to one texture.
