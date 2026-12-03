@@ -3652,31 +3652,31 @@ pub(crate) fn let_go_idle(urgent: bool, host_cache_idle_ms: Option<u64>) -> u64 
     let pressured = urgent || crate::residency::pressured()
         || host_cache_idle_ms == Some(crate::residency::HOST_CACHE_PRESSURE_IDLE_MS);
     let pool_bytes = pool_bytes + EXACT.trim(crate::frame::current(), finished_sub, pressured);
-    let gone: Vec<Arc<Shadow>> = {
+    let ram_idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let host_idle_ms = ram_idle_ms.min(host_cache_idle_ms.unwrap_or(u64::MAX));
+    let gone = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
             return pool_bytes;
         }
-        let ram_idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A two-sided copy also has host backing. Mapped card
-                // windows and in-place views do not allocate that copy.
-                let idle_ms = if s.mapped || s.place.is_some() {
-                    ram_idle_ms
-                } else {
-                    ram_idle_ms.min(host_cache_idle_ms.unwrap_or(u64::MAX))
-                };
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let now = crate::host::moment();
+        let mut idle = map.extract_if(.., |_, shadow| {
+            // A two-sided copy also has host backing. Mapped card
+            // windows and in-place views do not allocate that copy.
+            let idle_ms = if shadow.mapped || shadow.place.is_some() { ram_idle_ms } else { host_idle_ms };
+            Arc::strong_count(shadow) == 1
+                && crate::host::long_ago_at(now, shadow.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                && crate::host::references(&shadow.buffer) == 1
+        });
+        let mut gone = Vec::new();
+        // Leave unchecked entries in the cache if we cannot detach more.
+        while gone.try_reserve(1).is_ok() {
+            let Some((_, shadow)) = idle.next() else { break };
+            gone.push(shadow);
+        }
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
