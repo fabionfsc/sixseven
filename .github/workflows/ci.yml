@@ -38,5 +38,5 @@ jobs:
       # Includes xtask's repository_passes_policy, the asset-policy check.
       - name: Tests
         run: cargo test --workspace --locked
-      - name: D3D12 mip copy readback
-        run: cargo test -p victory-gpu --features diagnostics --locked texture_copy_preserves_pixels -- --nocapture
+      - name: D3D12 texture readback
+        run: cargo test -p victory-gpu --lib --features diagnostics --locked replay::gpu::tests::texture_ -- --nocapture

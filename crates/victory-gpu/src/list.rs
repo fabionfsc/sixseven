@@ -1580,6 +1580,78 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+/// The host index and dimensions of the selected mip, slice or plane.
+#[cfg(windows)]
+pub(crate) fn resolve_geometry(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    base: u32,
+    index: u32,
+) -> Option<(u32, [u64; 2])> {
+    let host_index = copy_subresource(index, base, desc.MipLevels)?;
+    let mip = host_index % u32::from(desc.MipLevels.max(1));
+    let reduce = |size: u64| size.checked_shr(mip).unwrap_or(0).max(1);
+    Some((
+        host_index,
+        [reduce(desc.Width), reduce(u64::from(desc.Height))],
+    ))
+}
+
+/// # Safety
+/// The list must be open, the resources must be in resolve states, and the
+/// indices and extents must identify valid subresources retained through execution.
+#[cfg(windows)]
+pub(crate) unsafe fn record_resolve(
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    (to, dst_sub, dst_extent): (
+        &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        u32,
+        [u64; 2],
+    ),
+    (from, src_sub, src_extent): (
+        &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        u32,
+        [u64; 2],
+    ),
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
+    };
+    use windows::core::Interface;
+
+    if dst_extent == src_extent {
+        // SAFETY: the caller prepared two subresources of the same size.
+        unsafe { list.ResolveSubresource(to, dst_sub, from, src_sub, format) };
+        return true;
+    }
+    let Ok(list) = list.cast::<ID3D12GraphicsCommandList1>() else {
+        return false;
+    };
+    // The console clips a larger source to the destination.
+    let rect = RECT {
+        left: 0,
+        top: 0,
+        right: dst_extent[0].min(src_extent[0]) as i32,
+        bottom: dst_extent[1].min(src_extent[1]) as i32,
+    };
+    // SAFETY: both selected subresources contain this rectangle.
+    unsafe {
+        list.ResolveSubresourceRegion(
+            to,
+            dst_sub,
+            0,
+            0,
+            from,
+            src_sub,
+            Some(&rect),
+            format,
+            D3D12_RESOLVE_MODE_AVERAGE,
+        );
+    }
+    true
+}
+
 extern "system" fn resolve(
     this: This,
     dst: This,
@@ -1590,59 +1662,60 @@ extern "system" fn resolve(
 ) {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
-        && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+        && let (Some(to_copy), Some(from_copy)) = (
+            crate::resource::host_copy(dst),
+            crate::resource::host_copy(src),
         )
     {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
-        if unlike(dst, src) {
+        let (to, from) = (&to_copy.texture, &from_copy.texture);
+        if unlike(dst, src) || to.as_raw() == from.as_raw() {
             return;
         }
+        // SAFETY: each host copy holds the resource whose description is queried.
+        let (to_desc, from_desc) = unsafe { (to.GetDesc(), from.GetDesc()) };
+        let (Some((to_index, to_extent)), Some((from_index, from_extent))) = (
+            resolve_geometry(&to_desc, to_copy.base, dst_sub),
+            resolve_geometry(&from_desc, from_copy.base, src_sub),
+        ) else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    dst_sub,
+                    src_sub,
+                    "resolve refers to a mip without host backing"
+                )
+            });
+            return;
+        };
         // Depth textures shaders also write: what they wrote, first.
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
         // As for a copy (`crate::tiles`).
         crate::texture::card_writes(list, dst, to, Some(dst_sub));
-        ensure_state(list, dst, RESOLVE_DEST);
-        ensure_state(list, src, RESOLVE_SOURCE);
-        crate::texture::host_written(dst);
+        ensure_state_copy(list, &to_copy, RESOLVE_DEST);
+        ensure_state_copy(list, &from_copy, RESOLVE_SOURCE);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: an open list and live textures; the region is inside both.
-        unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
-                // The console clips a larger source to the destination.
-                let rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
-                };
-                list1.ResolveSubresourceRegion(
-                    to,
-                    dst_sub,
-                    0,
-                    0,
-                    from,
-                    src_sub,
-                    Some(&rect),
-                    format,
-                    D3D12_RESOLVE_MODE_AVERAGE,
-                );
-            }
+        let format = if crate::resource::stands_in(dst) {
+            to_desc.Format
+        } else {
+            DXGI_FORMAT(format as i32)
+        };
+        // SAFETY: the list tracks both resources, and the extents are of the selected mips.
+        let recorded = unsafe {
+            record_resolve(
+                &list.list,
+                (to, to_index, to_extent),
+                (from, from_index, from_extent),
+                format,
+            )
+        };
+        if recorded {
+            crate::texture::host_written(dst);
         }
     }
     #[cfg(not(windows))]
@@ -2701,6 +2774,23 @@ mod tests {
         assert_eq!(copy_subresource(9, 2, 7), None);
         assert_eq!(copy_subresource(u32::MAX, 2, 7), None);
         assert_eq!(copy_subresource(14, 0, 7), Some(14));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_geometry_uses_the_selected_host_mip() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+        let desc = D3D12_RESOURCE_DESC {
+            Width: 16,
+            Height: 8,
+            MipLevels: 5,
+            ..Default::default()
+        };
+        assert_eq!(resolve_geometry(&desc, 2, 3), Some((1, [8, 4])));
+        assert_eq!(resolve_geometry(&desc, 2, 1), None);
+        assert_eq!(resolve_geometry(&desc, 2, 7), None);
+        assert_eq!(resolve_geometry(&desc, 0, 12), Some((12, [4, 2])));
+        assert_eq!(resolve_geometry(&desc, 0, 4), Some((4, [1, 1])));
     }
 
     #[cfg(windows)]

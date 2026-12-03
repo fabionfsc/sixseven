@@ -431,8 +431,7 @@ pub(super) fn adapter(device: &ID3D12Device) -> (String, u32, u32) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn texture_copy_preserves_pixels() {
+    fn warp_for_test() -> Option<ID3D12Device> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 
         let device = crate::host::warp_adapter().and_then(|adapter| {
@@ -441,12 +440,45 @@ mod tests {
             unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)? };
             device.ok_or_else(windows::core::Error::empty)
         });
-        let device: ID3D12Device = match device {
-            Ok(device) => device,
+        match device {
+            Ok(device) => Some(device),
             Err(error) => {
-                eprintln!("mip tail pixel check skipped: WARP unavailable ({error})");
-                return;
+                eprintln!("texture pixel check skipped: WARP unavailable ({error})");
+                None
             }
+        }
+    }
+
+    fn test_texture(
+        device: &ID3D12Device,
+        desc: &D3D12_RESOURCE_DESC,
+        state: D3D12_RESOURCE_STATES,
+    ) -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: the description and output live for the creation call.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    desc,
+                    state,
+                    None,
+                    &mut resource,
+                )
+                .unwrap()
+        };
+        resource.unwrap()
+    }
+
+    #[test]
+    fn texture_copy_preserves_pixels() {
+        let Some(device) = warp_for_test() else {
+            return;
         };
         // SAFETY: creating a queue on our test device.
         let queue =
@@ -466,25 +498,10 @@ mod tests {
                 },
                 ..Default::default()
             };
-            let heap = D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
-                ..Default::default()
-            };
-            let mut resource: Option<ID3D12Resource> = None;
-            // SAFETY: the description and output live for the creation call.
-            unsafe {
-                device
-                    .CreateCommittedResource(
-                        &heap,
-                        D3D12_HEAP_FLAG_NONE,
-                        &desc,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        None,
-                        &mut resource,
-                    )
-                    .unwrap();
-            }
-            (resource.unwrap(), desc)
+            (
+                test_texture(&device, &desc, D3D12_RESOURCE_STATE_COPY_DEST),
+                desc,
+            )
         };
         let flags = D3D12_RESOURCE_FLAG_NONE;
         let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
@@ -608,6 +625,119 @@ mod tests {
         }
         println!("mip tail pixel check passed on WARP for both source chains");
         println!("in-place mip copy and subsequent readback passed on WARP");
+    }
+
+    #[test]
+    fn texture_resolve_uses_mip_dimensions() {
+        let Some(device) = warp_for_test() else {
+            return;
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 3,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        // The host chain begins at title mip 2. Title mip 3 is the 2×2 host mip 1.
+        let (to_index, to_extent) = crate::list::resolve_geometry(&desc, 2, 3).unwrap();
+        assert_eq!((to_index, to_extent), (1, [2, 2]));
+        assert!(crate::list::resolve_geometry(&desc, 2, 1).is_none());
+        assert_eq!(
+            crate::list::resolve_geometry(&desc, 0, 7),
+            Some((7, [2, 2]))
+        );
+        // SAFETY: creating a queue and a CPU-visible descriptor heap on our device.
+        let (queue, targets) = unsafe {
+            let queue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+                .unwrap();
+            let targets: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            (queue, targets)
+        };
+        let mut worker = Worker::new(&device, &queue).unwrap();
+        let (layout, size) = footprints(&device, &desc, to_index, 1);
+        let (readback, read) = buffer(
+            &device,
+            D3D12_HEAP_TYPE_READBACK,
+            size,
+            D3D12_RESOURCE_FLAG_NONE,
+        )
+        .unwrap();
+        for (source_size, color, expected) in [
+            (2, [1.0, 0.0, 1.0, 1.0], [255, 0, 255, 255]),
+            (4, [0.0, 1.0, 0.0, 1.0], [0, 255, 0, 255]),
+        ] {
+            let src_desc = D3D12_RESOURCE_DESC {
+                Width: source_size,
+                Height: source_size as u32,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 4,
+                    Quality: 0,
+                },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..desc
+            };
+            let from = test_texture(&device, &src_desc, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            let to = test_texture(&device, &desc, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+            let (from_index, from_extent) = crate::list::resolve_geometry(&src_desc, 0, 0).unwrap();
+            // SAFETY: the target view, textures and read-back buffer live until the fence completes.
+            worker
+                .run(|list| unsafe {
+                    let rtv = targets.GetCPUDescriptorHandleForHeapStart();
+                    device.CreateRenderTargetView(&from, None, rtv);
+                    list.ClearRenderTargetView(rtv, &color, None);
+                    list.ResourceBarrier(&[transition(
+                        &from,
+                        wire::ALL,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
+                        D3D12_RESOURCE_STATE_RESOLVE_SOURCE.0 as u32,
+                    )]);
+                    assert!(crate::list::record_resolve(
+                        list,
+                        (&to, to_index, to_extent),
+                        (&from, from_index, from_extent),
+                        desc.Format
+                    ));
+                    list.ResourceBarrier(&[transition(
+                        &to,
+                        wire::ALL,
+                        D3D12_RESOURCE_STATE_RESOLVE_DEST.0 as u32,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+                    )]);
+                    list.CopyTextureRegion(
+                        &placed_location(&readback, layout[0]),
+                        0,
+                        0,
+                        0,
+                        &sub_location(&to, to_index),
+                        None,
+                    );
+                })
+                .unwrap();
+            for row in 0..2 {
+                let at = layout[0].Offset as usize + row * layout[0].Footprint.RowPitch as usize;
+                // SAFETY: the completed readback holds two RGBA8 texels in each row.
+                assert_eq!(
+                    unsafe { std::slice::from_raw_parts(read.add(at), 8) },
+                    expected.repeat(2)
+                );
+            }
+        }
+        println!("mip resolve and clipped resolve readbacks passed on WARP");
     }
 
     #[test]
