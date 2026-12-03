@@ -788,7 +788,7 @@ pub(crate) fn allocate_staging(
 ) -> Option<(ID3D12Resource, *mut u8)> {
     if speculative_staging() {
         crate::residency::with_host_growth_budget(bytes, || {
-            let fits = crate::residency::staging_fits_segment_budget(host.shared_video_memory(), bytes, || host.local_video_memory());
+            let fits = crate::residency::staging_fits_segment_budget(host.host_buffer_video_memory(), bytes);
             if !fits {
                 return None;
             }

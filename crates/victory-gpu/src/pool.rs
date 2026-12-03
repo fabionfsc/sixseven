@@ -72,12 +72,12 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 static HOST_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Trim empty blocks against the applicable DXGI segment and host pressure.
-/// Called once per second with the local and non-local budgets and usage.
-pub(crate) fn room(segments: [Option<[u64; 2]>; 2], urgent: bool) -> u64 {
+/// Called once per second with the local and host-buffer budgets and usage.
+pub(crate) fn room(budgets: [Option<[u64; 2]>; 2], urgent: bool) -> u64 {
     let limits = if urgent {
         EMERGENCY_SPARES
     } else {
-        spare_limits(segments, crate::host::keep_freed(), crate::residency::pressured(), crate::residency::critical_memory())
+        spare_limits(budgets, crate::host::keep_freed(), crate::residency::pressured(), crate::residency::critical_memory())
     };
     let [limit, host_limit] = limits;
     SPARES.store(limit, Ordering::Relaxed);
@@ -101,9 +101,7 @@ fn trim_idle_blocks([local_limit, host_limit]: [usize; 2]) -> u64 {
     textures + staging + pc_textures + tiles
 }
 
-fn spare_limits(segments: [Option<[u64; 2]>; 2], keep: bool, pressure: bool, critical: bool) -> [usize; 2] {
-    let [local, shared] = segments;
-    let host_memory = crate::residency::host_buffer_budget(shared, || local);
+fn spare_limits([local, host_memory]: [Option<[u64; 2]>; 2], keep: bool, pressure: bool, critical: bool) -> [usize; 2] {
     let keep = keep && !pressure;
     let host_usage = crate::residency::shared_budget_usage_pct(host_memory).unwrap_or(0);
     let host_limit = if critical || host_usage >= 100 {
@@ -1267,12 +1265,11 @@ mod tests {
         let tight = Some([100, 85]);
         let full = Some([100, 100]);
         assert_eq!(spare_limits([roomy, tight], true, false, false), [SPARE_KEPT, 1]);
-        assert_eq!(spare_limits([roomy, Some([100, 84])], true, false, false), [SPARE_KEPT, SPARE_KEPT]);
         assert_eq!(spare_limits([tight, roomy], true, false, false), [SPARE, SPARE_KEPT]);
         assert_eq!(spare_limits([roomy, full], true, false, false), [SPARE_KEPT, 0]);
         assert_eq!(spare_limits([roomy, None], true, false, false), [SPARE_KEPT, SPARE]);
-        assert_eq!(spare_limits([roomy, Some([0, 0])], true, false, false), [SPARE_KEPT, SPARE_KEPT]);
-        assert_eq!(spare_limits([full, Some([0, 0])], true, false, false), [0, 0]);
+        assert_eq!(spare_limits([roomy, roomy], true, false, false), [SPARE_KEPT, SPARE_KEPT]);
+        assert_eq!(spare_limits([full, full], true, false, false), [0, 0]);
         assert_eq!(spare_limits([full, roomy], true, false, false), [0, SPARE_KEPT]);
         assert_eq!(spare_limits([None, roomy], true, false, false), [SPARE, SPARE_KEPT]);
         assert_eq!(spare_limits([roomy, roomy], false, false, false), [SPARE, SPARE]);

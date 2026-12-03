@@ -203,7 +203,7 @@ fn fill() {
             if let Some([budget, used]) = local {
                 vram_pressure = segment_pressure(vram_pressure, budget, used);
             }
-            if let Some([budget, used]) = host_buffer_budget(host.shared_video_memory(), || local) {
+            if let Some([budget, used]) = host_buffer_budget(host.memory_is_uma, || host.shared_video_memory(), || local) {
                 shared_pressure = segment_pressure(shared_pressure, budget, used);
             }
             let host_pressure = ram_pressure || allocation_refused;
@@ -223,7 +223,7 @@ fn fill() {
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
         let shared_room = !shared_pressure && shared < want && now >= retry_shared
-            && has_refill_room(host_buffer_budget(host.shared_video_memory(), || host.local_video_memory()));
+            && has_refill_room(host.host_buffer_video_memory());
         let tried_shared = shared_room && refill(&SHARED, now, &mut retry_shared, || {
             if crate::residency::upload_refused() {
                 return None;
@@ -276,10 +276,10 @@ mod tests {
     fn refill_uses_the_applicable_segment_and_requires_a_reading() {
         let local = [100 * SIZE, 69 * SIZE];
         let shared = [200 * SIZE, 140 * SIZE];
-        assert_eq!(host_buffer_budget(None, || Some(local)), None);
-        assert_eq!(host_buffer_budget(Some(shared), || None), Some(shared));
-        assert_eq!(host_buffer_budget(Some([0, 0]), || Some(local)), Some(local));
-        assert_eq!(host_buffer_budget(Some([0, 0]), || None), None);
+        assert_eq!(host_buffer_budget(Some(false), || None, || Some(local)), None);
+        assert_eq!(host_buffer_budget(Some(false), || Some(shared), || None), Some(shared));
+        assert_eq!(host_buffer_budget(Some(true), || None, || Some(local)), Some(local));
+        assert_eq!(host_buffer_budget(Some(true), || Some(shared), || None), None);
         assert!(has_refill_room(Some(local)));
         assert!(!has_refill_room(Some(shared)));
         assert!(!has_refill_room(None));

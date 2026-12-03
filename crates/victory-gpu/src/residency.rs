@@ -26,11 +26,19 @@ pub(crate) fn shared_budget_usage_pct(memory: Option<[u64; 2]>) -> Option<u128> 
     (u128::from(used) * 100).checked_div(u128::from(budget))
 }
 
-pub(crate) fn host_buffer_budget(shared: Option<[u64; 2]>, local: impl FnOnce() -> Option<[u64; 2]>) -> Option<[u64; 2]> {
-    match shared {
-        // Unified-memory adapters report a zero non-local segment.
-        Some([0, 0]) => local(),
-        reading => reading,
+pub(crate) fn host_buffer_budget(
+    memory_is_uma: Option<bool>,
+    shared: impl FnOnce() -> Option<[u64; 2]>,
+    local: impl FnOnce() -> Option<[u64; 2]>,
+) -> Option<[u64; 2]> {
+    match memory_is_uma {
+        Some(true) => local(),
+        Some(false) => shared(),
+        None => match shared() {
+            // Retain the DXGI heuristic when the architecture query failed.
+            Some([0, 0]) => local(),
+            reading => reading,
+        },
     }
 }
 
@@ -38,8 +46,7 @@ fn next_host_buffer_pressure(was: bool, memory: Option<[u64; 2]>) -> bool {
     shared_budget_usage_pct(memory).map_or(was, |usage| usage >= if was { 75 } else { 85 })
 }
 
-pub(crate) fn refresh_host_buffer_pressure(segments: [Option<[u64; 2]>; 2]) {
-    let memory = host_buffer_budget(segments[1], || segments[0]);
+pub(crate) fn refresh_host_buffer_pressure(memory: Option<[u64; 2]>) {
     HOST_BUFFER_PRESSURED.store(next_host_buffer_pressure(host_buffer_pressured(), memory), Ordering::Relaxed);
 }
 
@@ -47,8 +54,7 @@ pub(crate) fn host_buffer_pressured() -> bool {
     HOST_BUFFER_PRESSURED.load(Ordering::Relaxed)
 }
 
-pub(crate) fn host_cache_idle_ms([local, shared]: [Option<[u64; 2]>; 2]) -> Option<u64> {
-    let memory = host_buffer_budget(shared, || local);
+pub(crate) fn host_cache_idle_ms(memory: Option<[u64; 2]>) -> Option<u64> {
     match shared_budget_usage_pct(memory)? {
         85.. => Some(HOST_CACHE_PRESSURE_IDLE_MS),
         75..=84 => Some(5_000),
@@ -161,12 +167,7 @@ fn has_growth_reserve(total: u64, physical: u64, commit: u64, bytes: u64) -> boo
 
 /// Reserve room for required uploads in the DXGI segment that backs staging.
 /// An unavailable budget leaves the RAM and commit checks in charge.
-pub(crate) fn staging_fits_segment_budget(
-    shared: Option<[u64; 2]>,
-    bytes: u64,
-    local: impl FnOnce() -> Option<[u64; 2]>,
-) -> bool {
-    let memory = host_buffer_budget(shared, local);
+pub(crate) fn staging_fits_segment_budget(memory: Option<[u64; 2]>, bytes: u64) -> bool {
     let Some([budget, used]) = memory.filter(|&[budget, _]| budget != 0) else {
         return true;
     };
@@ -322,7 +323,7 @@ mod tests {
     #[test]
     fn host_buffer_pressure_uses_the_relevant_segment_and_has_hysteresis() {
         let local = Some([1_000, 950]);
-        let sample = |shared| host_buffer_budget(shared, || local);
+        let sample = |shared| host_buffer_budget(None, || shared, || local);
         assert!(next_host_buffer_pressure(false, sample(Some([0, 0]))));
         assert!(!next_host_buffer_pressure(false, sample(None)));
         assert!(!next_host_buffer_pressure(false, sample(Some([1_000, 849]))));
@@ -333,8 +334,18 @@ mod tests {
     }
 
     #[test]
+    fn known_memory_architecture_queries_only_the_backing_segment() {
+        let local = || Some([1_000, 950]);
+        let skip = || panic!("the other segment must not be queried");
+        assert_eq!(host_buffer_budget(Some(true), skip, local), local());
+        assert_eq!(host_buffer_budget(Some(true), skip, || None), None);
+        assert_eq!(host_buffer_budget(Some(false), || Some([0, 0]), skip), Some([0, 0]));
+        assert_eq!(host_buffer_budget(Some(false), || None, skip), None);
+    }
+
+    #[test]
     fn host_cache_idle_time_uses_the_budget_of_its_backing_segment() {
-        let discrete = |shared| host_cache_idle_ms([Some([1000, 1100]), shared]);
+        let discrete = |shared| host_cache_idle_ms(host_buffer_budget(Some(false), || shared, || Some([1000, 1100])));
         assert_eq!(discrete(None), None);
         assert_eq!(discrete(Some([0, 10])), None);
         assert_eq!(discrete(Some([1000, 749])), None);
@@ -343,7 +354,7 @@ mod tests {
         assert_eq!(discrete(Some([1000, 850])), Some(2_000));
         assert_eq!(discrete(Some([1000, 1100])), Some(2_000));
 
-        let uma = |local| host_cache_idle_ms([local, Some([0, 0])]);
+        let uma = |local| host_cache_idle_ms(host_buffer_budget(Some(true), || None, || local));
         assert_eq!(uma(None), None);
         assert_eq!(uma(Some([1000, 749])), None);
         assert_eq!(uma(Some([1000, 750])), Some(5_000));
@@ -396,11 +407,7 @@ mod tests {
     fn staging_growth_leaves_room_in_the_shared_segment() {
         let budget = 8_000 * MIB;
         let used = 6_736 * MIB;
-        let fits = |memory, bytes| {
-            staging_fits_segment_budget(memory, bytes, || {
-                panic!("the local segment must not replace a non-local reading or a failed query")
-            })
-        };
+        let fits = staging_fits_segment_budget;
         assert!(fits(Some([budget, used]), 64 * MIB));
         assert!(!fits(Some([budget, used]), 64 * MIB + 1));
         assert!(!fits(Some([budget, used + MIB]), 64 * MIB));
@@ -413,11 +420,14 @@ mod tests {
     fn staging_growth_uses_the_local_budget_on_uma() {
         let budget = 4_000 * MIB;
         let staging = 64 * MIB;
-        let fits = |used| staging_fits_segment_budget(Some([0, 0]), staging, || Some([budget, used]));
+        let fits = |used| {
+            let memory = host_buffer_budget(Some(true), || None, || Some([budget, used]));
+            staging_fits_segment_budget(memory, staging)
+        };
         assert!(!fits(3_337 * MIB));
         assert!(fits(3_336 * MIB));
         assert!(!fits(budget));
-        assert!(staging_fits_segment_budget(Some([0, 0]), staging, || None));
+        assert!(staging_fits_segment_budget(None, staging));
     }
 
     #[test]

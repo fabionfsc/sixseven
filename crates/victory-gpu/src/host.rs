@@ -579,8 +579,13 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    let segments = host().map_or([None; 2], |host| [host.local_video_memory(), host.shared_video_memory()]);
-    crate::residency::refresh_host_buffer_pressure(segments);
+    let (local, shared, host_memory) = host().map_or((None, None, None), |host| {
+        let local = host.local_video_memory();
+        let shared = if host.memory_is_uma == Some(true) { None } else { host.shared_video_memory() };
+        let host_memory = crate::residency::host_buffer_budget(host.memory_is_uma, || shared, || local);
+        (local, shared, host_memory)
+    });
+    crate::residency::refresh_host_buffer_pressure(host_memory);
     let mut pool_bytes = trim_spare_chunks(if urgent { 0 } else { spare_limit() });
     pool_bytes += trim_list_uploads(if urgent { 0 } else { list_upload_limit() });
     trim_preludes(if urgent { 0 } else { prelude_limit() });
@@ -588,12 +593,12 @@ fn sweep() {
     if urgent {
         pool_bytes += crate::ahead::discard_idle_buffers() as u64 * crate::ahead::SIZE;
     }
-    pool_bytes += crate::pool::room(segments, urgent);
+    pool_bytes += crate::pool::room([local, host_memory], urgent);
     crate::pipeline::trim_library();
-    let host_cache_idle_ms = crate::residency::host_cache_idle_ms(segments);
+    let host_cache_idle_ms = crate::residency::host_cache_idle_ms(host_memory);
     let copy_pool_bytes = crate::shadow::let_go_idle(urgent, host_cache_idle_ms);
     crate::texture::let_go_idle(host_cache_idle_ms);
-    crate::resource::let_go_idle(segments[1]);
+    crate::resource::let_go_idle(shared);
     if urgent {
         URGENT_SWEEPS.fetch_add(1, Ordering::Relaxed);
     }
@@ -12702,6 +12707,11 @@ impl Host {
     pub(crate) fn shared_video_memory(&self) -> Option<[u64; 2]> {
         let [budget, used, ..] = self.video_memory_group(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?;
         Some([budget, used])
+    }
+
+    /// Budget and usage for CPU-accessible GPU buffers.
+    pub(crate) fn host_buffer_video_memory(&self) -> Option<[u64; 2]> {
+        crate::residency::host_buffer_budget(self.memory_is_uma, || self.shared_video_memory(), || self.local_video_memory())
     }
 
     /// Local segment budget and usage in bytes, including the configured cap.
