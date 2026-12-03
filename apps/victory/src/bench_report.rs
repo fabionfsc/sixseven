@@ -106,7 +106,7 @@ const RECLAIM_BYTES_COLUMNS: [(&str, &str); 8] = [
     ("shared_texture_sweep_retired_bytes", "Shared sweep textures retired (MiB)"),
 ];
 
-const TEXTURE_ACTIVITY_COLUMNS: [(&str, &str); 7] = [
+const TEXTURE_ACTIVITY_COLUMNS: [(&str, &str); 16] = [
     ("texture_refresh_deferred", "Texture refreshes deferred"),
     ("texture_refresh_short", "Texture fills with short reads"),
     ("local_texture_heaps_created", "Local texture heaps created"),
@@ -114,6 +114,15 @@ const TEXTURE_ACTIVITY_COLUMNS: [(&str, &str); 7] = [
     ("local_texture_sweep_candidates", "Local-budget texture sweep candidates"),
     ("local_texture_sweep_visited", "Local-budget texture sweep visits"),
     ("shared_texture_sweep_visited", "Shared texture sweep visits"),
+    ("texture_staging_hits", "Staging hits"),
+    ("texture_staging_misses", "Staging misses"),
+    ("texture_staging_pooled", "Staging pooled misses"),
+    ("texture_staging_dedicated", "Staging dedicated misses"),
+    ("texture_staging_wait_ns", "Staging lock wait (ms)"),
+    ("texture_staging_hit_hold_ns", "Staging hit lock hold (ms)"),
+    ("texture_staging_pooled_hold_ns", "Staging pooled lock hold (ms)"),
+    ("texture_staging_dedicated_hold_ns", "Staging dedicated lock hold (ms)"),
+    ("texture_staging_unbacked_hold_ns", "Staging other miss lock hold (ms)"),
 ];
 
 const SKIPPED_WORK_COLUMNS: [(&str, &str); 3] = [
@@ -713,12 +722,22 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
             optional_count(b_timing.allocation_oom[i]),
         );
     }
-    for (i, (_, label)) in TEXTURE_ACTIVITY_COLUMNS.iter().enumerate() {
-        row(
-            label,
-            optional_count(a_timing.texture_activity[i]),
-            optional_count(b_timing.texture_activity[i]),
-        );
+    for (i, (column, label)) in TEXTURE_ACTIVITY_COLUMNS.iter().enumerate() {
+        if column.starts_with("texture_staging_")
+            && a_timing.texture_activity[i].is_none()
+            && b_timing.texture_activity[i].is_none()
+        {
+            continue;
+        }
+        let display = |timing: &Timing| {
+            let value = timing.texture_activity[i];
+            if column.ends_with("_ns") {
+                value.map_or_else(|| "—".into(), |ns| format!("{:.3}", ns as f64 / 1_000_000.0))
+            } else {
+                optional_count(value)
+            }
+        };
+        row(label, display(&a_timing), display(&b_timing));
     }
     let mib = |value: Option<u64>| {
         value.map_or_else(|| "—".into(), |bytes| format!("{:.1}", bytes as f64 / MIB))
@@ -1012,9 +1031,11 @@ mod tests {
         );
         let path = Path::new("frames.csv");
         let frames = parse_frames(capture, path).unwrap();
-        assert_eq!(timing(&frames, 100.0, 300.0).unwrap().texture_activity, [Some(7), Some(2), Some(2), Some(4), None, None, None]);
+        assert_eq!(&timing(&frames, 100.0, 300.0).unwrap().texture_activity[..4], &[Some(7), Some(2), Some(2), Some(4)]);
         let legacy = parse_frames("elapsed_ms,frame_ms,texture_refresh_deferred\n200,100,3\n", path).unwrap();
-        assert_eq!(timing(&legacy, 100.0, 300.0).unwrap().texture_activity, [Some(3), None, None, None, None, None, None]);
+        let selected = timing(&legacy, 100.0, 300.0).unwrap();
+        assert_eq!(selected.texture_activity[0], Some(3));
+        assert!(selected.texture_activity[1..].iter().all(Option::is_none));
     }
 
     #[test]
@@ -1031,7 +1052,7 @@ mod tests {
         )
         .unwrap();
         let selected = timing(&frames, 100.0, 300.0).unwrap();
-        assert_eq!(&selected.texture_activity[4..], &[Some(17), Some(4), Some(4)]);
+        assert_eq!(&selected.texture_activity[4..7], &[Some(17), Some(4), Some(4)]);
         assert_eq!(&selected.reclaimed_bytes[4..], &[Some(1024), Some(700), Some(768), Some(63)]);
     }
 
@@ -1060,6 +1081,29 @@ mod tests {
         assert_eq!((out.slow_50_pct, out.slow_100_pct), (50.0, 25.0));
         assert_eq!(out.urgent_sweeps, None);
         assert!(timing(&frames, 600.0, 900.0).is_err());
+    }
+
+    #[test]
+    fn staging_lock_totals_include_only_complete_intervals() {
+        let path = Path::new("capture.csv");
+        let frames = parse_frames(
+            concat!(
+                "elapsed_ms,frame_ms,texture_staging_hits,texture_staging_misses,texture_staging_pooled,texture_staging_dedicated,texture_staging_wait_ns,texture_staging_hit_hold_ns,texture_staging_pooled_hold_ns,texture_staging_dedicated_hold_ns,texture_staging_unbacked_hold_ns\n",
+                "100,100,100,90,85,4,900000,500,400,300,200\n",
+                "200,100,10,8,4,2,600000,40,100,300,30\n",
+                "300,100,0,3,0,2,400000,0,0,500,10\n",
+                "400,100,20,8,6,1,130000,80,100,200,50\n",
+            ),
+            path,
+        )
+        .unwrap();
+        let selected = timing(&frames, 100.0, 300.0).unwrap();
+        assert_eq!(
+            &selected.texture_activity[7..],
+            &[Some(10), Some(11), Some(4), Some(4), Some(1_000_000), Some(40), Some(100), Some(800), Some(40)]
+        );
+        let older = parse_frames("elapsed_ms,frame_ms\n200,100\n", path).unwrap();
+        assert!(timing(&older, 100.0, 300.0).unwrap().texture_activity[7..].iter().all(Option::is_none));
     }
 
     #[test]

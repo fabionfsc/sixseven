@@ -18,7 +18,9 @@
 pub(crate) mod ahead;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -167,7 +169,73 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
-static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+type StagingTable = Option<HashMap<usize, Arc<Staging>>>;
+static STAGING: Mutex<StagingTable> = Mutex::new(None);
+
+// Hits, misses, pooled and dedicated misses, then wait and hold times.
+static STAGING_LOCK: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+pub(crate) fn staging_lock_sample() -> [u64; 9] {
+    STAGING_LOCK.each_ref().map(|value| value.load(Ordering::Relaxed))
+}
+
+#[derive(Clone, Copy)]
+enum StagingLookup {
+    Hit,
+    Miss,
+    Pooled,
+    Dedicated,
+}
+
+struct StagingTableGuard {
+    table: Option<std::sync::MutexGuard<'static, StagingTable>>,
+    times: Option<(Instant, Instant)>,
+    lookup: StagingLookup,
+}
+
+impl Drop for StagingTableGuard {
+    fn drop(&mut self) {
+        let Some((start, acquired)) = self.times else { return };
+        let finished = Instant::now();
+        drop(self.table.take());
+        let nanos = |from: Instant, to: Instant| {
+            to.duration_since(from).as_nanos().min(u128::from(u64::MAX)) as u64
+        };
+        record_staging_lock(&STAGING_LOCK, self.lookup, nanos(start, acquired), nanos(acquired, finished));
+    }
+}
+
+fn record_staging_lock(counters: &[AtomicU64; 9], lookup: StagingLookup, wait_ns: u64, hold_ns: u64) {
+    counters[4].fetch_add(wait_ns, Ordering::Relaxed);
+    if matches!(lookup, StagingLookup::Hit) {
+        counters[0].fetch_add(1, Ordering::Relaxed);
+        counters[5].fetch_add(hold_ns, Ordering::Relaxed);
+    } else {
+        counters[1].fetch_add(1, Ordering::Relaxed);
+        let hold = match lookup {
+            StagingLookup::Pooled => {
+                counters[2].fetch_add(1, Ordering::Relaxed);
+                6
+            }
+            StagingLookup::Dedicated => {
+                counters[3].fetch_add(1, Ordering::Relaxed);
+                7
+            }
+            _ => 8,
+        };
+        counters[hold].fetch_add(hold_ns, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn staging_lock_counts_backing_and_time_separately() {
+    let counters = [const { AtomicU64::new(0) }; 9];
+    record_staging_lock(&counters, StagingLookup::Hit, 1, 10);
+    record_staging_lock(&counters, StagingLookup::Miss, 2, 20);
+    record_staging_lock(&counters, StagingLookup::Pooled, 3, 30);
+    record_staging_lock(&counters, StagingLookup::Dedicated, 4, 40);
+    assert_eq!(counters.map(AtomicU64::into_inner), [1, 3, 1, 1, 10, 10, 30, 40, 20]);
+}
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -2323,12 +2391,19 @@ fn staging(
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
-    let mut table = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = table.get_or_insert_with(HashMap::new);
+    let start = crate::host::frame_csv_timing_start();
+    let table = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut locked = StagingTableGuard {
+        table: Some(table),
+        times: start.map(|start| (start, Instant::now())),
+        lookup: StagingLookup::Miss,
+    };
+    let map = locked.table.as_mut().expect("staging table locked").get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize))
         && s.first <= first.max(copy.base)
         && s.serial == copy.serial
     {
+        locked.lookup = StagingLookup::Hit;
         return admit(s.bytes).then(|| s.clone());
     }
     let (memory, desc) = crate::resource::texture_memory(resource)?;
@@ -2396,6 +2471,7 @@ fn staging(
             (None, buffer, 0, data)
         }
     };
+    locked.lookup = if piece.is_some() { StagingLookup::Pooled } else { StagingLookup::Dedicated };
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
@@ -2430,7 +2506,7 @@ fn staging(
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
     let replaced = map.insert(resource as usize, s.clone());
-    drop(table);
+    drop(locked);
     drop(replaced);
     Some(s)
 }

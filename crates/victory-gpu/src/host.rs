@@ -1228,10 +1228,15 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
         sampled_texture_commits: crate::resource::SAMPLED_TEXTURE_COMMITS.load(Ordering::Relaxed),
         texture_sweep_activity: crate::resource::TEXTURE_SWEEP_ACTIVITY.each_ref().map(|count| count.load(Ordering::Relaxed)),
         texture_sweep_bytes: crate::resource::TEXTURE_SWEEP_BYTES.each_ref().map(|count| count.load(Ordering::Relaxed)),
+        staging_lock: crate::texture::staging_lock_sample(),
         dropped_commands: crate::draw::dropped_total(),
         dropped_indirect: crate::list::indirect_dropped_total(),
         omitted_pipeline_requests: crate::pipeline::left_out_total(),
     }
+}
+
+pub(crate) fn frame_csv_timing_start() -> Option<std::time::Instant> {
+    frame_log::timing_start()
 }
 
 #[cfg(test)]
