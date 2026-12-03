@@ -6000,7 +6000,10 @@ float4 lit() : SV_Target { return 1.0; }
         const COPY_SOURCE: u32 = 0x800;
         let list = host.new_list().unwrap();
         assert!(list.transition_copy(&copy, COPY_SOURCE).is_none());
-        crate::texture::record_staged_upload_for_test(&list, texture, &copy);
+        // Exercise the direct recorder even if prelude uploads were requested.
+        let was_baking = crate::texture::BAKING.replace(true);
+        crate::texture::upload(&list, texture, &copy);
+        crate::texture::BAKING.set(was_baking);
         assert_eq!(list.transition_copy(&copy, COPY_SOURCE).map(|(_, before)| before), Some(COPY_DEST));
         assert!(list.transition_copy(&more, COPY_SOURCE).is_none());
         drop(list);

@@ -829,8 +829,8 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// its host copy, and the detiling that refreshes the staging buffer at
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
-pub(crate) fn upload(list: &HostList, resource: This, _texture: &ID3D12Resource) {
-    upload_from(list, resource, 0);
+pub(crate) fn upload(list: &HostList, resource: This, copy: &Arc<crate::resource::HostTexture>) {
+    upload_resolved(list, resource, 0, || Some(copy.clone()));
 }
 
 thread_local! {
@@ -952,6 +952,15 @@ thread_local! {
 }
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+    upload_resolved(list, resource, first, || crate::resource::host_copy(resource));
+}
+
+fn upload_resolved(
+    list: &HostList,
+    resource: This,
+    first: u32,
+    resolve: impl FnOnce() -> Option<Arc<crate::resource::HostTexture>>,
+) {
     let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
         .lock()
@@ -971,7 +980,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if !list.first_use(resource as usize) && staged_from(resource) <= first {
         return;
     }
-    let Some(copy) = crate::resource::host_copy(resource) else {
+    let Some(copy) = resolve() else {
         return;
     };
     ahead::listed(&copy.ahead);
@@ -1222,13 +1231,6 @@ impl PreludeUpload {
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
     }
-}
-
-#[cfg(test)]
-pub(crate) fn record_staged_upload_for_test(list: &HostList, resource: This, copy: &Arc<crate::resource::HostTexture>) {
-    let staging = staging(resource, copy, copy.base, |_| true).expect("stage the recorded copy");
-    record_upload(list, resource, copy, &staging, &staging.buffer, staging.base);
-    list.defer_texture(staging);
 }
 
 fn record_upload(

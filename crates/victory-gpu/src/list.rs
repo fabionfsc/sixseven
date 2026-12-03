@@ -1151,7 +1151,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // A source the title fills itself is uploaded first (upstream
             // PR #671): a copy read whatever the host texture held.
             if crate::texture::title_written(from) {
-                crate::texture::upload(list, src, from);
+                crate::texture::upload(list, src, &from_copy);
             }
             // Depth textures shaders also write: what they wrote, first.
             list.twin_use(dst, false, true);
@@ -1408,7 +1408,7 @@ extern "system" fn copy_texture_region(
             }
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
-                crate::texture::upload(list, src.resource, texture);
+                crate::texture::upload(list, src.resource, &copy);
             }
             if !same && in_place.is_none() {
                 ensure_state_copy(list, &copy, COPY_SOURCE);
@@ -1444,7 +1444,7 @@ extern "system" fn copy_texture_region(
                     crate::texture::zeros(list, host, to);
                 }
             } else {
-                crate::texture::upload(list, dst.resource, to);
+                crate::texture::upload(list, dst.resource, to_copy);
             }
             // (Done before the title's copy writes over it.)
             if list.used(dst.resource as usize) {
@@ -1543,7 +1543,7 @@ fn read_back(
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
     if crate::texture::title_written(texture) {
-        crate::texture::upload(list, src.resource, texture);
+        crate::texture::upload(list, src.resource, &copy);
     }
     ensure_state_copy(list, &copy, COPY_SOURCE);
     let mut to = dst;
