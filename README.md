@@ -2,7 +2,7 @@
 
 SixSeven is an experimental Windows x64 compatibility layer for an Xbox Series title. It is a fork of VIctory focused on memory management and stability.
 
-[Download](https://github.com/fabionfsc/sixseven/releases) · [Changelog](CHANGELOG.md) · [Launcher guide](launcher/README.txt)
+[Latest preview](https://github.com/fabionfsc/sixseven/releases/tag/v0.1.0-preview.12) · [All releases](https://github.com/fabionfsc/sixseven/releases) · [Changelog](CHANGELOG.md) · [Launcher guide](launcher/README.txt)
 
 ## Requirements
 
