@@ -3662,20 +3662,27 @@ pub(crate) fn let_go_idle(urgent: bool, host_cache_idle_ms: Option<u64>) -> u64 
             return pool_bytes;
         }
         let now = crate::host::moment();
-        let mut idle = map.extract_if(.., |_, shadow| {
+        let mut gone = Vec::new();
+        let mut stalled = false;
+        map.retain(|_, shadow| {
             // A two-sided copy also has host backing. Mapped card
             // windows and in-place views do not allocate that copy.
             let idle_ms = if shadow.mapped || shadow.place.is_some() { ram_idle_ms } else { host_idle_ms };
-            Arc::strong_count(shadow) == 1
+            let release = !stalled
+                && Arc::strong_count(shadow) == 1
                 && crate::host::long_ago_at(now, shadow.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                && crate::host::references(&shadow.buffer) == 1
+                && crate::host::references(&shadow.buffer) == 1;
+            if !release {
+                return true;
+            }
+            // A retained reference keeps destruction outside the lock.
+            if gone.try_reserve(1).is_err() {
+                stalled = true;
+                return true;
+            }
+            gone.push(Arc::clone(shadow));
+            false
         });
-        let mut gone = Vec::new();
-        // Leave unchecked entries in the cache if we cannot detach more.
-        while gone.try_reserve(1).is_ok() {
-            let Some((_, shadow)) = idle.next() else { break };
-            gone.push(shadow);
-        }
         gone
     };
     if !gone.is_empty() {
