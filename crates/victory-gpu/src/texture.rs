@@ -830,7 +830,7 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, copy: &Arc<crate::resource::HostTexture>) {
-    upload_resolved(list, resource, 0, || Some(copy.clone()));
+    upload_from(list, resource, copy, 0);
 }
 
 thread_local! {
@@ -932,16 +932,10 @@ pub(crate) struct Digest(u128);
 /// [`upload`] of the levels from `first` on, the ones a view shows: of a
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
-/// Whether `list` has recorded [`upload_from`]'s upload of `resource`
-/// from level `first` (or been asked to: see [`UPLOAD_STAGED`]).
-pub(crate) fn upload_listed(list: &HostList, resource: This, first: u32) -> bool {
+/// Whether `list` has covered the requested levels of this host copy.
+pub(crate) fn upload_listed(list: &HostList, copy: &crate::resource::HostTexture, first: u32) -> bool {
     let first = if crate::resource::held_only() { first } else { 0 };
-    list.used(upload_key(resource, first))
-}
-
-/// The key [`upload_from`] asks `HostList::first_use` with.
-fn upload_key(resource: This, first: u32) -> usize {
-    1 << 63 | (resource as usize) << 4 | first as usize & 15
+    list.texture_upload_covers(copy.serial, first.max(copy.base))
 }
 
 thread_local! {
@@ -951,15 +945,11 @@ thread_local! {
     pub(crate) static UPLOAD_STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    upload_resolved(list, resource, first, || crate::resource::host_copy(resource));
-}
-
-fn upload_resolved(
+pub(crate) fn upload_from(
     list: &HostList,
     resource: This,
+    copy: &Arc<crate::resource::HostTexture>,
     first: u32,
-    resolve: impl FnOnce() -> Option<Arc<crate::resource::HostTexture>>,
 ) {
     let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
@@ -972,22 +962,17 @@ fn upload_resolved(
     if host_written {
         return;
     }
-    // Once a list for each first level; not again for one that the list's
-    // upload of larger ones held too.
-    if !list.first_use(upload_key(resource, first)) {
+    if list.texture_upload_covers(copy.serial, first.max(copy.base)) {
         return;
     }
-    if !list.first_use(resource as usize) && staged_from(resource) <= first {
-        return;
-    }
-    let Some(copy) = resolve() else {
-        return;
-    };
     ahead::listed(&copy.ahead);
-    let Some(staging) = staging(resource, &copy, first, |_| true) else {
+    let Some(staging) = staging(resource, copy, first, |_| true) else {
         return;
     };
-    UPLOAD_STAGED.set(true);
+    let note = || {
+        list.note_texture_upload(resource as usize, copy.serial, staging.first);
+        UPLOAD_STAGED.set(true);
+    };
     use std::sync::atomic::Ordering::Relaxed;
     let baking = BAKING.get();
     if baking {
@@ -1036,6 +1021,7 @@ fn upload_resolved(
         // Its memory is what it was when a list last recorded its upload:
         // the host copy holds these bytes.
         if plane_same() && staging.uploaded.load(Relaxed) && staging.plane_unchanged() {
+            note();
             let n = PLANES[1].fetch_add(1, Relaxed) + 1;
             PLANES[2].fetch_add(bytes as u64, Relaxed);
             if n == 1 || n.is_multiple_of(20_000) {
@@ -1056,10 +1042,12 @@ fn upload_resolved(
             once!("no upload buffer for a CPU-written movie plane");
             return;
         };
-        record_upload(list, resource, &copy, &staging, &source, 0);
+        record_upload(list, resource, copy, &staging, &source, 0);
         staging.uploaded.store(true, Relaxed);
+        note();
         return;
     }
+    note();
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
     // the list is submitted, after the check that refreshes the staging
     // buffer, and the copy goes on the list's prelude ([`PreludeUpload`]).
@@ -1071,7 +1059,7 @@ fn upload_resolved(
             };
             staging.expected.store(there, Relaxed);
         }
-        list.defer_prelude_upload(PreludeUpload { staging, copy });
+        list.defer_prelude_upload(PreludeUpload { staging, copy: copy.clone() });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -1095,7 +1083,7 @@ fn upload_resolved(
         };
         staging.expected.store(there, Relaxed);
     }
-    record_upload(list, resource, &copy, &staging, &staging.buffer, staging.base);
+    record_upload(list, resource, copy, &staging, &staging.buffer, staging.base);
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
     // again if it detiles (the next list then uploads once more).
@@ -1119,6 +1107,7 @@ fn upload_resolved(
     // given here is written whole by it (the rest are copies into no
     // memory, which the card drops).
     list.defer_texture(staging.clone());
+    let copy = copy.clone();
     list.defer_host(move || staging.finish_upload(&copy));
 }
 
@@ -2080,15 +2069,6 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let staging = map.as_ref()?.get(&(resource as usize))?;
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
-}
-
-/// The first level a title texture's staging buffer holds; `u32::MAX`
-/// without one.
-fn staged_from(resource: This) -> u32 {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref()
-        .and_then(|map| map.get(&(resource as usize)))
-        .map_or(u32::MAX, |s| s.first)
 }
 
 /// Whether the levels from `first` on of `resource`'s host copy were filled

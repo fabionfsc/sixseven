@@ -6006,10 +6006,17 @@ float4 lit() : SV_Target { return 1.0; }
         crate::texture::upload(&newer_list, texture, &more);
         assert_eq!(crate::texture::cached_staging_serial(texture), Some(more.serial));
         crate::texture::upload(&list, texture, &copy);
-        crate::texture::BAKING.set(was_baking);
         assert_eq!(crate::texture::cached_staging_serial(texture), Some(more.serial));
         assert_eq!(list.transition_copy(&copy, COPY_SOURCE).map(|(_, before)| before), Some(COPY_DEST));
         assert!(list.transition_copy(&more, COPY_SOURCE).is_none());
+        assert!(crate::texture::upload_listed(&list, &copy, 0));
+        assert!(!crate::texture::upload_listed(&list, &more, 0));
+        crate::texture::upload(&list, texture, &more);
+        assert!(crate::texture::upload_listed(&list, &more, 0));
+        assert_eq!(list.transition_copy(&more, COPY_SOURCE).map(|(_, before)| before), Some(COPY_DEST));
+        crate::texture::upload(&list, texture, &more);
+        assert!(list.transition_copy(&more, COPY_SOURCE).is_none());
+        crate::texture::BAKING.set(was_baking);
         drop(list);
         drop(newer_list);
 

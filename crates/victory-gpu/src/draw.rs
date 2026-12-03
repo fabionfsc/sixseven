@@ -2854,7 +2854,7 @@ impl State {
             }
             let shown = host.texture_slot_made_from(index, handle);
             let had_copy = crate::resource::made_copy(resource).is_some();
-            let Some(texture) = crate::resource::host_resource(resource) else {
+            let Some(copy) = crate::resource::host_copy(resource) else {
                 // The host refused it (its creation failed).
                 n[8] += 1;
                 bake_source_failed(index, &view, "the host has no copy of it (refused)");
@@ -2873,7 +2873,7 @@ impl State {
                 }
                 continue;
             }
-            if !crate::texture::title_written(texture) || crate::texture::host_wrote(resource as usize) {
+            if !crate::texture::title_written(&copy.texture) || crate::texture::host_wrote(resource as usize) {
                 // A texture the host renders to, writes or copied into: its
                 // contents are the host's own; the slot only has to show it.
                 if shown {
@@ -2894,7 +2894,7 @@ impl State {
             n[if !shown { 3 } else if !had_copy { 4 } else { 7 }] += 1;
             // The pass recorded its upload on this list already (with
             // `BAKING`: read exactly at submission): nothing more to do.
-            if crate::texture::upload_listed(list, resource, first) {
+            if crate::texture::upload_listed(list, &copy, first) {
                 sync.publish.push((index, handle, key));
                 continue;
             }
@@ -5978,7 +5978,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
             let copy = crate::resource::host_copy(*resource as This);
             if !aliased
-                && let Some(t) = copy.as_deref()
+                && let Some(t) = &copy
                 && t.flags() & 0x7 == 0
             {
                 // (A texture the title writes: no target, depth or unordered
@@ -5988,7 +5988,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
                     _ => 0,
                 };
-                crate::texture::upload_from(list, *resource as This, first);
+                crate::texture::upload_from(list, *resource as This, t, first);
             }
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(*resource as This, false, false);
