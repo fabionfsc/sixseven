@@ -2,6 +2,14 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.14
+
+- Use separate source and destination subresource states for copies between mips of the same texture (`611f23`).
+- Resolve multisample textures using the selected host mip index and dimensions (`e02cae`).
+- Use the local texture budget on unified-memory GPUs (`786743`).
+- Pause speculative local texture growth during OOM cooldown while allowing reuse of existing pool space (`d34dad`).
+- Verify mip copy and resolve output with D3D12 WARP readbacks in Windows CI (`7acd64`, `611f23`, `e02cae`).
+
 ## v0.1.0-preview.13
 
 - Select the DXGI budget for uploads and texture reclaim using the device's memory architecture (`6d4430`, `8a6142`, `5d5ddb`).
