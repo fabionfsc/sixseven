@@ -59,6 +59,10 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    pub(crate) fn title_span(&self) -> (u64, u64) {
+        self.staging.title_span()
+    }
+
     /// Calls `f` when the copy has run: now if it has.
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
@@ -126,7 +130,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     super::PICKING.set(Some(there));
     let mut reservation = None;
-    let staging = super::staging(resource, &copy, first, super::StagingCache::Keep, |bytes| {
+    let staging = super::staging(resource, &copy, first, super::StagingCache::ReuseOnly, |bytes| {
         reservation = StagingReservation::new(&STAGING_IN_FLIGHT, bytes, most);
         reservation.is_some()
     });
@@ -484,6 +488,8 @@ mod tests {
         assert!(super::super::staging(texture, &copy, 0, super::super::StagingCache::Keep, |_| false).is_none());
         assert!(!super::super::is_staged(texture));
         let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        assert_eq!(Some(job.title_span()), super::super::title_span(texture, 0));
+        assert!(!super::super::is_staged(texture));
         let (told, heard) = std::sync::mpsc::channel();
         let also = told.clone();
         let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX) else { panic!("not known") };

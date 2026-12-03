@@ -2660,7 +2660,7 @@ impl State {
                             && (sync.is_some() || !crate::texture::unchanged(resource, first))
                         {
                             let _ = crate::residency::take_staging_deferred();
-                            readable_with_cache(list, sampled.kind, &view, crate::texture::StagingCache::ReuseOnly);
+                            let _ = readable_with_cache(list, sampled.kind, &view, crate::texture::StagingCache::ReuseOnly);
                             let failed = crate::residency::take_staging_deferred() || crate::residency::upload_refused();
                             if failed {
                                 host.restore_pending_list_flip(item);
@@ -2896,7 +2896,7 @@ impl State {
             }
             let _ = crate::residency::take_staging_deferred();
             crate::texture::UPLOAD_STAGED.set(false);
-            readable_with_cache(list, ResourceType::Srv, &view, crate::texture::StagingCache::ReuseOnly);
+            let _ = readable_with_cache(list, ResourceType::Srv, &view, crate::texture::StagingCache::ReuseOnly);
             let why = if crate::residency::take_staging_deferred() {
                 Some("its staging buffer was deferred")
             } else if crate::residency::upload_refused() {
@@ -3678,8 +3678,8 @@ impl State {
             } else {
                 None
             };
-            if let Some(ahead) = &ahead {
-                use crate::texture::ahead::Taken;
+            use crate::texture::ahead::Taken;
+            let mut span = if let Some(ahead) = &ahead {
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 rest(3, || {
                     if let Some(handle) = heap.handle(index) {
@@ -3689,7 +3689,10 @@ impl State {
                         crate::texture::ahead::send(job);
                     }
                 });
-            }
+                Some(job.title_span())
+            } else {
+                None
+            };
             if ahead.is_none() && crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -3702,7 +3705,7 @@ impl State {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
-                timed(3, || readable(list, sampled.kind, view));
+                span = timed(3, || readable_with_cache(list, sampled.kind, view, crate::texture::StagingCache::ReuseOnly));
                 crate::texture::PICKING.set(None);
             }
             // A failed or deferred staging allocation leaves this slot due.
@@ -3766,7 +3769,7 @@ impl State {
                 crate::host::log_removal_context();
                 return false;
             }
-            let (bytes, whole) = rest(5, || crate::texture::staged(resource, there.is_none())).unwrap_or((0, true));
+            let whole = there.is_some() || span.is_none_or(|span| rest(5, || crate::texture::staged_range_is_mapped(resource, span)));
             // Not all of it there: looked at again next frame, and from
             // then on as a slot with nothing new (a placed texture: until
             // more of it is mapped; a texture object at an address the
@@ -3795,10 +3798,10 @@ impl State {
             // size for good.)
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
             let memory = rest(2, || {
-                let memory = if again.is_none() && heap_recheck() { crate::texture::staged_memory(resource) } else { None };
+                let memory = span.filter(|_| again.is_none() && heap_recheck());
                 memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))
             });
-            rest(6, || drop(crate::texture::unstage(resource as usize)));
+            let bytes = if matches!(ahead, Some(Taken::Known(_))) { 0 } else { span.map_or(0, |(_, len)| len) };
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
             if since_asked >= 32 << 20 && (room || pc_room) {
@@ -5938,10 +5941,10 @@ impl RecordHash {
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
-    readable_with_cache(list, kind, view, crate::texture::StagingCache::Keep);
+    let _ = readable_with_cache(list, kind, view, crate::texture::StagingCache::Keep);
 }
 
-fn readable_with_cache(list: &HostList, kind: ResourceType, view: &View, cache: crate::texture::StagingCache) {
+fn readable_with_cache(list: &HostList, kind: ResourceType, view: &View, cache: crate::texture::StagingCache) -> Option<(u64, u64)> {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -5973,7 +5976,7 @@ fn readable_with_cache(list: &HostList, kind: ResourceType, view: &View, cache: 
             let aliased = crate::resource::alias_of(*resource as This)
                 .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
             let copy = crate::resource::host_copy(*resource as This);
-            if !aliased
+            let span = if !aliased
                 && let Some(t) = &copy
                 && t.flags() & 0x7 == 0
             {
@@ -5984,8 +5987,10 @@ fn readable_with_cache(list: &HostList, kind: ResourceType, view: &View, cache: 
                     (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
                     _ => 0,
                 };
-                crate::texture::upload_from(list, *resource as This, t, first, cache);
-            }
+                crate::texture::upload_from(list, *resource as This, t, first, cache)
+            } else {
+                None
+            };
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(*resource as This, false, false);
             // The depth target the draw only tests is read in both ways at
@@ -6014,6 +6019,7 @@ fn readable_with_cache(list: &HostList, kind: ResourceType, view: &View, cache: 
                     );
                 }
             }
+            span
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
@@ -6024,8 +6030,9 @@ fn readable_with_cache(list: &HostList, kind: ResourceType, view: &View, cache: 
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
+            None
         }
-        _ => {}
+        _ => None
     }
 }
 

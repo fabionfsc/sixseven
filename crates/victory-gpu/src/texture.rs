@@ -830,7 +830,7 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// submission if the memory changed. Leaves the texture in the copy
 /// destination state.
 pub(crate) fn upload(list: &HostList, resource: This, copy: &Arc<crate::resource::HostTexture>) {
-    upload_from(list, resource, copy, 0, StagingCache::Keep);
+    let _ = upload_from(list, resource, copy, 0, StagingCache::Keep);
 }
 
 thread_local! {
@@ -951,13 +951,14 @@ pub(crate) enum StagingCache {
     ReuseOnly,
 }
 
+/// Prepares a texture upload and returns the title-memory span it covers.
 pub(crate) fn upload_from(
     list: &HostList,
     resource: This,
     copy: &Arc<crate::resource::HostTexture>,
     first: u32,
     cache: StagingCache,
-) {
+) -> Option<(u64, u64)> {
     let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
         .lock()
@@ -967,15 +968,14 @@ pub(crate) fn upload_from(
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
     if host_written {
-        return;
+        return None;
     }
     if list.texture_upload_covers(copy.serial, first.max(copy.base)) {
-        return;
+        return None;
     }
     ahead::listed(&copy.ahead);
-    let Some(staging) = staging(resource, copy, first, cache, |_| true) else {
-        return;
-    };
+    let staging = staging(resource, copy, first, cache, |_| true)?;
+    let span = Some(staging.title_span());
     let note = || {
         list.note_texture_upload(resource as usize, copy.serial, staging.first);
         UPLOAD_STAGED.set(true);
@@ -1039,7 +1039,7 @@ pub(crate) fn upload_from(
                     "linear planes the CPU writes: uploads left out as their memory had not changed (VICTORY_PLANE_SAME=0: all made)"
                 );
             }
-            return;
+            return span;
         }
         PLANES[0].fetch_add(1, Relaxed);
         let plane = staging.clone();
@@ -1047,12 +1047,12 @@ pub(crate) fn upload_from(
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
         }) else {
             once!("no upload buffer for a CPU-written movie plane");
-            return;
+            return None;
         };
         record_upload(list, resource, copy, &staging, &source, 0);
         staging.uploaded.store(true, Relaxed);
         note();
-        return;
+        return span;
     }
     note();
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
@@ -1067,7 +1067,7 @@ pub(crate) fn upload_from(
             staging.expected.store(there, Relaxed);
         }
         list.defer_prelude_upload(PreludeUpload { staging, copy: copy.clone() });
-        return;
+        return span;
     }
     // The host texture has the staging buffer's contents: only the check
     // at submission is left, and what it finds changed the next list that
@@ -1079,7 +1079,7 @@ pub(crate) fn upload_from(
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
-        return;
+        return span;
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::TexUploads, 1);
@@ -1116,6 +1116,7 @@ pub(crate) fn upload_from(
     list.defer_texture(staging.clone());
     let copy = copy.clone();
     list.defer_host(move || staging.finish_upload(&copy));
+    span
 }
 
 /// Whether title textures that lists sample are uploaded on each list's
@@ -1574,6 +1575,10 @@ impl Staging {
     }
 
     /// The title memory the texture is read from: address and bytes.
+    pub(crate) fn title_span(&self) -> (u64, u64) {
+        (self.memory as u64, self.read as u64)
+    }
+
     pub(crate) fn memory(&self) -> (usize, usize) {
         (self.memory as usize, self.read)
     }
@@ -2028,13 +2033,6 @@ fn detaching_staging_releases_its_lock_before_destruction() {
     drop(take_staging(&table, 1).unwrap());
 }
 
-/// Where a staged title texture's memory is: address and bytes.
-pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, len) = map.as_ref()?.get(&(resource as usize))?.memory();
-    Some((at as u64, len as u64))
-}
-
 /// A fingerprint of the title memory `[at, at + len)`, never 0: of all of
 /// it up to 48 KiB, else of 16 KiB at its start, its middle and its end
 /// (a texture streams in whole mips; the small ones lie first). Read
@@ -2127,35 +2125,15 @@ pub(crate) fn is_staged(resource: This) -> bool {
     map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
 }
 
-/// The bytes of a title texture's memory, and whether all of it is mapped,
-/// if the texture has been staged for upload.
-/// (Whether it is mapped is asked only if `ask`; else it counts as mapped.)
-/// Only of a texture at an address the title mapped
-/// ([`crate::resource::at_title_address`]): the memory of any other is all
-/// there while it lives. The pass over textures picked by index asked it of
-/// every texture object it took, 20,000-57,000 every 5 seconds, most of them
-/// read through tables (a question per 256 pages: 18-111 us for 1-16 MB,
-/// milliseconds when the pages had left the working set, and each such page
-/// read back into it), for 66 found not all there in a whole run
-/// (coolfox-20261126-223059); the pass's unattributed time went with their
-/// count, 13 us each. Of one at a title address, the runtime's views of
-/// physical pages answer where they cover the memory ([`all_there`]: one
-/// look, under a microsecond), as they do for placed textures
-/// ([`mapped_bytes`]). `VICTORY_STAGED_ASK_ALL=1`: Windows is asked of every
-/// texture, as before.
-pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
+/// Whether the title-memory span used by an upload is fully mapped.
+pub(crate) fn staged_range_is_mapped(resource: This, (at, len): (u64, u64)) -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let s = {
-        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-        map.as_ref()?.get(&(resource as usize))?.clone()
-    };
-    let whole = !ask
-        || if *ALL.get_or_init(|| std::env::var_os("VICTORY_STAGED_ASK_ALL").is_some_and(|v| v == "1")) {
-            committed(s.memory, s.read)
-        } else {
-            !crate::resource::at_title_address(resource) || all_there(s.memory, s.read)
-        };
-    Some((s.read as u64, whole))
+    let (at, len) = (at as *const u8, len as usize);
+    if *ALL.get_or_init(|| std::env::var_os("VICTORY_STAGED_ASK_ALL").is_some_and(|v| v == "1")) {
+        committed(at, len)
+    } else {
+        !crate::resource::at_title_address(resource) || all_there(at, len)
+    }
 }
 
 /// Whether all of `[at, at + len)` is mapped: by the runtime's views of
@@ -2485,7 +2463,7 @@ fn staging(
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
-    // A one-off bake owns a missing upload through its command list.
+    // A one-off upload holds a new buffer in its list or copy-queue job.
     // Publishing it and later removing it would race with live recordings.
     if matches!(cache, StagingCache::ReuseOnly) {
         return Some(s);
@@ -2803,7 +2781,7 @@ mod allocation_costs {
 
     /// What the pass over textures picked by index pays per slot outside its
     /// timed parts (2026-11-26): asking whether a staged texture's memory is
-    /// all there (`staged(_, true)`, a question per 256 pages), and the
+    /// all there (`staged_range_is_mapped`, a question per 256 pages), and the
     /// fingerprint of 48 KiB made after each upload and each texture found
     /// the same. For `cargo test -p victory-gpu --release --lib pass_costs --
     /// --ignored --nocapture`.
