@@ -2,6 +2,13 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.15
+
+- Preserve GPU-written mips when a view requests a larger texture and protect the same backing during shared-memory reclaim (`dd8c97`, `208a84`).
+- Release empty pool backing outside the pool locks and remove idle buffer windows in one pass (`b6b386`, `f2e54a`, `0a7082`).
+- Keep page guards intact after failed or delayed unlocked write faults (`7bd861`).
+- Preserve lazy views for retry when Windows refuses a mapping or commit, and return the original error to the caller (`fe1b2f`).
+
 ## v0.1.0-preview.14
 
 - Use separate source and destination subresource states for copies between mips of the same texture (`611f23`).
