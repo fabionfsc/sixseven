@@ -1283,31 +1283,33 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
-    unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
+        unmap(&mut physical, base, n * PAGE);
         return address;
     };
-    let slices: Vec<Option<Slice>> = {
+    // Pin the backing of every requested page before changing the range.
+    let slices = {
         let table = page_table();
-        pages.iter().map(|page| table.pages.get(page).cloned()).collect()
+        pages.iter().map(|page| table.pages.get(page).cloned().ok_or(*page)).collect::<Result<Vec<_>, _>>()
     };
+    let slices = match slices {
+        Ok(slices) => slices,
+        Err(page) => {
+            tracing::warn!(page, "XMemMapPhysicalPages: unknown page");
+            return std::ptr::null_mut();
+        }
+    };
+    unmap(&mut physical, base, n * PAGE);
     let mut i = 0;
     while i < n {
-        let Some(first) = slices[i].clone() else {
-            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
-            return std::ptr::null_mut();
-        };
+        let first = &slices[i];
         // One view per run of consecutive slices of one section.
         let run = 1 + slices[i + 1..]
             .iter()
             .zip(1..)
-            .take_while(|&(slice, k)| {
-                slice.as_ref().is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
-            })
+            .take_while(|&(slice, k)| Arc::ptr_eq(&slice.section, &first.section) && slice.index == first.index + k)
             .count();
-        if !place(&mut physical, base + i * PAGE, run * PAGE, first, lazy.then_some(Soft::NotedPool)) {
+        if !place(&mut physical, base + i * PAGE, run * PAGE, first.clone(), lazy.then_some(Soft::NotedPool)) {
             return std::ptr::null_mut();
         }
         i += run;
@@ -3140,6 +3142,41 @@ mod tests {
             map_pages(p, 3, std::ptr::null(), true);
         }
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn an_unknown_physical_page_preserves_the_previous_mapping() {
+        let pages = allocate(3);
+        let view = XMemVirtualAlloc(
+            std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE,
+        );
+        assert!(!view.is_null());
+        assert!(write_physical(&pages[..1], 0, &[0x51]));
+        assert!(write_physical(&pages[1..2], 0, &[0x72]));
+        assert!(write_physical(&pages[2..], 0, &[0x93]));
+        assert_eq!(XMemMapPhysicalPages(view, 2, pages.as_ptr()), view);
+
+        let requested = [pages[2], usize::MAX];
+        assert!(XMemMapPhysicalPages(view, requested.len(), requested.as_ptr()).is_null());
+        {
+            let mapped = physical();
+            for i in 0..2 {
+                assert_eq!(
+                    mapped.slice_at(view as usize + i * PAGE).map(|slice| slice.index),
+                    Some(i),
+                    "original page {i} must remain mapped"
+                );
+            }
+        }
+        // SAFETY: the original mapping is still live.
+        unsafe {
+            assert_eq!(view.cast::<u8>().read(), 0x51);
+            assert_eq!(view.cast::<u8>().add(PAGE).read(), 0x72);
+        }
+        assert_eq!(XMemMapPhysicalPages(view, 2, std::ptr::null()), view);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        // SAFETY: the preceding unmap restored the fixture's placeholder.
+        assert_ne!(unsafe { VirtualFree(view, 0, MEM_RELEASE) }, 0);
     }
 
     #[test]
