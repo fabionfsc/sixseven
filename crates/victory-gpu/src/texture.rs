@@ -2497,10 +2497,31 @@ fn staging(
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
     });
-    let replaced = map.insert(resource as usize, s.clone());
+    // An older recording can use its new staging buffer locally. Keep the
+    // newer cached entry available to recordings that use the current copy.
+    let replaced = match map.entry(resource as usize) {
+        std::collections::hash_map::Entry::Occupied(mut entry) if entry.get().serial <= s.serial => {
+            Some(entry.insert(s.clone()))
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(s.clone());
+            None
+        }
+        std::collections::hash_map::Entry::Occupied(_) => None,
+    };
     drop(locked);
     drop(replaced);
     Some(s)
+}
+
+#[cfg(test)]
+pub(crate) fn cached_staging_serial(resource: This) -> Option<u64> {
+    STAGING
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()?
+        .get(&(resource as usize))
+        .map(|staging| staging.serial)
 }
 
 #[cfg(test)]

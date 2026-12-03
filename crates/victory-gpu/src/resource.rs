@@ -5998,15 +5998,20 @@ float4 lit() : SV_Target { return 1.0; }
         // The replacement must not receive the old copy's destination state.
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
+        let newer_list = host.new_list().unwrap();
         let list = host.new_list().unwrap();
         assert!(list.transition_copy(&copy, COPY_SOURCE).is_none());
         // Exercise the direct recorder even if prelude uploads were requested.
         let was_baking = crate::texture::BAKING.replace(true);
+        crate::texture::upload(&newer_list, texture, &more);
+        assert_eq!(crate::texture::cached_staging_serial(texture), Some(more.serial));
         crate::texture::upload(&list, texture, &copy);
         crate::texture::BAKING.set(was_baking);
+        assert_eq!(crate::texture::cached_staging_serial(texture), Some(more.serial));
         assert_eq!(list.transition_copy(&copy, COPY_SOURCE).map(|(_, before)| before), Some(COPY_DEST));
         assert!(list.transition_copy(&more, COPY_SOURCE).is_none());
         drop(list);
+        drop(newer_list);
 
         let write = texture_write(texture).unwrap();
         assert_eq!(write.0.serial, more.serial);
