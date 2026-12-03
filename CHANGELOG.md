@@ -2,6 +2,14 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.13
+
+- Select the DXGI budget for uploads and texture reclaim using the device's memory architecture (`6d4430`, `8a6142`, `5d5ddb`).
+- Respect allocation cooldown when growing staging pools and retire replaced texture copies with idle eviction disabled (`ad8971`, `807259`).
+- Include candidate selection in texture sweep timing and reduce clock queries during the scan (`b34f91`).
+- Correct mip indices for texture copies and readback, and copy compatible mip ranges when host chains differ (`f9d1d2`, `d9fc75`).
+- Report incomplete pipeline warm-up batches and keep unreported pipelines eligible for retry (`a1955b`).
+
 ## v0.1.0-preview.12
 
 - Separate the cooldowns for required and speculative texture pool growth (`fcc7f2`).
