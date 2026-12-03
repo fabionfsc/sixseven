@@ -16,16 +16,23 @@ pub(super) fn headroom(budget: u64, used: u64, enabled: bool) -> u64 {
 pub(super) fn with_local_growth_budget<T>(
     bytes: u64,
     enabled: bool,
+    can_allocate: impl Fn() -> bool,
     sample: impl FnOnce() -> Option<[u64; 2]>,
     allocate: impl FnOnce() -> T,
 ) -> Option<T> {
+    if !can_allocate() {
+        return None;
+    }
     if !enabled {
         return Some(allocate());
     }
     // A heap and a committed texture must not both spend the same headroom.
     static GROWTH: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _growth = GROWTH.lock().unwrap_or_else(|e| e.into_inner());
-    sample().is_none_or(|[budget, used]| bytes <= headroom(budget, used, true)).then(allocate)
+    (can_allocate()
+        && sample().is_none_or(|[budget, used]| bytes <= headroom(budget, used, true))
+        && can_allocate())
+        .then(allocate)
 }
 
 fn shared_headroom(budget: u64, used: u64) -> u64 {
@@ -90,7 +97,7 @@ mod tests {
             let (allocating, first_allocating) = channel();
             let (finish, finish_first) = channel();
             let first = scope.spawn(move || {
-                with_local_growth_budget(64 * MIB, true, sample, move || {
+                with_local_growth_budget(64 * MIB, true, || true, sample, move || {
                     allocating.send(()).unwrap();
                     finish_first.recv_timeout(timeout).unwrap();
                     used.store(64 * MIB, Relaxed);
@@ -101,7 +108,7 @@ mod tests {
             let (sampling, second_sampled) = channel();
             let second = scope.spawn(move || {
                 starting.send(()).unwrap();
-                with_local_growth_budget(32 * MIB, true, || {
+                with_local_growth_budget(32 * MIB, true, || true, || {
                     sampling.send(()).unwrap();
                     sample()
                 }, || panic!("the first allocation consumed the headroom"))
@@ -113,6 +120,51 @@ mod tests {
             assert_eq!(second.join().unwrap(), None::<()>);
             assert_eq!(premature, Err(RecvTimeoutError::Timeout));
         });
+    }
+
+    #[test]
+    fn oom_during_a_growth_wait_stops_the_next_speculative_allocation() {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let open = &AtomicBool::new(true);
+        let timeout = Duration::from_secs(3);
+        std::thread::scope(|scope| {
+            let (allocating, first_allocating) = channel();
+            let (finish, finish_first) = channel();
+            let first = scope.spawn(move || {
+                with_local_growth_budget(MIB, true, || true, || None, || {
+                    allocating.send(()).unwrap();
+                    finish_first.recv_timeout(timeout).unwrap();
+                })
+            });
+            first_allocating.recv_timeout(timeout).unwrap();
+            let (starting, second_started) = channel();
+            let second = scope.spawn(move || {
+                let entered = Cell::new(false);
+                with_local_growth_budget(MIB, true, || {
+                    let allowed = open.load(Relaxed);
+                    if !entered.replace(true) {
+                        starting.send(()).unwrap();
+                    }
+                    allowed
+                }, || panic!("a paused attempt must not query DXGI"), || panic!("a paused attempt must not allocate"))
+            });
+            second_started.recv_timeout(timeout).unwrap();
+            open.store(false, Relaxed);
+            finish.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), Some(()));
+            assert_eq!(second.join().unwrap(), None::<()>);
+        });
+        let open = Cell::new(true);
+        assert_eq!(with_local_growth_budget(MIB, true, || open.get(), || {
+            open.set(false);
+            None
+        }, || ()), None);
+        assert_eq!(with_local_growth_budget(MIB, false, || false, || None, || ()), None);
+        assert_eq!(with_local_growth_budget(MIB, true, || true, || None, || 42), Some(42));
     }
 
     #[test]

@@ -222,11 +222,8 @@ fn take(device: &ID3D12Device, count: u32, required: bool) -> Option<(ID3D12Heap
             let heap = if required {
                 make()
             } else {
-                if crate::residency::upload_refused() {
-                    return None;
-                }
                 let host = crate::host::host_made().filter(|host| host.device.as_raw() == device.as_raw());
-                crate::resource::with_local_texture_growth_budget(host, desc.SizeInBytes, make).flatten()
+                crate::resource::with_local_texture_growth_budget(host, desc.SizeInBytes, true, make).flatten()
             }?;
             let fresh = Heap {
                 heap,

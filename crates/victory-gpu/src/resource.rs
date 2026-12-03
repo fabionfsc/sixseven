@@ -1977,11 +1977,13 @@ fn texture_allocation_fits(memory: Option<[u64; 2]>, bytes: u64) -> bool {
 pub(crate) fn with_local_texture_growth_budget<T>(
     host: Option<&crate::host::Host>,
     bytes: u64,
+    speculative: bool,
     allocate: impl FnOnce() -> T,
 ) -> Option<T> {
     vram_guards::with_local_growth_budget(
         bytes,
         crate::toggled!("VICTORY_ROOM_REAL"),
+        || !speculative || !crate::residency::upload_refused(),
         || host.and_then(crate::host::Host::local_video_memory),
         allocate,
     )
@@ -3482,7 +3484,7 @@ fn host_texture_as(
             };
             made
         } else if speculative {
-            let Some(made) = with_local_texture_growth_budget(Some(host), allocation_bytes, &mut make) else {
+            let Some(made) = with_local_texture_growth_budget(Some(host), allocation_bytes, true, &mut make) else {
                 return Err(TextureCreationFailure::Deferred);
             };
             made

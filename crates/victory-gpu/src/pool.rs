@@ -164,16 +164,16 @@ struct Ripe {
     started: u64,
     finished: u64,
     ahead: usize,
-    allow_prefill: fn() -> bool,
+    allow_speculative_growth: fn() -> bool,
     speculative_growth: bool,
 }
 
 impl Ripe {
-    const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0, allow_prefill: || true, speculative_growth: false };
+    const ALL: Ripe = Ripe { started: 0, finished: 0, ahead: 0, allow_speculative_growth: || true, speculative_growth: false };
 
-    fn now() -> Ripe {
+    fn now(speculative_growth: bool) -> Ripe {
         let (started, finished) = crate::host::submissions();
-        Ripe { started, finished, ahead: ahead(), allow_prefill: || !crate::residency::upload_refused(), ..Self::ALL }
+        Ripe { started, finished, ahead: ahead(), allow_speculative_growth: || !crate::residency::upload_refused(), speculative_growth }
     }
 
     fn is<B>(self, block: &Block<B>) -> bool {
@@ -322,8 +322,8 @@ impl<B: Clone> Pool<B> {
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
     #[cfg(test)]
-    fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
-        self.take_ripe(len, align, now, Ripe::ALL, Some(make))
+    fn take(&mut self, len: u64, align: u64, now: u64, mut make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
+        self.take_ripe(len, align, now, Ripe::ALL, Some(|_| make()))
     }
 
     /// The same from a block that is ripe, if one has room; `make` makes one
@@ -334,7 +334,7 @@ impl<B: Clone> Pool<B> {
         align: u64,
         now: u64,
         ripe: Ripe,
-        mut make: Option<impl FnMut() -> Option<B>>,
+        mut make: Option<impl FnMut(bool) -> Option<B>>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
@@ -396,7 +396,7 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
-                let memory = self.grow(now, ripe.speculative_growth, make.as_mut()?)?;
+                let memory = self.grow(now, ripe.speculative_growth, ripe.allow_speculative_growth, make.as_mut()?)?;
                 let i = self.add(memory, ripe.started);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
             }
@@ -410,9 +410,9 @@ impl<B: Clone> Pool<B> {
             }
             // Cap speculative growth without disabling the placement policy.
             let target = ripe.ahead.min(self.spare);
-            if target != 0 && let Some(make) = make.as_mut() {
+            if target != 0 && (ripe.allow_speculative_growth)() && let Some(make) = make.as_mut() {
                 let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(block_size)).count();
-                if empty < target && (ripe.allow_prefill)() && let Some(memory) = self.grow(now, true, make) {
+                if empty < target && let Some(memory) = self.grow(now, true, ripe.allow_speculative_growth, make) {
                     self.add(memory, ripe.started);
                 }
             }
@@ -423,12 +423,12 @@ impl<B: Clone> Pool<B> {
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
-    fn grow(&mut self, now: u64, speculative: bool, make: &mut impl FnMut() -> Option<B>) -> Option<B> {
+    fn grow(&mut self, now: u64, speculative: bool, allow_speculative_growth: fn() -> bool, make: &mut impl FnMut(bool) -> Option<B>) -> Option<B> {
         // Speculative growth faces stricter admission rules than live requests.
-        if now < self.retry_growth_at || (speculative && now < self.retry_speculative_at) {
+        if now < self.retry_growth_at || (speculative && (now < self.retry_speculative_at || !allow_speculative_growth())) {
             return None;
         }
-        let block = make();
+        let block = make(speculative);
         if block.is_none() {
             let retry_at = now.saturating_add(500);
             if speculative {
@@ -620,7 +620,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.checked_next_multiple_of(512)?;
     let ripe = Ripe { speculative_growth: crate::texture::speculative_staging(), ..Ripe::ALL };
-    let make = || {
+    let make = |_| {
         // Only gate speculative bindless prefetch on staging-pool growth
         // headroom; table-bound textures and decoration bakes are sampled
         // immediately and would otherwise read uninitialized/reused VRAM.
@@ -1033,9 +1033,9 @@ unsafe fn texture_in_with(
         return None;
     }
     let speculative = crate::resource::speculative_texture_active();
-    let ripe = if pc { Ripe { speculative_growth: speculative, ..Ripe::ALL } } else { Ripe::now() };
+    let ripe = if pc { Ripe { speculative_growth: speculative, ..Ripe::ALL } } else { Ripe::now(speculative) };
     let block_size = if pc { PC_BLOCK } else { texture_block() };
-    let make = grow.then_some(|| {
+    let make = grow.then_some(|speculative| {
         if pc && crate::residency::upload_refused() {
             return None;
         }
@@ -1064,7 +1064,7 @@ unsafe fn texture_in_with(
             heap
         };
         if !pc {
-            crate::resource::with_local_texture_growth_budget(host, block_size, make)
+            crate::resource::with_local_texture_growth_budget(host, block_size, speculative, make)
                 .flatten()
                 .inspect(|_| {
                     LOCAL_HEAPS_CREATED.fetch_add(1, Ordering::Relaxed);
@@ -1301,20 +1301,20 @@ mod tests {
         let mut pool = Pool::new(0, BLOCK).in_host_memory();
         let speculative = Ripe { speculative_growth: true, ..Ripe::ALL };
         let size = BLOCK / 2;
-        assert!(pool.take_ripe(size, 1, 12, speculative, Some(|| None)).is_none());
-        assert!(pool.take_ripe(size, 1, 13, speculative, Some(|| panic!("speculative growth is cooling down"))).is_none());
+        assert!(pool.take_ripe(size, 1, 12, speculative, Some(|_| None)).is_none());
+        assert!(pool.take_ripe(size, 1, 13, speculative, Some(|_| panic!("speculative growth is cooling down"))).is_none());
 
         let (first, _, _) = pool.take(size, 1, 13, || Some(1)).unwrap();
-        let (reused, block, _) = pool.take_ripe(size, 1, 14, speculative, Some(|| panic!("reuse needs no growth"))).unwrap();
+        let (reused, block, _) = pool.take_ripe(size, 1, 14, speculative, Some(|_| panic!("reuse needs no growth"))).unwrap();
         assert_eq!((reused.block, block), (first.block, 1));
         assert!(pool.take(size, 1, 15, || None).is_none());
-        assert!(pool.take_ripe(size, 1, 512, speculative, Some(|| panic!("required failure still backs off both paths"))).is_none());
-        assert!(pool.take_ripe(size, 1, 515, speculative, Some(|| Some(2))).is_some());
+        assert!(pool.take_ripe(size, 1, 512, speculative, Some(|_| panic!("required failure still backs off both paths"))).is_none());
+        assert!(pool.take_ripe(size, 1, 515, speculative, Some(|_| Some(2))).is_some());
     }
 
     #[test]
     fn searching_existing_blocks_does_not_delay_growth() {
-        let no_growth: Option<fn() -> Option<u32>> = None;
+        let no_growth: Option<fn(bool) -> Option<u32>> = None;
         let ripe = Ripe { ahead: 1, ..Ripe::ALL };
         let mut pool = Pool::new(SPARE, BLOCK);
         assert!(pool.take_ripe(BLOCK, 1, 12, ripe, no_growth).is_none());
@@ -1335,7 +1335,7 @@ mod tests {
         let mut created = false;
         let (held, _, _) = pool
             .take_ripe(
-                BLOCK / 4, 1, 0, ripe, Some(|| {
+                BLOCK / 4, 1, 0, ripe, Some(|_| {
                     assert!(!created, "only the requested allocation may grow the pool");
                     created = true;
                     Some(1u32)
@@ -1345,7 +1345,7 @@ mod tests {
         assert_eq!(pool.reclaim(0, 0, true), 0);
         assert!(!ripe.is(pool.blocks[held.block].as_ref().unwrap()));
         let (reused, _, _) = pool
-            .take_ripe(3 * BLOCK / 4, 1, 0, ripe, None::<fn() -> Option<u32>>)
+            .take_ripe(3 * BLOCK / 4, 1, 0, ripe, None::<fn(bool) -> Option<u32>>)
             .unwrap();
         assert_eq!(reused.block, held.block);
         assert_eq!(reused.start, BLOCK / 4);
@@ -1358,8 +1358,8 @@ mod tests {
         pool.add(1u32, 0);
         pool.add(2, 0);
         let ripe = Ripe { ahead: 1, ..Ripe::ALL };
-        let paused = Ripe { allow_prefill: || false, ..ripe };
-        let (live, _, _) = pool.take_ripe(BLOCK / 4, 1, 0, ripe, None::<fn() -> Option<u32>>).unwrap();
+        let paused = Ripe { allow_speculative_growth: || false, ..ripe };
+        let (live, _, _) = pool.take_ripe(BLOCK / 4, 1, 0, ripe, None::<fn(bool) -> Option<u32>>).unwrap();
         assert_eq!(pool.reclaim(0, 0, true), BLOCK);
 
         let made = std::cell::Cell::new(2);
@@ -1367,15 +1367,23 @@ mod tests {
             made.set(made.get() + 1);
             Some(made.get())
         };
-        let (reused, _, _) = pool.take_ripe(3 * BLOCK / 4, 1, 1, paused, Some(make)).unwrap();
+        let (reused, _, _) = pool.take_ripe(3 * BLOCK / 4, 1, 1, paused, Some(|_| make())).unwrap();
         assert_eq!(reused.block, live.block);
         assert_eq!(made.get(), 2, "reuse must not refill the reclaimed spare");
 
-        let (needed, _, _) = pool.take_ripe(BLOCK / 4, 1, 2, paused, Some(make)).unwrap();
+        let speculative = Ripe { speculative_growth: true, ..paused };
+        assert!(pool.take_ripe(BLOCK / 4, 1, 2, speculative, Some(|_| panic!("speculative growth is paused"))).is_none());
+        let (needed, _, _) = pool.take_ripe(BLOCK / 4, 1, 2, paused, Some(|speculative: bool| {
+            assert!(!speculative);
+            make()
+        })).unwrap();
         assert_ne!(needed.block, live.block);
         assert_eq!(made.get(), 3, "required growth is still allowed");
 
-        let (after, _, _) = pool.take_ripe(BLOCK / 4, 1, 3, ripe, Some(make)).unwrap();
+        let (after, _, _) = pool.take_ripe(BLOCK / 4, 1, 3, ripe, Some(|speculative: bool| {
+            assert!(speculative);
+            make()
+        })).unwrap();
         assert_eq!(after.block, needed.block);
         assert_eq!(made.get(), 4, "spare refill resumes after cooldown");
     }
@@ -1441,7 +1449,7 @@ mod tests {
         pool.add(1, 0);
         pool.add(2, 0);
         let ripe = Ripe { ahead: 1, ..Ripe::ALL };
-        let no_growth: Option<fn() -> Option<u32>> = None;
+        let no_growth: Option<fn(bool) -> Option<u32>> = None;
         let (resting, _, _) = pool.take_ripe(BLOCK, 1, 0, ripe, no_growth).unwrap();
         let (live, _, _) = pool.take_ripe(BLOCK, 1, 0, ripe, no_growth).unwrap();
         pool.give(resting, 0);
@@ -1501,7 +1509,7 @@ mod tests {
             Some(made.get())
         };
         let at = |started, finished| Ripe { started, finished, ahead: 2, ..Ripe::ALL };
-        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, Some(make)).unwrap().1;
+        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, Some(|_| make())).unwrap().1;
         // Nothing runs: at once, and two are made ahead, one a time.
         assert_eq!(take(&mut pool, at(0, 0)), 1);
         assert_eq!(made.get(), 2);
@@ -1517,7 +1525,7 @@ mod tests {
         assert_eq!(take(&mut pool, at(7, 4)), 4);
         assert_eq!(take(&mut pool, at(7, 5)), 4);
         // A whole block's worth too.
-        assert_eq!(pool.take_ripe(BLOCK, 65536, 0, at(8, 7), Some(make)).unwrap().1, 5);
+        assert_eq!(pool.take_ripe(BLOCK, 65536, 0, at(8, 7), Some(|_| make())).unwrap().1, 5);
         // Off: the first with room, whatever its age, none ahead.
         let n = made.get();
         assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);
@@ -1538,7 +1546,7 @@ mod tests {
         pool.blocks[first].as_mut().unwrap().free.take(1, 1).unwrap();
         pool.blocks[too_small].as_mut().unwrap().free.take(BLOCK / 2, 1).unwrap();
 
-        let no_growth: Option<fn() -> Option<u32>> = None;
+        let no_growth: Option<fn(bool) -> Option<u32>> = None;
         for (index, value, start) in [(first, 20, align), (second, 40, 0), (newer, 10, 0)] {
             let (piece, memory, _) = pool.take_ripe(len, align, 0, ripe, no_growth).unwrap();
             assert_eq!((piece.block, memory, piece.start), (index, value, start));
