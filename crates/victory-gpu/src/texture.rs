@@ -780,8 +780,8 @@ pub(crate) fn speculative_staging() -> bool {
     PICKING.get().is_some() && !BAKING.get()
 }
 
-/// Allocate backing memory for staging. Required draws and bakes need their
-/// upload immediately; the speculative queue can retry later.
+/// Allocate backing memory for staging. Required uploads bypass speculative
+/// budgets, but all new backing pauses during an OOM cooldown.
 pub(crate) fn allocate_staging(
     host: &crate::host::Host,
     bytes: u64,
@@ -794,8 +794,10 @@ pub(crate) fn allocate_staging(
             }
             host.upload_buffer(bytes)
         })
-    } else {
+    } else if !crate::residency::upload_refused() {
         host.upload_buffer(bytes)
+    } else {
+        None
     }
 }
 
@@ -2368,10 +2370,7 @@ fn staging(
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
-            let allocation = (!crate::residency::upload_refused())
-                .then(|| allocate_staging(host, total))
-                .flatten();
-            let Some((buffer, data)) = allocation else {
+            let Some((buffer, data)) = allocate_staging(host, total) else {
                 crate::residency::note_staging_deferred();
                 return None;
             };

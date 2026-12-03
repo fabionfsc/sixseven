@@ -628,7 +628,13 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     };
-    let (piece, memory, again) = lock(&STAGING).take_ripe(bytes, 512, now(), ripe, Some(make))?;
+    let (piece, memory, again) = {
+        let mut pool = lock(&STAGING);
+        // Search existing blocks during a cooldown without recording an
+        // allocation failure or starting a second backoff for this pool.
+        let make = (!crate::residency::upload_refused()).then_some(make);
+        pool.take_ripe(bytes, 512, now(), ripe, make)?
+    };
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
