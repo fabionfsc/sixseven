@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_BUSY, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_ADDRESS, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
@@ -92,8 +93,8 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     // Asked of addresses a lazy view shows: as if the view were mapped.
-    if !base.is_null() {
-        materialize_for(base as usize, size, Touch::TitleCall);
+    if !base.is_null() && !materialize_for_title(base as usize, size) {
+        return std::ptr::null_mut();
     }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -241,7 +242,9 @@ pub extern "system" fn XMemVirtualQuery(
 ) -> BOOL {
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
     // A lazy view is committed memory to the title.
-    materialize_for(address as usize, 1, Touch::TitleCall);
+    if !materialize_for_title(address as usize, 1) {
+        return 0;
+    }
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
     unsafe {
@@ -447,7 +450,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            if commit(base + page * PAGE, run * PAGE).is_err() {
                 return None;
             }
             for p in page..page + run {
@@ -462,7 +465,7 @@ impl Section {
 impl Section {
     /// Commits the pages from `index` on that a view at `base` shows, unless
     /// all of them are ([`lean`]): committed for one view is for all.
-    fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
+    fn commit_shown(&self, index: usize, base: usize, len: usize) -> Result<(), u32> {
         use std::sync::atomic::Ordering;
         let pages = index..(index + len / PAGE).min(self.pages);
         let bit = |p: usize| (&self.committed[p / 64], 1 << (p % 64));
@@ -473,16 +476,14 @@ impl Section {
             })
         };
         if lean() && done() {
-            return true;
+            return Ok(());
         }
-        if !counted(Call::Commit, || commit(base, len)) {
-            return false;
-        }
+        counted(Call::Commit, || commit(base, len))?;
         for p in pages {
             let (word, bit) = bit(p);
             word.fetch_or(bit, Ordering::AcqRel);
         }
-        true
+        Ok(())
     }
 }
 
@@ -797,7 +798,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if commit(at.Value as usize, len).is_err() {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -1945,7 +1946,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
 /// [`map`]; `quiet`: a failure is not said (the caller tries another way).
 fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet: bool) -> bool {
     let own = physical.holes.remove(&base) == Some(len) && lean();
-    if !show_as(base, len, &slice, own, quiet) {
+    if show_as(base, len, &slice, own, quiet).is_err() {
         return false;
     }
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
@@ -1976,11 +1977,11 @@ fn split(base: usize, len: usize) {
 /// The system calls of [`map`]; `own`: the placeholder at `base` is `len`
 /// long already.
 fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
-    show_as(base, len, slice, own, false)
+    show_as(base, len, slice, own, false).is_ok()
 }
 
 /// [`show`]; `quiet`: a failure to map is not said.
-fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bool {
+fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> Result<(), u32> {
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
         counted(Call::Map, || unsafe {
@@ -2003,36 +2004,39 @@ fn show_as(base: usize, len: usize, slice: &Slice, own: bool, quiet: bool) -> bo
         view = map_view();
     }
     if view.Value as usize != base {
-        if quiet {
-            return false;
+        // SAFETY: reads the current thread's error from the failed map.
+        let error = unsafe { GetLastError() };
+        if !quiet {
+            tracing::warn!(
+                address = format_args!("{base:#x}"),
+                len,
+                error = %std::io::Error::from_raw_os_error(error as i32),
+                "mapping physical pages failed (not a placeholder?)"
+            );
         }
-        tracing::warn!(
-            address = format_args!("{base:#x}"),
-            len,
-            error = %std::io::Error::last_os_error(),
-            "mapping physical pages failed (not a placeholder?)"
-        );
-        return false;
+        return Err(error);
     }
-    if !slice.section.commit_shown(slice.index, base, len) {
+    if let Err(error) = slice.section.commit_shown(slice.index, base, len) {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
-        return false;
+        return Err(error);
     }
-    true
+    Ok(())
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
-fn commit(base: usize, len: usize) -> bool {
+fn commit(base: usize, len: usize) -> Result<(), u32> {
     if on_wine() {
-        return true; // sections are committed whole there
+        return Ok(()); // sections are committed whole there
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-        return true;
+        return Ok(());
     }
-    commit_refused(len, "physical pages", std::io::Error::last_os_error());
-    false
+    // SAFETY: reads the current thread's error from the failed allocation.
+    let error = unsafe { GetLastError() };
+    commit_refused(len, "physical pages", std::io::Error::from_raw_os_error(error as i32));
+    Err(error)
 }
 
 /// Reports memory the host would not give: at the Windows commit limit to
@@ -2284,8 +2288,8 @@ fn soft_views() -> u8 {
 /// and made real ([`soft_views`]).
 fn use_soft_views() {
     victory_gpu::use_soft_views(victory_gpu::SoftViews {
-        materialize: |at, len| materialize_for(at, len, Touch::Asked),
-        fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
+        materialize,
+        fault: |at, code| matches!(materialize_for(at, 1, Touch::Fault(code)), Ok(true)),
         read: soft_read,
         runs: soft_runs,
     });
@@ -2520,7 +2524,7 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     // reads as zeros, as it would there. (The section is held: its view
     // stands while the bytes are copied, whatever the title unmaps.)
     let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
-        materialize_for(at, n, Touch::Asked);
+        materialize(at, n);
         return (false, n);
     };
     // SAFETY: `n` committed bytes of the section's view; the caller's `to`
@@ -2604,13 +2608,24 @@ fn one_placeholder_there(base: usize, len: usize) -> bool {
 /// below. Not on a thread that holds the views (one of our mapping calls
 /// touching title memory: never, by design).
 fn materialize(at: usize, len: usize) -> bool {
-    materialize_for(at, len, Touch::Asked)
+    matches!(materialize_for(at, len, Touch::Asked), Ok(true))
 }
 
-/// [`materialize`]; `touch`: what asks, for the counts.
-fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
-    if !maybe_lazy(at, len.max(1)) {
+/// Materialize before a host call hides or alters the underlying placeholder.
+fn materialize_for_title(at: usize, len: usize) -> bool {
+    if let Err(error) = materialize_for(at, len, Touch::TitleCall) {
+        // SAFETY: reports the failure through the calling thread's Win32 error slot.
+        unsafe { SetLastError(error) };
         return false;
+    }
+    true
+}
+
+/// [`materialize`]; `touch`: what asks, for the counts. Failed views stay
+/// lazy so their bytes remain readable through the section and can be mapped later.
+fn materialize_for(at: usize, len: usize, touch: Touch) -> Result<bool, u32> {
+    if !maybe_lazy(at, len.max(1)) {
+        return Ok(false);
     }
     let end = at.saturating_add(len.max(1));
     let overlapping = |lazy: &BTreeMap<usize, (usize, Slice)>| -> Vec<usize> {
@@ -2619,23 +2634,27 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
     {
         let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
         if lazy.is_empty() || overlapping(&lazy).is_empty() {
-            return false;
+            return Ok(false);
         }
     }
     if HOLDING.get() {
-        return false;
+        return Err(ERROR_BUSY);
     }
     let physical = physical();
     let bases = overlapping(&LAZY.read().unwrap_or_else(|e| e.into_inner()));
-    let mut all = !bases.is_empty();
+    let any = !bases.is_empty();
+    let mut failure = None;
     for base in bases {
         let Some((size, slice)) = physical.views.get(&base).cloned() else {
             unlazy(base);
-            all = false;
+            failure.get_or_insert(ERROR_INVALID_ADDRESS);
             continue;
         };
         // Its own placeholder is there ([`map_lazy`]).
-        let made = show(base, size, &slice, true);
+        if let Err(error) = show_as(base, size, &slice, true, false) {
+            failure.get_or_insert(error);
+            continue;
+        }
         unlazy(base);
         // Read-write, and there: the title writes through it from now on
         // with no fault. What the GPU side guarded of it in its books, and
@@ -2653,10 +2672,9 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
             Touch::Asked => count(Soft::Asked, 1),
             Touch::TitleCall => count(Soft::TitleCall, 1),
         }
-        all &= made;
     }
     drop(physical);
-    all
+    failure.map_or(Ok(any), Err)
 }
 
 /// The oldest layout we know; newer titles pass other flag values (Minecraft
@@ -2751,7 +2769,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
-    materialize_for(address as usize, size, Touch::TitleCall);
+    if !materialize_for_title(address as usize, size) {
+        return 0;
+    }
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
@@ -2765,7 +2785,9 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 /// the placeholder the host has.
 extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_BASIC_INFORMATION, size: usize) -> usize {
     use windows_sys::Win32::System::Memory::VirtualQuery;
-    materialize_for(address as usize, 1, Touch::TitleCall);
+    if !materialize_for_title(address as usize, 1) {
+        return 0;
+    }
     // SAFETY: the title's own arguments.
     unsafe { VirtualQuery(address, out, size) }
 }
@@ -2773,7 +2795,9 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 /// The title's own `VirtualProtect`, as [`title_virtual_query`].
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use windows_sys::Win32::System::Memory::VirtualProtect;
-    materialize_for(address as usize, size, Touch::TitleCall);
+    if !materialize_for_title(address as usize, size) {
+        return 0;
+    }
     // SAFETY: the title's own arguments.
     unsafe { VirtualProtect(address, size, protect, old) }
 }
@@ -3116,6 +3140,50 @@ mod tests {
             map_pages(p, 3, std::ptr::null(), true);
         }
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn a_refused_lazy_mapping_preserves_its_bytes_and_can_be_retried() {
+        const LEN: usize = 2 * PAGE;
+        let mut pages = [0usize; 2];
+        let mut n = pages.len();
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let view = XMemVirtualAlloc(
+            std::ptr::null_mut(), LEN, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE,
+        );
+        assert!(!view.is_null());
+        let base = view as usize;
+        assert_eq!(map_pages(view, pages.len(), pages.as_ptr(), true), view);
+        assert!(write_physical(&pages[..1], 0, &[0x51]));
+        assert!(write_physical(&pages[1..], 0, &[0x72]));
+
+        // A single two-page view cannot replace two separately reserved placeholders.
+        // SAFETY: this fixture owns both pages and restores the full placeholder below.
+        assert_ne!(unsafe { VirtualFree(view, PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) }, 0);
+        let error = materialize_for(base, LEN, Touch::Asked).unwrap_err();
+        assert_ne!(error, 0);
+        assert_eq!(soft_runs(base, LEN), [(base, LEN)]);
+        for (at, expected) in [(base, 0x51), (base + PAGE, 0x72)] {
+            let mut byte = 0;
+            assert_eq!(soft_read(at, &mut byte, 1), (true, 1));
+            assert_eq!(byte, expected);
+        }
+        assert_eq!(title_virtual_free(view, 0, MEM_RELEASE), 0);
+        // SAFETY: reads the Win32 error set by the wrapper on this thread.
+        assert_eq!(unsafe { GetLastError() }, error);
+
+        // SAFETY: both adjacent placeholders are still owned by this test.
+        assert_ne!(unsafe { VirtualFree(view, LEN, MEM_RELEASE | 1 /* MEM_COALESCE_PLACEHOLDERS */) }, 0);
+        assert!(materialize(base, LEN));
+        assert!(soft_runs(base, LEN).is_empty());
+        // SAFETY: the view is now mapped with the original section's bytes.
+        assert_eq!(unsafe { view.cast::<u8>().read() }, 0x51);
+        assert_eq!(unsafe { view.cast::<u8>().add(PAGE).read() }, 0x72);
+
+        assert_eq!(map_pages(view, pages.len(), std::ptr::null(), false), view);
+        assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+        // SAFETY: the runtime unmapped the view and restored its placeholder.
+        assert_ne!(unsafe { VirtualFree(view, 0, MEM_RELEASE) }, 0);
     }
 
     /// Views kept in the books alone (`VICTORY_SOFT_VIEWS`), the title's own
