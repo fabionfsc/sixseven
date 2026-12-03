@@ -3649,27 +3649,6 @@ impl OnDemand {
         self.0.tiled.as_ref()
     }
 
-    /// [`crate::tiles::Tiled::uploaded`]; `memory`: where the texture's
-    /// title memory starts (its slots are made again if the first level
-    /// they may show changed).
-    /// Held levels get tiles only while the card has room ([`room`]).
-    /// Returns whether a level is still without its tiles: the caller
-    /// records the upload again later.
-    pub(crate) fn uploaded(&self, held: u32, memory: u64) -> bool {
-        let Some(tiled) = &self.0.tiled else {
-            return false;
-        };
-        let local_budget = crate::host::host().and_then(crate::host::Host::local_video_memory);
-        let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(local_budget));
-        if changed {
-            crate::descriptor::host::levels_changed(memory);
-        }
-        if waiting {
-            crate::tiles::STATS[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        waiting
-    }
-
     /// [`crate::tiles::Tiled::card_wrote`]; `memory` as above.
     pub(crate) fn card_wrote(&self, levels: u32, memory: u64) {
         if let Some(tiled) = &self.0.tiled
@@ -3677,6 +3656,27 @@ impl OnDemand {
         {
             crate::descriptor::host::levels_changed(memory);
         }
+    }
+}
+
+#[cfg(windows)]
+impl HostTexture {
+    /// [`crate::tiles::Tiled::uploaded`]; `memory`: where the texture's
+    /// title memory starts (its slots are made again if the first level
+    /// they may show changed).
+    /// Held levels get tiles only while the card has room ([`room`]).
+    /// A tiled copy reports whether to retry a level that still needs tiles.
+    pub(crate) fn give_uploaded_tiles(&self, held: u32, memory: u64) -> Option<bool> {
+        let tiled = self.tiled.as_ref()?;
+        let local_budget = crate::host::host().and_then(crate::host::Host::local_video_memory);
+        let (changed, waiting) = tiled.uploaded(&self.texture, held, room(local_budget));
+        if changed {
+            crate::descriptor::host::levels_changed(memory);
+        }
+        if waiting {
+            crate::tiles::STATS[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Some(waiting)
     }
 }
 
@@ -5944,13 +5944,13 @@ float4 lit() : SV_Target { return 1.0; }
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
-        if crate::host::host().is_none() || !held_only() {
+        let Some(host) = crate::host::host().filter(|_| held_only()) else {
             assert!(
                 !cfg!(feature = "diagnostics") || !crate::switch::on("VICTORY_D3D12_WARP"),
                 "WARP and partial mip backing must be available for this check"
             );
             return;
-        }
+        };
         // 256x256 BC7, nine levels, 4 KiB blocks.
         let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
         let whole = placed_bytes(&desc).unwrap();
@@ -5993,6 +5993,17 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (1, 128, 8));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+
+        // A recording that already resolved the older copy still uploads to it.
+        // The replacement must not receive the old copy's destination state.
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+        let list = host.new_list().unwrap();
+        assert!(list.transition_copy(&copy, COPY_SOURCE).is_none());
+        crate::texture::record_staged_upload_for_test(&list, texture, &copy);
+        assert_eq!(list.transition_copy(&copy, COPY_SOURCE).map(|(_, before)| before), Some(COPY_DEST));
+        assert!(list.transition_copy(&more, COPY_SOURCE).is_none());
+        drop(list);
 
         let write = texture_write(texture).unwrap();
         assert_eq!(write.0.serial, more.serial);
