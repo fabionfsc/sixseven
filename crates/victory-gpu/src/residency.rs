@@ -188,6 +188,19 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     has_upload_reserve(sample_commit(now), bake)
 }
 
+fn host_growth_memory() -> [u64; 3] {
+    memory_status().map_or_else(
+        || [16 * GIB, headroom().unwrap_or(u64::MAX), AVAILABLE_COMMIT.load(Ordering::Relaxed)],
+        |status| [status.ullTotalPhys, status.ullAvailPhys, status.ullAvailPageFile],
+    )
+}
+
+/// Checks whether an optional CPU buffer leaves room for the OS and title.
+pub(crate) fn host_ram_growth_fits(bytes: u64) -> bool {
+    let [total, physical, commit] = host_growth_memory();
+    has_growth_reserve(total, physical, commit, bytes)
+}
+
 /// Admit growth for speculative uploads and speculative textures backed by host RAM.
 /// Reusing a pool slice does not enter here.
 pub(crate) fn with_host_growth_budget<T>(bytes: u64, allocate: impl FnOnce() -> Option<T>) -> Option<T> {
@@ -201,10 +214,7 @@ pub(crate) fn with_host_growth_budget<T>(bytes: u64, allocate: impl FnOnce() -> 
     if upload_refused() {
         return None;
     }
-    let (total, physical, commit) = memory_status().map_or_else(
-        || (16 * GIB, headroom().unwrap_or(u64::MAX), AVAILABLE_COMMIT.load(Ordering::Relaxed)),
-        |status| (status.ullTotalPhys, status.ullAvailPhys, status.ullAvailPageFile),
-    );
+    let [total, physical, commit] = host_growth_memory();
     if !has_growth_reserve(total, physical, commit, bytes) {
         static DEFERRED: AtomicU64 = AtomicU64::new(0);
         let count = DEFERRED.fetch_add(1, Ordering::Relaxed) + 1;

@@ -784,10 +784,22 @@ fn serialise(library: &ID3D12PipelineLibrary1, file: &mut std::fs::File, size: u
         // SAFETY: a buffer of the size the library asks for.
         return unsafe { library.Serialize(mapping.bytes_mut()) }.map_err(failed);
     }
-    let mut bytes = vec![0u8; size];
+    let mut bytes = snapshot_buffer(size, crate::residency::host_ram_growth_fits)?;
     // SAFETY: a buffer of the size the library asks for.
     unsafe { library.Serialize(&mut bytes) }.map_err(failed)?;
     file.write_all(&bytes)
+}
+
+fn snapshot_buffer(size: usize, fits: impl FnOnce(u64) -> bool) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    if !fits(size as u64) {
+        tracing::info!(bytes = size, "host pipeline library buffer deferred by memory pressure");
+        return Err(ErrorKind::OutOfMemory.into());
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(size).map_err(|_| Error::from(ErrorKind::OutOfMemory))?;
+    bytes.resize(size, 0);
+    Ok(bytes)
 }
 
 /// Stages the complete library for publication, then tries to make it active. This
@@ -954,6 +966,31 @@ pub(crate) fn note_used(key: &str) {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn refused_pipeline_snapshot_keeps_the_previous_cache_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = dir.path().join(LIBRARY_FILE);
+        std::fs::write(&active, b"previous").unwrap();
+        let added = AtomicU64::new(1);
+        let write = |file: &mut std::fs::File, size, fits| {
+            let mut bytes = snapshot_buffer(size, |_| fits)?;
+            assert_eq!(bytes, [0; 3]);
+            bytes.copy_from_slice(b"new");
+            file.write_all(&bytes)?;
+            Ok((size, 1))
+        };
+        for (size, fits) in [(3, false), (usize::MAX, true)] {
+            let error = write_library(dir.path(), &added, |file| write(file, size, fits)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
+            assert_eq!(added.load(Ordering::Relaxed), 1);
+            assert_eq!(std::fs::read(&active).unwrap(), b"previous");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+        assert_eq!(write_library(dir.path(), &added, |file| write(file, 3, true)).unwrap(), (3, true));
+        assert_eq!(std::fs::read(&active).unwrap(), b"new");
+        assert_eq!(added.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn concurrent_staged_libraries_use_distinct_files() {
