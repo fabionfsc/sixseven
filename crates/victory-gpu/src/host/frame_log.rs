@@ -111,6 +111,7 @@ pub(super) struct FrameLog {
     reclaim: ReclaimSample,
     hardware: [String; 5],
     frame: u64,
+    last_present_error: Option<windows::core::HRESULT>,
     memory: Option<MemoryLog>,
 }
 
@@ -194,6 +195,7 @@ impl FrameLog {
             // Keep labels on one row and compatible with the numeric CSV reader.
             hardware: hardware.map(|model| model.trim().replace([',', '\r', '\n', '"'], " ")),
             frame: 0,
+            last_present_error: None,
             memory,
         })
     }
@@ -280,11 +282,17 @@ impl FrameLog {
             .memory
             .as_ref()
             .is_some_and(|memory| now >= memory.next_sample);
+        let present_error = present.status.filter(|status| status.is_err());
+        let new_present_error = present_error.is_some() && present_error != self.last_present_error;
+        self.last_present_error = present_error;
         if sample_due
+            || self.frame == 1
             || completed_sweeps != 0
             || retired_bytes != 0
             || no_retry != 0
+            || recovered != 0
             || retry_failed != 0
+            || new_present_error
             || self.frame.is_multiple_of(16)
         {
             self.file.flush()?;
@@ -531,12 +539,34 @@ mod tests {
             panic!("memory output was unavailable")
         })
         .unwrap();
-        drop(log);
         assert_eq!(std::fs::read_to_string(memory).unwrap(), "prior");
         assert!(
             std::fs::read_to_string(path)
                 .unwrap()
                 .contains("1,0.000,0.000,0")
         );
+    }
+
+    #[test]
+    fn records_recovered_allocations_and_new_present_errors_before_drop() {
+        use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.csv");
+        let start = Instant::now();
+        let mut log = FrameLog::create(&path, start, 0, ReclaimSample::default(), [""; 5]).unwrap();
+        for (index, status) in [None, None, Some(E_FAIL), Some(E_FAIL), Some(E_INVALIDARG)].into_iter().enumerate() {
+            log.present(
+                start + Duration::from_millis(index as u64),
+                0,
+                PresentResult { status, retried: false },
+                ReclaimSample { allocation_oom: [0, u64::from(index != 0), 0, 0, 0], ..ReclaimSample::default() },
+                MemorySample::default,
+            )
+            .unwrap();
+            let captured = std::fs::read_to_string(&path).unwrap();
+            let rows = captured.lines().count() - 1;
+            assert_eq!(rows, [1, 2, 3, 3, 5][index]);
+        }
     }
 }
