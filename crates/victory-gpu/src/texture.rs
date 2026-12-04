@@ -244,6 +244,7 @@ fn staging_lock_counts_backing_and_time_separately() {
 /// texture's layout first.
 struct Through {
     buffer: ID3D12Resource,
+    copies: [u64; 2],
     bytes: u64,
     used: AtomicU64,
     parts: Vec<(
@@ -262,6 +263,14 @@ unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+
+fn matching_alias_buffer(
+    map: &HashMap<usize, Arc<Through>>,
+    resource: usize,
+    copies: [u64; 2],
+) -> Option<&Arc<Through>> {
+    map.get(&resource).filter(|entry| entry.copies == copies)
+}
 
 fn drain_idle_alias_buffers(
     map: &mut HashMap<usize, Arc<Through>>,
@@ -292,6 +301,7 @@ pub(crate) fn test_alias_buffer_reclaim(host: &crate::host::Host) {
     let now = (8 << 32) | 30;
     let buffer = || Arc::new(Through {
         buffer: host.uav_buffer(bytes).unwrap(),
+        copies: [10, 20],
         bytes,
         used: AtomicU64::new(old),
         parts: Vec::new(),
@@ -303,6 +313,13 @@ pub(crate) fn test_alias_buffer_reclaim(host: &crate::host::Host) {
     let recent = buffer();
     recent.used.store(now, Ordering::Relaxed);
     let mut map = HashMap::from([(0, buffer()), (1, recording.clone()), (2, listed), (3, recent)]);
+    assert!(matching_alias_buffer(&map, 0, [10, 20]).is_some());
+    assert!(matching_alias_buffer(&map, 0, [11, 20]).is_none());
+    assert!(matching_alias_buffer(&map, 0, [10, 21]).is_none());
+    assert!(list.note_alias_copy(0, 10, 20));
+    assert!(!list.note_alias_copy(0, 10, 20));
+    assert!(list.note_alias_copy(0, 11, 20));
+    assert!(list.note_alias_copy(0, 11, 21));
     assert_eq!(drain_idle_alias_buffers(&mut map, now, 2_000).len(), 1);
     assert!(!map.contains_key(&0));
     assert_eq!(map.len(), 3);
@@ -328,21 +345,23 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_SOURCE: u32 = 0x800;
     // (All of its levels: the copy is level by level.)
     crate::resource::want_level(placed, 0);
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some(write), Some(from)) = (
+        crate::resource::texture_write(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
+    let to = &write.0;
+    let copies = [from.serial, to.serial];
     let Some(host) = host() else { return false };
-    let through = {
+    let (through, replaced) = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        match map.get(&(placed as usize)) {
-            Some(through) => through.clone(),
+        match matching_alias_buffer(map, placed as usize, copies) {
+            Some(through) => (through.clone(), None),
             None => {
                 // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+                let (of_from, of_to) = unsafe { (from.texture.GetDesc(), to.texture.GetDesc()) };
                 // Levels times layers (a volume's slices are one part).
                 let count = |d: &D3D12_RESOURCE_DESC| {
                     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -389,7 +408,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
                             == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
                 });
-                if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                if bytes[0] == 0 || bytes[0] == u64::MAX || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
                 let Some(buffer) = host.uav_buffer(bytes[0]) else {
@@ -414,21 +433,23 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    copies,
                     bytes: bytes[0],
                     used: AtomicU64::new(crate::host::moment()),
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
-                map.insert(placed as usize, through.clone());
-                through
+                let replaced = map.insert(placed as usize, through.clone());
+                (through, replaced)
             }
         }
     };
+    drop(replaced);
     through.used.fetch_max(crate::host::moment(), Ordering::Relaxed);
-    let first = list.first_use(placed as usize);
+    let changed = list.note_alias_copy(placed as usize, from.serial, to.serial);
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
     // shows as a change of state.
-    let before = list.transition(source, COPY_SOURCE).map(|(texture, before)| {
+    let before = list.transition_copy(&from, COPY_SOURCE).map(|(texture, before)| {
         let state = crate::host::legal_state(texture, COPY_SOURCE);
         let barrier = crate::host::transition(
             texture,
@@ -439,11 +460,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         unsafe { list.list.ResourceBarrier(&[barrier]) };
         before
     });
-    if !first && before.is_none() {
+    if !changed && before.is_none() {
         return true;
     }
-    card_writes(list, placed, to, None);
-    crate::list::ensure_state(list, placed, COPY_DEST);
+    card_writes(list, placed, &to.texture, None);
+    crate::list::ensure_state_copy(list, to, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -474,13 +495,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(&from.texture, index), None);
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
             list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+                .CopyTextureRegion(&part(&to.texture, index), 0, 0, 0, &rows(of_read), None);
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
@@ -492,7 +513,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if let Some(before) = before
         && before & TARGET_OR_UNORDERED != 0
     {
-        crate::list::ensure_state(list, source, before);
+        crate::list::ensure_state_copy(list, &from, before);
     }
     true
 }

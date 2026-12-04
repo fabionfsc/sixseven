@@ -3644,6 +3644,8 @@ struct Deferred {
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Largest mip covered by a recorded upload, by host copy serial.
     texture_uploads: std::collections::HashMap<u64, u32, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Most recent alias source copied into each destination backing.
+    alias_copies: std::collections::HashMap<u64, u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -9715,6 +9717,12 @@ impl HostList {
         deferred.textures.insert(resource);
         let covered = deferred.texture_uploads.entry(serial).or_insert(first);
         *covered = (*covered).min(first);
+    }
+
+    pub(crate) fn note_alias_copy(&self, resource: usize, source: u64, destination: u64) -> bool {
+        let mut deferred = self.deferred();
+        deferred.textures.insert(resource);
+        deferred.alias_copies.insert(destination, source) != Some(source)
     }
 
     /// The list recorded upscaling `id` (`crate::streamline`).
