@@ -55,6 +55,8 @@ The memory report shows process commit headroom and system-wide commit charge, l
 
 The frame CSV records elapsed time for completed memory sweeps and completed waits on checked D3D12 fence events. It also records how long the submission thread takes to settle in-flight work specifically for a sweep. This time can overlap with checked fence waits, which are summed across threads.
 
+With Performance CSV enabled, the session log names the operation behind long D3D12 fence waits. It logs the first timeout or 250 ms of accumulated waiting, then the final duration when the wait returns.
+
 The frame CSV also tracks initial D3D12 out-of-memory errors handled by the allocation-reclaim helper and records whether the operation skipped, recovered on, or failed its retry.
 Retries that proceeded because another thread completed reclaim are listed separately within the recovered and failed totals.
 

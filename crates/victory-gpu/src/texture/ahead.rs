@@ -347,7 +347,7 @@ impl Worker {
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.queue.Signal(&self.fence, value)?;
         }
-        crate::host::wait_for_fence(&self.device, &self.fence, value, self.event)
+        crate::host::wait_for_fence(&self.device, &self.fence, value, self.event, "texture upload queue")
     }
 }
 

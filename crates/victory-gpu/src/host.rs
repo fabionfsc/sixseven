@@ -295,6 +295,7 @@ pub(crate) fn wait_for_fence(
     fence: &ID3D12Fence,
     target: u64,
     event: HANDLE,
+    operation: &'static str,
 ) -> windows::core::Result<()> {
     use windows::Win32::Foundation::{E_FAIL, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 
@@ -303,20 +304,38 @@ pub(crate) fn wait_for_fence(
     }
     // SAFETY: a live fence and its serialized event.
     unsafe { fence.SetEventOnCompletion(target, event)? };
-    while completed_fence(device, fence)? < target {
-        let began = frame_log::timing_start();
-        // SAFETY: the caller keeps the event live for the wait.
-        let waited = match unsafe { WaitForSingleObject(event, 250) } {
-            WAIT_OBJECT_0 | WAIT_TIMEOUT => Ok(()),
-            WAIT_FAILED => Err(windows::core::Error::from_thread()),
-            _ => Err(E_FAIL.into()),
-        };
-        if let Some(began) = began {
-            FENCE_WAIT_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let mut elapsed_us = 0;
+    let mut reported = false;
+    let result = (|| -> windows::core::Result<()> {
+        loop {
+            let completed = completed_fence(device, fence)?;
+            if completed >= target {
+                return Ok(());
+            }
+            let began = frame_log::timing_start();
+            // SAFETY: the caller keeps the event live for the wait.
+            let status = unsafe { WaitForSingleObject(event, 250) };
+            let waited = match status {
+                WAIT_OBJECT_0 | WAIT_TIMEOUT => Ok(()),
+                WAIT_FAILED => Err(windows::core::Error::from_thread()),
+                _ => Err(E_FAIL.into()),
+            };
+            if let Some(began) = began {
+                let waited_us = began.elapsed().as_micros() as u64;
+                FENCE_WAIT_US.fetch_add(waited_us, Ordering::Relaxed);
+                elapsed_us += waited_us;
+                if !reported && (status == WAIT_TIMEOUT || elapsed_us >= 250_000) {
+                    reported = true;
+                    tracing::warn!(operation, frame = crate::frame::current(), target, completed_before_poll = completed, elapsed_us, "long D3D12 fence wait");
+                }
+            }
+            waited?;
         }
-        waited?;
+    })();
+    if reported {
+        tracing::warn!(operation, frame = crate::frame::current(), target, elapsed_us, success = result.is_ok(), "long D3D12 fence wait ended");
     }
-    Ok(())
+    result
 }
 
 impl Aside {
@@ -324,7 +343,7 @@ impl Aside {
         if completed_fence(device, &self.fence)? < self.value {
             // SAFETY: the queue and fence belong to this serialized mapping queue.
             unsafe { self.queue.Signal(&self.fence, self.value)? };
-            wait_for_fence(device, &self.fence, self.value, self.event)?;
+            wait_for_fence(device, &self.fence, self.value, self.event, "mapping queue")?;
         }
         self.pending = false;
         Ok(())
@@ -5182,7 +5201,7 @@ fn relay_worker() {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
-                if let Err(e) = wait_for_fence(&host.device, &host.fence, target, event) {
+                if let Err(e) = wait_for_fence(&host.device, &host.fence, target, event, "relay landing") {
                     fail_with_code(format_args!("relay could not wait for GPU fence {target} ({e})"), e.code());
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -6735,7 +6754,7 @@ impl Host {
                     meanwhile();
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    wait_for_fence(&self.device, &fence, sent, event)?;
+                    wait_for_fence(&self.device, &fence, sent, event, "relay copy-queue readback")?;
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -6749,7 +6768,7 @@ impl Host {
                 meanwhile();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                wait_for_fence(&self.device, &fence, sent, event)?;
+                wait_for_fence(&self.device, &fence, sent, event, "relay direct-queue readback")?;
                 Ok(after)
             })()
         };
@@ -7055,7 +7074,7 @@ impl Host {
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
                     let was_working = working(false);
-                    let waited = wait_for_fence(&self.device, &self.fence, *submitted, self.event);
+                    let waited = wait_for_fence(&self.device, &self.fence, *submitted, self.event, "shader-write readback");
                     stood(waiting);
                     working(was_working);
                     waited
@@ -7433,7 +7452,7 @@ impl Host {
                     working(false);
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(*submitted));
-                    let waited = wait_for_fence(&self.device, &self.fence, *submitted, self.event);
+                    let waited = wait_for_fence(&self.device, &self.fence, *submitted, self.event, "settling in-flight submissions");
                     stood(waiting);
                     working(true);
                     waited
@@ -8034,7 +8053,7 @@ impl Host {
                 working(false);
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(*submitted));
-                let waited = signalled.and_then(|()| wait_for_fence(&self.device, &self.fence, *submitted, self.event));
+                let waited = signalled.and_then(|()| wait_for_fence(&self.device, &self.fence, *submitted, self.event, "synchronous submission"));
                 stood(started);
                 working(true);
                 if let Err(e) = waited {
