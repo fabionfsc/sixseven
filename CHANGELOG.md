@@ -2,6 +2,12 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.18
+
+- Retry bindless texture uploads and descriptor creation after temporary memory pressure (`efe9da`, `f536fb`).
+- Check aliased bake texture preparation before publishing descriptors (`fe3dca`).
+- Skip repeated uploads for unsupported texture layouts until the slot changes (`57e85c`).
+
 ## v0.1.0-preview.17
 
 - Keep texture uploads, barriers and tile preparation tied to the backing selected for each operation, and track upload coverage by host copy and mip (`cedc26`, `abf831`, `cf1505`).
