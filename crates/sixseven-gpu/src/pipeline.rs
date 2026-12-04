@@ -148,7 +148,21 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
+                let started = crate::host::frame_csv_timing_start();
                 let done = translate(&self.container);
+                if let Some(started) = started {
+                    let elapsed_us = started.elapsed().as_micros() as u64;
+                    if elapsed_us >= 250_000 {
+                        tracing::warn!(
+                            frame = crate::frame::current(),
+                            stage = self.stage,
+                            hash = %self.hash,
+                            elapsed_us,
+                            success = done.is_ok(),
+                            "long shader preparation"
+                        );
+                    }
+                }
                 // `SIXSEVEN_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("SIXSEVEN_SHADER_SAVE") {

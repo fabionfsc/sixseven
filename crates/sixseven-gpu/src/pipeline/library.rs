@@ -590,6 +590,36 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     hash.finalize().to_hex()[..32].to_owned()
 }
 
+fn timed_pipeline_call<T, Guard>(
+    operation: &'static str,
+    name: &str,
+    acquire: impl FnOnce() -> Guard,
+    invoke: impl FnOnce() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    let started = crate::host::frame_csv_timing_start();
+    let guard = acquire();
+    let lock_us = started.map_or(0, |at| at.elapsed().as_micros() as u64);
+    let calling = started.map(|_| std::time::Instant::now());
+    let result = invoke();
+    let call_us = calling.map(|at| at.elapsed().as_micros() as u64);
+    drop(guard);
+    if let Some(call_us) = call_us
+        && lock_us.saturating_add(call_us) >= 250_000
+    {
+        LABEL.with(|label| tracing::warn!(
+            operation,
+            frame = crate::frame::current(),
+            pipeline = name,
+            shaders = %label.borrow(),
+            lock_us,
+            call_us,
+            success = result.is_ok(),
+            "long D3D12 pipeline operation"
+        ));
+    }
+    result
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
@@ -598,16 +628,25 @@ pub(crate) fn pipeline(
     create: impl Fn() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
+    let create_timed = || timed_pipeline_call("create", name, || (), &create);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return crate::host::allocate_with_reclaim("create pipeline", None, create);
+        return crate::host::allocate_with_reclaim("create pipeline", None, create_timed);
     };
     let began = std::time::Instant::now();
     let loaded = crate::host::allocate_with_reclaim("load pipeline from library", None, || {
-        let _all = one_call();
-        let _one = same_name(name);
-        let _call = call("load", name);
-        load(&library.library, PCWSTR(wide.as_ptr()))
+        timed_pipeline_call(
+            "load",
+            name,
+            || {
+                let all = one_call();
+                (same_name(name), all)
+            },
+            || {
+                let _call = call("load", name);
+                load(&library.library, PCWSTR(wide.as_ptr()))
+            },
+        )
     });
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -626,7 +665,7 @@ pub(crate) fn pipeline(
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        crate::host::allocate_with_reclaim("create pipeline", None, create)?
+        crate::host::allocate_with_reclaim("create pipeline", None, create_timed)?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
@@ -636,14 +675,24 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
-    }
+    let _ = timed_pipeline_call(
+        "store",
+        name,
+        || {
+            let all = one_call();
+            (library.saving.read().unwrap_or_else(|e| e.into_inner()), all)
+        },
+        || {
+            let _call = call("store", name);
+            // SAFETY: a live pipeline; a name already stored (a description that
+            // differs) is refused, which leaves the library as it was.
+            let stored = unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) };
+            if stored.is_ok() {
+                library.added.fetch_add(1, Ordering::Relaxed);
+            }
+            stored
+        },
+    );
     Ok(pso)
 }
 
@@ -1092,6 +1141,22 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+    }
+
+    #[test]
+    fn timed_pipeline_call_keeps_the_guard_through_a_failed_call() {
+        let mutex = Mutex::new(());
+        let failed = timed_pipeline_call(
+            "load",
+            "test pipeline",
+            || mutex.lock().unwrap(),
+            || {
+                assert!(matches!(mutex.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+                Err::<(), _>(windows::core::Error::empty())
+            },
+        );
+        assert!(failed.is_err());
+        assert!(mutex.try_lock().is_ok());
     }
 
     /// A pipeline with static samplers is made, not looked up in the library

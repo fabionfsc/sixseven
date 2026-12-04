@@ -373,15 +373,8 @@ fn wait(p: &Pending, frame: u64) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
-    let waited = started.elapsed().min(left);
-    if screen && waited > Duration::from_millis(500) {
-        tracing::info!(
-            ms = waited.as_millis() as u64,
-            made = p.made.get().is_some(),
-            shaders = ?p.shaders,
-            "a pass over the screen was waited for (SIXSEVEN_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
-        );
-    }
+    let elapsed = started.elapsed();
+    let waited = elapsed.min(left);
     {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
@@ -396,8 +389,33 @@ fn wait(p: &Pending, frame: u64) {
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         crate::copystat::C::PipelineWaitUs,
-        started.elapsed().as_micros() as u64,
+        elapsed.as_micros() as u64,
     );
+    if elapsed >= Duration::from_millis(250) && crate::host::frame_csv_timing_start().is_some() {
+        let state = match p.made.get() {
+            Some(Some(_)) => "ready",
+            Some(None) => "failed",
+            None if p.retry_delayed() => "retry delayed",
+            None => "pending",
+        };
+        tracing::warn!(
+            frame,
+            pipeline = p.key(),
+            shaders = ?p.shaders,
+            screen,
+            elapsed_us = elapsed.as_micros() as u64,
+            allowance_us = left.as_micros() as u64,
+            state,
+            "long pipeline wait"
+        );
+    } else if screen && waited > Duration::from_millis(500) {
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            made = p.made.get().is_some(),
+            shaders = ?p.shaders,
+            "a pass over the screen was waited for (SIXSEVEN_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
+        );
+    }
 }
 
 const NOT_QUEUED: u8 = 0;
