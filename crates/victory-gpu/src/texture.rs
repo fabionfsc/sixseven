@@ -943,9 +943,14 @@ pub(crate) enum UploadResult {
     Recorded((u64, u64)),
     Ready,
     Missing,
+    UnsupportedLayout,
 }
 
 impl UploadResult {
+    pub(crate) fn usable(self) -> bool {
+        matches!(self, Self::Recorded(_) | Self::Ready)
+    }
+
     pub(crate) fn span(self) -> Option<(u64, u64)> {
         match self {
             Self::Recorded(span) => Some(span),
@@ -960,7 +965,12 @@ pub(crate) enum StagingCache {
     ReuseOnly,
 }
 
-/// Reports recorded uploads, already usable contents, and missing uploads.
+enum StagingFailure {
+    Missing,
+    UnsupportedLayout,
+}
+
+/// Reports whether contents are usable, unavailable, or have an unsupported layout.
 pub(crate) fn upload_from(
     list: &HostList,
     resource: This,
@@ -983,8 +993,10 @@ pub(crate) fn upload_from(
         return UploadResult::Ready;
     }
     ahead::listed(&copy.ahead);
-    let Some(staging) = staging(resource, copy, first, cache, |_| true) else {
-        return UploadResult::Missing;
+    let staging = match staging(resource, copy, first, cache, |_| true) {
+        Ok(staging) => staging,
+        Err(StagingFailure::Missing) => return UploadResult::Missing,
+        Err(StagingFailure::UnsupportedLayout) => return UploadResult::UnsupportedLayout,
     };
     let recorded = UploadResult::Recorded(staging.title_span());
     let note = || list.note_texture_upload(resource as usize, copy.serial, staging.first);
@@ -2354,7 +2366,7 @@ fn staging(
     first: u32,
     cache: StagingCache,
     admit: impl FnOnce(u64) -> bool,
-) -> Option<Arc<Staging>> {
+) -> Result<Arc<Staging>, StagingFailure> {
     let texture = &copy.texture;
     let on_demand = copy.tiled.is_some();
     let start = crate::host::frame_csv_timing_start();
@@ -2370,22 +2382,22 @@ fn staging(
         && s.serial == copy.serial
     {
         locked.lookup = StagingLookup::Hit;
-        return admit(s.bytes).then(|| s.clone());
+        return admit(s.bytes).then(|| s.clone()).ok_or(StagingFailure::Missing);
     }
-    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    let (memory, desc) = crate::resource::texture_memory(resource).ok_or(StagingFailure::Missing)?;
     let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
     else {
         once!(
             ?desc,
             "texture contents without a console layout not uploaded"
         );
-        return None;
+        return Err(StagingFailure::UnsupportedLayout);
     };
     if layout.desc.swizzle.xor() {
         once!(?desc, "texture contents in an XOR mode not uploaded");
-        return None;
+        return Err(StagingFailure::UnsupportedLayout);
     }
-    let host = host()?;
+    let host = host().ok_or(StagingFailure::Missing)?;
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let level0 = copy.base;
@@ -2416,17 +2428,17 @@ fn staging(
     // D3D12 reports UINT64_MAX when it cannot describe the copy footprint.
     if total == u64::MAX || total == 0 {
         once!("texture upload skipped because D3D12 returned no valid copy footprint");
-        return None;
+        return Err(StagingFailure::Missing);
     }
     if !admit(total) {
-        return None;
+        return Err(StagingFailure::Missing);
     }
     let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
             let Some((buffer, data)) = allocate_staging(host, total) else {
                 crate::residency::note_staging_deferred();
-                return None;
+                return Err(StagingFailure::Missing);
             };
             crate::host::name(&buffer, || {
                 format!(
@@ -2474,7 +2486,7 @@ fn staging(
     // A one-off upload holds a new buffer in its list or copy-queue job.
     // Publishing it and later removing it would race with live recordings.
     if matches!(cache, StagingCache::ReuseOnly) {
-        return Some(s);
+        return Ok(s);
     }
     // An older recording can use its new staging buffer locally. Keep the
     // newer cached entry available to recordings that use the current copy.
@@ -2490,7 +2502,7 @@ fn staging(
     };
     drop(locked);
     drop(replaced);
-    Some(s)
+    Ok(s)
 }
 
 #[cfg(test)]

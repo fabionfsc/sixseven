@@ -6043,6 +6043,24 @@ float4 lit() : SV_Target { return 1.0; }
             UploadResult::Missing,
         );
         assert!(!crate::texture::upload_listed(&not_staged, &more, 0));
+        let xor_desc = ResourceDesc { layout: 0x119, ..self::texture(64, 64, 28, 1) };
+        assert!(texture_layout(&xor_desc).unwrap().planes[0].layout.desc.swizzle.xor());
+        assert!(footprint(&xor_desc).unwrap().size <= whole);
+        let mut xor = std::ptr::null();
+        assert_eq!(
+            create_at_address(
+                std::ptr::null(), at as u64, &xor_desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut xor,
+            ),
+            S_OK
+        );
+        let xor_copy = host_copy(xor).unwrap();
+        assert_eq!(
+            crate::texture::upload_from(&not_staged, xor, &xor_copy, 0, StagingCache::ReuseOnly),
+            UploadResult::UnsupportedLayout,
+        );
+        assert!(!crate::texture::upload_listed(&not_staged, &xor_copy, 0));
+        drop(xor_copy);
+        assert_eq!(resource_release(xor), 0);
         drop(not_staged);
         crate::texture::upload(&newer_list, texture, &more);
         assert_eq!(crate::texture::cached_staging_serial(texture), Some(more.serial));

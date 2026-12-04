@@ -1509,6 +1509,8 @@ pub(crate) enum Told {
     /// Up to date ([`HostHeap::texture_slot_done`]): due again from frame
     /// `.0` with `.1` bytes of its memory there, or not until written.
     Done(Option<(u64, u64)>),
+    /// Remove an unsupported record from the queue without counting an upload.
+    Unsupported,
     /// Uploaded whole, looked at again ([`HostHeap::texture_slot_recheck`]):
     /// from frame, memory (address, bytes), fingerprint, looks, upload frame.
     Recheck(u64, (u64, u64), u64, u8, u64),
@@ -2801,6 +2803,7 @@ impl HostHeap {
                         None => textures.done(index, write),
                     }
                 }
+                Told::Unsupported => textures.done(index, write),
                 Told::Recheck(due, at, print, looks, uploaded) => {
                     textures.note_served(index, write, frame);
                     textures.recheck(index, write, due, at, print, looks, uploaded);
@@ -2844,6 +2847,10 @@ impl HostHeap {
             Some((frame, mapped)) => textures.partly(index, write, frame, mapped),
             None => textures.done(index, write),
         }
+    }
+
+    pub(crate) fn texture_slot_unsupported(&self, index: u32, write: u64) {
+        self.queue(super::queue_site::TELL).done(index, write);
     }
 
     /// Title slot `index` was uploaded whole: see [`TextureQueue::recheck`].
@@ -7358,7 +7365,7 @@ mod tests {
         assert_eq!(handed, due(&b, u64::MAX));
         let w = |i: u32| handed.iter().find(|d| d.0 == i).unwrap().1;
         let what = [
-            (0, Told::Done(None)),
+            (0, Told::Unsupported),
             (1, Told::Done(Some((12, 4096)))),
             (2, Told::Recheck(14, (0x1000, 64), 7, 0, 10)),
             (3, Told::Later(10, 4)),
@@ -7369,7 +7376,7 @@ mod tests {
         let mut told: Vec<_> = what.iter().map(|&(i, t)| (i, if i == 5 { 0 } else { w(i) }, 10, t)).collect();
         a.texture_slots_told(&mut told);
         assert!(told.is_empty());
-        b.texture_slot_done(0, w(0), None);
+        b.texture_slot_unsupported(0, w(0));
         b.texture_slot_done(1, w(1), Some((12, 4096)));
         b.texture_slot_recheck(2, w(2), 14, (0x1000, 64), 7, 0, 10);
         b.texture_slot_later(3, w(3), 10, 4);

@@ -135,7 +135,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         reservation.is_some()
     });
     super::PICKING.set(None);
-    let staging = staging.filter(|s| {
+    let staging = staging.ok().filter(|s| {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     });
     let (Some(staging), Some(reservation)) = (staging, reservation) else {
@@ -485,7 +485,10 @@ mod tests {
             return;
         }
         assert!(!there(texture));
-        assert!(super::super::staging(texture, &copy, 0, super::super::StagingCache::Keep, |_| false).is_none());
+        assert!(matches!(
+            super::super::staging(texture, &copy, 0, super::super::StagingCache::Keep, |_| false),
+            Err(super::super::StagingFailure::Missing)
+        ));
         assert!(!super::super::is_staged(texture));
         let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
         assert_eq!(Some(job.title_span()), super::super::title_span(texture, 0));

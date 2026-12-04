@@ -353,7 +353,10 @@ impl BakeSync {
         if deferred {
             return Err("its staging buffer was deferred");
         }
-        if upload == crate::texture::UploadResult::Missing {
+        if upload == crate::texture::UploadResult::UnsupportedLayout {
+            return Err("its layout is unsupported for texture uploads");
+        }
+        if !upload.usable() {
             return Err(if uploads_refused {
                 "uploads are refused for a moment after the host ran out of memory"
             } else {
@@ -1113,6 +1116,7 @@ impl Tells<'_> {
         if !queue_batch() {
             rest(0, || match what {
                 Told::Done(again) => host.texture_slot_done(index, write, again),
+                Told::Unsupported => host.texture_slot_unsupported(index, write),
                 Told::Recheck(due, at, print, looks, uploaded) => {
                     host.texture_slot_recheck(index, write, due, at, print, looks, uploaded);
                 }
@@ -2707,7 +2711,7 @@ impl State {
                             let upload = readable_with_cache(list, sampled.kind, &view, crate::texture::StagingCache::ReuseOnly);
                             let failed = crate::residency::take_staging_deferred()
                                 || crate::residency::upload_refused()
-                                || upload == crate::texture::UploadResult::Missing;
+                                || !upload.usable();
                             if failed {
                                 host.restore_pending_list_flip(item);
                                 continue;
@@ -3743,6 +3747,13 @@ impl State {
             // some materials.
             if ahead.is_none() {
                 let deferred = crate::residency::take_staging_deferred();
+                if upload == UploadResult::UnsupportedLayout {
+                    // Budget recovery cannot make this record uploadable.
+                    // Its next write or remap can put it back on the queue.
+                    outcome(slot_outcome::NOTHING);
+                    tells.tell(index, write, Told::Unsupported);
+                    continue;
+                }
                 if crate::residency::upload_refused() {
                     served = false;
                     break;
@@ -6355,6 +6366,7 @@ mod tests {
         let slot = (7, 32, 5);
         assert!(sync.finish_source(Some(slot), UploadResult::Missing, false, false).is_err());
         assert!(sync.finish_source(Some(slot), UploadResult::Missing, false, true).is_err());
+        assert!(sync.finish_source(Some(slot), UploadResult::UnsupportedLayout, false, false).is_err());
         assert!(sync.finish_source(Some(slot), UploadResult::Ready, true, false).is_err());
         assert!(sync.publish.is_empty());
         // An existing descriptor can be refreshed without publishing it again.
