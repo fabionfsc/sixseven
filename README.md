@@ -59,6 +59,10 @@ With Performance CSV enabled, the session log names the operation behind long D3
 
 The same capture reports shader preparation, pipeline waits and D3D12 pipeline operations that take at least 250 ms. Pipeline library loads and stores report lock wait and call time separately.
 
+The host pipeline library is stored under the translator fingerprint. The first run with a new fingerprint builds a fresh driver library while retaining the title pipeline history.
+
+`SIXSEVEN_ALIAS_DIRECT=1` enables experimental direct copies for matching 2D textures reinterpreted between R32 integer and R9G9B9E5 formats.
+
 The session log also records descriptor sync waits and worker passes that finish after at least 250 ms. Round numbers show which work the submitter was waiting for and whether the worker was running ahead of submissions.
 
 The frame CSV also tracks initial D3D12 out-of-memory errors handled by the allocation-reclaim helper and records whether the operation skipped, recovered on, or failed its retry.

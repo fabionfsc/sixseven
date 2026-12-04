@@ -4805,6 +4805,11 @@ mod tests {
                     &buffer_location(&upload, src_rows), None);
             }
             assert!(copy_alias(&list, destination));
+            assert_eq!(
+                crate::texture::alias_has_copy_buffer(destination),
+                format != 42 || !crate::switch::on("SIXSEVEN_ALIAS_DIRECT"),
+                "format {format} must use the expected copy path"
+            );
             crate::list::ensure_state_copy(&list, &to, COPY_SOURCE);
             // SAFETY: the buffers and textures remain alive through execution.
             unsafe {

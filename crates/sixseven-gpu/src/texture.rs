@@ -381,8 +381,8 @@ pub(crate) fn test_alias_buffer_reclaim(host: &crate::host::Host) {
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::copy_alias`), up to date
 /// with what the host wrote to `source`: the texels of every level and
-/// layer are copied as they are, through a buffer (the host copies between
-/// two formats of one texel width in no other way). Recorded the first time
+/// layer are copied as they are, through a buffer or with a documented
+/// whole-resource reinterpret copy. Recorded the first time
 /// the list reads the view
 /// and again whenever the list used `source` in another way since (wrote
 /// it, or read it itself). Leaves `placed` in the copy destination state,
@@ -401,6 +401,34 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let to = &write.0;
+    static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *DIRECT.get_or_init(|| crate::switch::on("SIXSEVEN_ALIAS_DIRECT"))
+        && from.base == 0 && to.base == 0 && from.texture != to.texture
+        // SAFETY: both textures are held by their resolved copies.
+        && unsafe { direct_alias_compatible(from.texture.GetDesc(), to.texture.GetDesc()) }
+    {
+        let changed = list.note_alias_copy(placed as usize, from.serial, to.serial);
+        let before = list.transition_copy(&from, COPY_SOURCE).map(|(texture, before)| {
+            let state = crate::host::legal_state(texture, COPY_SOURCE);
+            let barrier = crate::host::transition(texture, D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATES(state as i32));
+            // SAFETY: an open list holding the source.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+            before
+        });
+        if changed || before.is_some() {
+            card_writes(list, placed, to, None);
+            crate::list::ensure_state_copy(list, to, COPY_DEST);
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
+            // SAFETY: the list holds both resources in copy states, and their
+            // shapes and formats permit a whole-resource reinterpret copy.
+            unsafe { list.list.CopyResource(&to.texture, &from.texture) };
+            if let Some(before) = before && before & TARGET_OR_UNORDERED != 0 {
+                crate::list::ensure_state_copy(list, &from, before);
+            }
+        }
+        return true;
+    }
     let copies = [from.serial, to.serial];
     let Some(host) = host() else { return false };
     let Some(through) = alias_buffer(placed as usize, copies, || {
@@ -555,6 +583,23 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         crate::list::ensure_state_copy(list, &from, before);
     }
     true
+}
+
+fn direct_alias_compatible(from: D3D12_RESOURCE_DESC, to: D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let integer = |format| matches!(format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_SINT);
+    let shared = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    ((integer(from.Format) && to.Format == shared) || (from.Format == shared && integer(to.Format)))
+        && from.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && from.Dimension == to.Dimension
+        && from.Width == to.Width && from.Height == to.Height
+        && from.MipLevels != 0 && from.MipLevels == to.MipLevels && from.DepthOrArraySize == to.DepthOrArraySize
+        && from.SampleDesc.Count == 1 && from.SampleDesc == to.SampleDesc
+        && from.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN && from.Layout == to.Layout
+}
+
+#[cfg(test)]
+pub(crate) fn alias_has_copy_buffer(placed: This) -> bool {
+    THROUGH.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|table| table.contains_key(&(placed as usize)))
 }
 
 /// Whether a texture refresh that finds the runtime remapping title memory

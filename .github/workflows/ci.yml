@@ -48,3 +48,8 @@ jobs:
         env:
           SIXSEVEN_D3D12_WARP: '1'
         run: cargo test -p sixseven-gpu --lib --features diagnostics --locked alias_copy_preserves_gpu_bytes_after_source_replacement -- --nocapture
+      - name: D3D12 direct alias copy readback
+        env:
+          SIXSEVEN_D3D12_WARP: '1'
+          SIXSEVEN_ALIAS_DIRECT: '1'
+        run: cargo test -p sixseven-gpu --lib --features diagnostics --locked alias_copy_preserves_gpu_bytes_after_source_replacement -- --nocapture
