@@ -389,6 +389,9 @@ fn sync_early() -> Option<std::time::Duration> {
 #[cfg(windows)]
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
+#[cfg(windows)]
+const LONG_HEAP_SYNC_US: u64 = 250_000;
+
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
 #[cfg(windows)]
@@ -432,14 +435,30 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                         break;
                     }
                 }
+                let (requested, completed) = *r;
                 drop(r);
-                let _over = asked.then(|| {
+                let over = asked.then(|| {
                     last = std::time::Instant::now();
                     Over
                 });
-                let _round =
+                let round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
-                let _ = std::panic::catch_unwind(sync_heaps);
+                let began = crate::host::frame_csv_timing_start();
+                let success = std::panic::catch_unwind(sync_heaps).is_ok();
+                let elapsed_us = began.map(|at| at.elapsed().as_micros() as u64);
+                drop(round);
+                drop(over);
+                if let Some(elapsed_us) = elapsed_us.filter(|&us| us >= LONG_HEAP_SYNC_US) {
+                    tracing::warn!(
+                        frame = crate::frame::current(),
+                        for_submission = asked,
+                        requested_at_start = requested,
+                        completed_at_start = completed,
+                        elapsed_us,
+                        success,
+                        "long descriptor sync worker pass"
+                    );
+                }
             }
         });
         THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
@@ -537,11 +556,24 @@ impl Drop for SyncedHeaps {
         };
         let began = std::time::Instant::now();
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        let completed_at_entry = rounds.1;
         while rounds.1 < mine {
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
         }
+        let completed_at_exit = rounds.1;
         drop(rounds);
-        SYNCED[6].fetch_add(began.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        let elapsed_us = began.elapsed().as_micros() as u64;
+        SYNCED[6].fetch_add(elapsed_us, std::sync::atomic::Ordering::Relaxed);
+        if elapsed_us >= LONG_HEAP_SYNC_US && crate::host::frame_csv_timing_start().is_some() {
+            tracing::warn!(
+                frame = crate::frame::current(),
+                target_round = mine,
+                completed_at_entry,
+                completed_at_exit,
+                elapsed_us,
+                "long descriptor sync wait"
+            );
+        }
     }
 }
 

@@ -57,6 +57,8 @@ The frame CSV records elapsed time for completed memory sweeps and completed wai
 
 With Performance CSV enabled, the session log names the operation behind long D3D12 fence waits. It logs the first timeout or 250 ms of accumulated waiting, then the final duration when the wait returns.
 
+The session log also records descriptor sync waits and worker passes that finish after at least 250 ms. Round numbers show which work the submitter was waiting for and whether the worker was running ahead of submissions.
+
 The frame CSV also tracks initial D3D12 out-of-memory errors handled by the allocation-reclaim helper and records whether the operation skipped, recovered on, or failed its retry.
 Retries that proceeded because another thread completed reclaim are listed separately within the recovered and failed totals.
 
