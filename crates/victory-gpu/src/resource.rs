@@ -6,6 +6,8 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+#[cfg(windows)]
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -1434,7 +1436,56 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
 /// that asked for one may still be about to record its use
 /// ([`host_resource`]): when, and the copy.
 #[cfg(windows)]
-static REPLACED: std::sync::Mutex<Vec<(u64, Made)>> = std::sync::Mutex::new(Vec::new());
+static REPLACED: std::sync::Mutex<VecDeque<(u64, Made)>> = std::sync::Mutex::new(VecDeque::new());
+
+#[cfg(windows)]
+fn retire_replaced<T>(
+    pending: &std::sync::Mutex<VecDeque<(u64, T)>>,
+    now: u64,
+    mut retire: impl FnMut(T),
+) {
+    const BATCH: usize = 32;
+    loop {
+        let mut ready = std::array::from_fn::<_, BATCH, _>(|_| None);
+        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in &mut ready {
+            if pending.front().is_none_or(|&(at, _)| !crate::host::long_ago_at(now, at, 1000, 4)) {
+                break;
+            }
+            *slot = pending.pop_front().map(|(_, made)| made);
+        }
+        drop(pending);
+        let full = ready[BATCH - 1].is_some();
+        for made in ready.into_iter().flatten() {
+            retire(made);
+        }
+        if !full {
+            break;
+        }
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn replaced_textures_retire_in_order_only_after_time_and_frames() {
+    use std::sync::Mutex;
+
+    let at = |frame: u64, tenths| (frame << 32) | tenths;
+    let pending = Mutex::new((0..35).map(|id| (at(16, 90), id)).collect::<VecDeque<_>>());
+    pending.lock().unwrap().extend([(at(16, 91), 35), (at(17, 91), 36)]);
+    let mut retired = Vec::new();
+    let mut retire = |id| {
+        assert!(pending.try_lock().is_ok(), "retirement can enter the driver");
+        retired.push(id);
+    };
+    retire_replaced(&pending, at(20, 100), &mut retire);
+    assert_eq!(pending.lock().unwrap().iter().map(|&(_, id)| id).collect::<Vec<_>>(), [35, 36]);
+    retire_replaced(&pending, at(20, 101), &mut retire);
+    assert_eq!(pending.lock().unwrap().front().map(|&(_, id)| id), Some(36));
+    retire_replaced(&pending, at(21, 101), retire);
+    assert!(pending.lock().unwrap().is_empty());
+    assert!(retired.into_iter().eq(0..37));
+}
 
 /// Since the start: host copies made with a first level other than the
 /// title's, and their bytes; host copies replaced by one with more levels;
@@ -1476,7 +1527,8 @@ pub(crate) fn want_level(this: This, first: u32) {
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
         IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).remove(this as usize);
-        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        // Stamp under the queue lock so both age counters follow insertion order.
+        REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push_back((crate::host::moment(), old));
     }
     drop(made);
     drop(staging);
@@ -2490,17 +2542,7 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>, record: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     let began = std::time::Instant::now();
-    // Copies replaced by ones with more levels, as any let go.
-    {
-        let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
-        let (gone, keep): (Vec<_>, Vec<_>) =
-            replaced.drain(..).partition(|(at, _)| crate::host::long_ago(*at, 1000, IDLE_FRAMES));
-        *replaced = keep;
-        drop(replaced);
-        for (_, made) in gone {
-            crate::host::retire(made);
-        }
-    }
+    retire_replaced(&REPLACED, crate::host::moment(), crate::host::retire);
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
