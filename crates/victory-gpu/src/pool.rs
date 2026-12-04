@@ -102,19 +102,33 @@ fn trim_idle_blocks([local_limit, host_limit]: [usize; 2]) -> u64 {
 }
 
 fn reclaim_pool<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, limit: usize) -> u64 {
-    let mut detached = Vec::new();
-    let bytes = {
-        let Ok(mut pool) = pool.try_lock() else { return 0 };
-        pool.update_spares(tick, limit);
-        pool.trim_empty(|block| {
-            // Reclaim must still release memory if reserving this list fails.
-            if detached.try_reserve(1).is_ok() {
-                detached.push(block);
-            }
-        })
-    };
-    // Heap and upload buffer destruction can enter the driver.
-    drop(detached);
+    const BATCH: usize = 32;
+    let Ok(mut state) = pool.try_lock() else { return 0 };
+    state.update_spares(tick, limit);
+    let mut remaining = state.blocks.len();
+    let mut bytes = 0;
+    loop {
+        if remaining == 0 {
+            break;
+        }
+        let mut detached = std::array::from_fn::<_, BATCH, _>(|_| None);
+        let mut count = 0;
+        let batch = remaining.min(BATCH);
+        bytes += state.trim_empty(batch, |block| {
+            detached[count] = Some(block);
+            count += 1;
+        });
+        drop(state);
+        // Heap and upload buffer destruction can enter the driver. Keep the
+        // detach storage on the stack so OOM cannot force a drop under lock.
+        drop(detached);
+        remaining -= count;
+        if count < batch || remaining == 0 {
+            break;
+        }
+        let Ok(next) = pool.try_lock() else { break };
+        state = next;
+    }
     bytes
 }
 
@@ -406,7 +420,7 @@ impl<B: Clone> Pool<B> {
         // An empty block that satisfies this request is live once its range
         // is reserved. Trim the remaining spares before considering growth.
         if trim {
-            self.trim_empty(drop);
+            self.trim_empty(usize::MAX, drop);
         }
         // A failed block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
@@ -483,7 +497,7 @@ impl<B: Clone> Pool<B> {
     #[cfg(test)]
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> u64 {
         let trim = self.update_spares(now, limit);
-        if sweep || trim { self.trim_empty(drop) } else { 0 }
+        if sweep || trim { self.trim_empty(usize::MAX, drop) } else { 0 }
     }
 
     /// Brings expired pieces back into the free ranges and updates the spare limit.
@@ -506,7 +520,7 @@ impl<B: Clone> Pool<B> {
         any || most < previous
     }
 
-    fn trim_empty(&mut self, mut release: impl FnMut(Block<B>)) -> u64 {
+    fn trim_empty(&mut self, max_blocks: usize, mut release: impl FnMut(Block<B>)) -> u64 {
         let block_size = self.size();
         let mut released = 0;
         let mut spare = 0;
@@ -514,12 +528,15 @@ impl<B: Clone> Pool<B> {
             if block.as_ref().is_some_and(|b| b.free.whole(block_size)) {
                 spare += 1;
                 if spare > self.spare {
+                    if released == max_blocks {
+                        break;
+                    }
                     release(block.take().expect("empty block has backing"));
-                    released += block_size;
+                    released += 1;
                 }
             }
         }
-        released
+        released as u64 * block_size
     }
 
     /// Free ranges exclude both live pieces and pieces still resting.
@@ -1474,7 +1491,7 @@ mod tests {
             fn drop(&mut self) {
                 let Some(owner) = self.owner.upgrade() else { return };
                 let pool = owner.try_lock().expect("the backing may enter the driver on release");
-                assert_eq!(pool.blocks(), 1);
+                assert!(pool.blocks[0].is_some(), "the live block must stay backed");
                 self.released.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1483,13 +1500,16 @@ mod tests {
         let released = Arc::new(AtomicUsize::new(0));
         {
             let mut state = pool.lock().unwrap();
-            for _ in 0..3 {
+            for _ in 0..70 {
                 state.add(Arc::new(Backing { owner: Arc::downgrade(&pool), released: released.clone() }), 0);
             }
             state.blocks[0].as_mut().unwrap().free.take(1, 1).unwrap();
         }
-        assert_eq!(reclaim_pool(&pool, 0, 0), 2 * BLOCK);
-        assert_eq!(released.load(Ordering::Relaxed), 2);
+        assert_eq!(reclaim_pool(&pool, 0, 1), 68 * BLOCK);
+        assert_eq!(released.load(Ordering::Relaxed), 68);
+        let state = pool.lock().unwrap();
+        assert!(state.blocks[1].is_some(), "the first empty block is the spare");
+        assert_eq!(state.blocks(), 2);
     }
 
     #[test]
