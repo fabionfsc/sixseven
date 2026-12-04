@@ -1071,7 +1071,7 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        let root = crate::host::allocate_with_reclaim("create pipeline root signature", || {
+        let root = crate::host::allocate_with_reclaim("create pipeline root signature", None, || {
             device.CreateRootSignature(0, bytes)
         })?;
         Ok((root, bytes.to_vec()))

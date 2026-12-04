@@ -20,7 +20,7 @@ impl Host {
 
     /// A device-local copy buffer with one reclaim attempt on allocation OOM.
     pub(crate) fn alias_copy_buffer(&self, size: u64) -> Option<ID3D12Resource> {
-        let made = allocate_with_reclaim("alias copy buffer", || {
+        let made = allocate_with_reclaim("alias copy buffer", Some(("default", size.max(1))), || {
             self.device_buffer(size, D3D12_RESOURCE_FLAG_NONE)
         });
         if let Err(e) = &made {

@@ -37,6 +37,8 @@ Use **Logs** in the launcher to open `%LOCALAPPDATA%\sixseven\logs`. Enable **Pe
 
 `allocation_reclaim_us` measures time spent reclaiming resources after D3D12 allocation failures. It is separate from periodic sweeps and fence waits. Work on concurrent callers can overlap, so the sum is not a direct measure of frame delay.
 
+The full log records the requested buffer width and D3D12 heap type when available. The requested width excludes driver overhead, and reclaim totals can include multiple pools.
+
 The memory CSV records CPU snapshot capacity attached to live buffer copies separately from idle snapshot capacity. Attached capacity includes snapshots retained between submissions. Both values are sampled.
 
 The memory CSV also samples local texture heap backing, quarantined bytes, total free space and the largest contiguous free range. The report pairs the largest range with the same sample as peak free space. A busy pool can leave these fields blank.

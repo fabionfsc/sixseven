@@ -3407,7 +3407,7 @@ fn trim_list_uploads(limit: u64) -> u64 {
     bytes
 }
 
-fn reclaim_for_allocation(operation: &str) -> bool {
+fn reclaim_for_allocation(operation: &str, buffer: Option<(&str, u64)>) -> bool {
     let began = frame_log::timing_start();
     let bytes = trim_spare_chunks(0) + trim_list_uploads(0);
     let preludes = trim_preludes(0);
@@ -3417,27 +3417,31 @@ fn reclaim_for_allocation(operation: &str) -> bool {
     let alias_bytes = crate::texture::trim_idle_alias_buffers(crate::residency::HOST_CACHE_PRESSURE_IDLE_MS);
     let idle_copies_bytes = crate::shadow::reclaim_idle_copies();
     let idle_heap_bytes = crate::pool::reclaim_idle_blocks();
-    if let Some(began) = began {
-        ALLOCATION_RECLAIM_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let elapsed_us = began.map(|began| began.elapsed().as_micros() as u64);
+    if let Some(elapsed_us) = elapsed_us {
+        ALLOCATION_RECLAIM_US.fetch_add(elapsed_us, Ordering::Relaxed);
     }
     OOM_IDLE_POOL_BYTES.fetch_add(bytes + staging_bytes + alias_bytes + idle_heap_bytes, Ordering::Relaxed);
     OOM_COPY_POOL_BYTES.fetch_add(idle_copies_bytes, Ordering::Relaxed);
-    if bytes == 0 && staging_bytes == 0 && alias_bytes == 0 && idle_copies_bytes == 0 && idle_heap_bytes == 0 && preludes == 0 && idle_lists == 0 {
-        return false;
+    let released = bytes != 0 || staging_bytes != 0 || alias_bytes != 0 || idle_copies_bytes != 0 || idle_heap_bytes != 0 || preludes != 0 || idle_lists != 0;
+    if released || elapsed_us.is_some() {
+        let heap = buffer.map(|(heap, _)| heap);
+        let requested_bytes = buffer.map(|(_, size)| size);
+        tracing::info!(operation, heap, requested_bytes, elapsed_us, released, bytes, staging_bytes, alias_bytes, idle_copies_bytes, idle_heap_bytes, preludes, idle_lists, "D3D12 allocation reclaim");
     }
-    tracing::info!(operation, bytes, staging_bytes, alias_bytes, idle_copies_bytes, idle_heap_bytes, preludes, idle_lists, "released idle resources before retrying a D3D12 allocation");
-    true
+    released
 }
 
 pub(crate) fn allocate_with_reclaim<T>(
     operation: &str,
+    buffer: Option<(&str, u64)>,
     make: impl Fn() -> windows::core::Result<T>,
 ) -> windows::core::Result<T> {
     static RECLAIM_GENERATION: AtomicU64 = AtomicU64::new(0);
     let (result, outcome) = retry_allocation(
         &RECLAIM_GENERATION,
         make,
-        || reclaim_for_allocation(operation),
+        || reclaim_for_allocation(operation, buffer),
         crate::residency::allocation_oom,
     );
     if let Some(index) = outcome {
@@ -5767,6 +5771,7 @@ impl Host {
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = allocate_with_reclaim(
             "prelude command list",
+            None,
             || unsafe {
                 let allocator: ID3D12CommandAllocator =
                     self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
@@ -5795,6 +5800,7 @@ impl Host {
         unsafe {
             let (allocator, list): Prelude = allocate_with_reclaim(
                 "host command list",
+                None,
                 || {
                     let allocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                     let list = self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
@@ -11471,7 +11477,7 @@ impl Host {
             }
             buffer.ok_or_else(windows::core::Error::empty)
         };
-        let made = if reclaim { allocate_with_reclaim("list read-back buffer", make) } else { make() };
+        let made = if reclaim { allocate_with_reclaim("list read-back buffer", Some(("readback", desc.Width)), make) } else { make() };
         match made {
             Ok(buffer) => Some(buffer),
             Err(e) => {
@@ -11528,7 +11534,7 @@ impl Host {
                 Ok((buffer, data.cast()))
             }
         };
-        let made = if reclaim { allocate_with_reclaim("list upload buffer", make) } else { make() };
+        let made = if reclaim { allocate_with_reclaim("list upload buffer", Some(("upload", desc.Width)), make) } else { make() };
         match made {
             Ok((buffer, data)) => {
                 #[cfg(feature = "diagnostics")]
@@ -12919,7 +12925,7 @@ impl Host {
                 Ok((buffer, data.cast()))
             }
         };
-        let made = if reclaim { allocate_with_reclaim("shared buffer", make) } else { make() };
+        let made = if reclaim { allocate_with_reclaim("shared buffer", Some(("custom_l0", desc.Width)), make) } else { make() };
         match made {
             Ok((buffer, data)) => {
                 #[cfg(feature = "diagnostics")]

@@ -600,10 +600,10 @@ pub(crate) fn pipeline(
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return crate::host::allocate_with_reclaim("create pipeline", create);
+        return crate::host::allocate_with_reclaim("create pipeline", None, create);
     };
     let began = std::time::Instant::now();
-    let loaded = crate::host::allocate_with_reclaim("load pipeline from library", || {
+    let loaded = crate::host::allocate_with_reclaim("load pipeline from library", None, || {
         let _all = one_call();
         let _one = same_name(name);
         let _call = call("load", name);
@@ -626,7 +626,7 @@ pub(crate) fn pipeline(
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        crate::host::allocate_with_reclaim("create pipeline", create)?
+        crate::host::allocate_with_reclaim("create pipeline", None, create)?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
