@@ -2574,19 +2574,20 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>, record: bool) {
     let all = textures();
     // Select against one instant. Recheck age under each texture's lock.
     let now = crate::host::moment();
-    // With a limit, the longest idle first.
-    let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
-        for &at in all.iter() {
+    let budgeted = most != u64::MAX;
+    // A zero byte target needs no candidate scan.
+    let by_age = if budgeted && most != 0 {
+        let candidates = all.iter().filter_map(|&at| {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago_at(now, used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
-            }
-        }
-        by_age.sort_unstable();
-    }
+            (used != 0 && fills(&r.desc) && crate::host::long_ago_at(now, used, idle_ms, IDLE_FRAMES))
+                .then_some((used & 0xffff_ffff, at))
+        });
+        order_texture_candidates(candidates, |entries| entries.try_reserve(1).is_ok())
+    } else {
+        Some(Vec::new())
+    };
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
@@ -2594,16 +2595,17 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>, record: bool) {
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
-    let part = if most != u64::MAX {
+    let part = if budgeted && by_age.is_some() {
         0
-    } else if whole || idle_ms < 60_000 {
+    } else if budgeted || whole || idle_ms < 60_000 {
         usize::MAX
     } else {
         PART
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+    let sorted = by_age.as_deref().unwrap_or_default();
+    for at in all.range(from..).take(part).copied().chain(sorted.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
         }
@@ -2622,7 +2624,7 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>, record: bool) {
         let (gone, staging) = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                texture_matches_sweep_target(most != u64::MAX, memory_is_uma, host.in_pc)
+                texture_matches_sweep_target(budgeted, memory_is_uma, host.in_pc)
                     && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
@@ -2660,15 +2662,19 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>, record: bool) {
     }
     let (shared_visited, shared_target, shared_retired) =
         trim_shared_textures(&all, memory, shared_memory, memory_is_uma);
+    drop(all);
+    if by_age.is_none() {
+        tracing::warn!(target_bytes = most, visited = looked, retired_bytes = bytes, "texture sweep ran without sorting after candidate allocation failed");
+    }
     if record {
-        // The age-only pass has no byte target. Exclude it from the
-        // candidate-to-visit ratio for budgeted local sweeps.
-        let (local_visited, local_target, local_retired) = if most == u64::MAX {
-            (0, 0, 0)
+        // Exclude unsorted passes from the candidate-to-visit ratio.
+        let (local_candidates, local_visited) = if budgeted && by_age.is_some() {
+            (sorted.len() as u64, looked as u64)
         } else {
-            (looked as u64, most, bytes)
+            (0, 0)
         };
-        for (total, delta) in TEXTURE_SWEEP_ACTIVITY.iter().zip([by_age.len() as u64, local_visited, shared_visited]) {
+        let (local_target, local_retired) = if budgeted { (most, bytes) } else { (0, 0) };
+        for (total, delta) in TEXTURE_SWEEP_ACTIVITY.iter().zip([local_candidates, local_visited, shared_visited]) {
             total.fetch_add(delta, Relaxed);
         }
         for (total, delta) in TEXTURE_SWEEP_BYTES.iter().zip([local_target, local_retired, shared_target, shared_retired]) {
@@ -2688,6 +2694,39 @@ pub(crate) fn let_go_idle(shared_memory: Option<[u64; 2]>, record: bool) {
             )
         });
     }
+}
+
+/// Keep the oldest-first order when the candidate index fits in memory.
+/// A failed reservation leaves the caller free to scan the registry directly.
+#[cfg(windows)]
+fn order_texture_candidates(
+    candidates: impl Iterator<Item = (u64, usize)>,
+    mut reserve: impl FnMut(&mut Vec<(u64, usize)>) -> bool,
+) -> Option<Vec<(u64, usize)>> {
+    let mut sorted = Vec::new();
+    for candidate in candidates {
+        if sorted.len() == sorted.capacity() && !reserve(&mut sorted) {
+            return None;
+        }
+        sorted.push(candidate);
+    }
+    sorted.sort_unstable();
+    Some(sorted)
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn budgeted_texture_candidate_sort_reports_reservation_failure() {
+    let candidates = [(12, 5), (10, 9), (10, 1)];
+    let ordered = order_texture_candidates(candidates.into_iter(), |items| items.try_reserve(1).is_ok());
+    assert_eq!(ordered.unwrap(), [(10, 1), (10, 9), (12, 5)]);
+    let mut attempts = 0;
+    let failed = order_texture_candidates(candidates.into_iter(), |items| {
+        attempts += 1;
+        attempts == 1 && items.try_reserve_exact(1).is_ok()
+    });
+    assert_eq!(attempts, 2);
+    assert!(failed.is_none());
 }
 
 /// An explicit L0 copy spends the non-local budget on a discrete adapter.
