@@ -1763,6 +1763,11 @@ fn hosted(this: This, use_kind: HostUse) -> Option<Made> {
             defer_speculative_texture();
             return None;
         }
+        #[cfg(test)]
+        if speculative_texture_active() && DEFER_NEXT_SPECULATIVE_TEXTURE.replace(false) {
+            defer_speculative_texture();
+            return None;
+        }
         let clear = r
             .host
             .clear
@@ -3118,6 +3123,8 @@ thread_local! {
     static IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // None outside speculative descriptor work, Some(true) after a budget refusal.
     static SPECULATIVE_TEXTURE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    static DEFER_NEXT_SPECULATIVE_TEXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The last host texture this thread made went into the PC's memory
     /// (set by [`host_texture_as`], taken by [`hosted`]).
     static MADE_IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -5972,6 +5979,23 @@ float4 lit() : SV_Target { return 1.0; }
         );
         resource(texture).host.placed.store(true, std::sync::atomic::Ordering::Relaxed);
         want_level(texture, 2);
+        // Simulate one allocation deferral without changing global budgets.
+        // Reuse the same record to exercise the mirror's fast path on retry.
+        let heap = crate::descriptor::host::HostHeap::new(false, 4).unwrap();
+        let mut words = [0u32; 4];
+        let handle = words.as_mut_ptr() as u64;
+        crate::descriptor::create_srv(std::ptr::null(), texture, std::ptr::null(), handle);
+        {
+            let _speculative = SpeculativeTexture::new();
+            DEFER_NEXT_SPECULATIVE_TEXTURE.set(true);
+            assert!(heap.mirror(0, handle, true).is_some());
+            assert!(speculative_texture_deferred());
+            assert!(heap.shows_none(0));
+            assert!(resource(texture).host.made.lock().unwrap().is_none());
+        }
+        assert!(heap.mirror(0, handle, true).is_some());
+        assert!(heap.texture_slot_made_from(0, handle));
+        drop(heap);
         let copy = host_copy(texture).unwrap();
         // SAFETY: a live texture.
         let d = unsafe { copy.texture.GetDesc() };
