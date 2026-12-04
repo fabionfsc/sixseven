@@ -2,6 +2,11 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.26
+
+- Scope the host pipeline library to the shader translator fingerprint while retaining pipeline history for warm-up (`97fb4a`).
+- Add opt-in direct D3D12 alias copies for matching 2D textures with compatible reinterpretation formats (`a978d4`).
+
 ## v0.1.0-preview.25
 
 - Log long shader preparation, pipeline waits, and D3D12 pipeline operations separately when Performance CSV is enabled (`5a7428`).
