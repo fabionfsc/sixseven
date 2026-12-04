@@ -19,6 +19,8 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, Interface, PCWSTR, w};
 
+pub(crate) use fence::{completed_fence, wait_for_fence};
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -273,71 +275,6 @@ struct Aside {
 // thread at a time (the lock).
 unsafe impl Send for Aside {}
 
-fn checked_fence_value(
-    completed: u64,
-    device_status: impl FnOnce() -> windows::core::Result<()>,
-) -> windows::core::Result<u64> {
-    if completed == u64::MAX {
-        device_status()?;
-        return Err(DXGI_ERROR_DEVICE_REMOVED.into());
-    }
-    Ok(completed)
-}
-
-pub(crate) fn completed_fence(device: &ID3D12Device, fence: &ID3D12Fence) -> windows::core::Result<u64> {
-    // SAFETY: both queries only read live D3D12 objects.
-    unsafe { checked_fence_value(fence.GetCompletedValue(), || device.GetDeviceRemovedReason()) }
-}
-
-/// The caller owns the event or serializes access to it for this fence.
-pub(crate) fn wait_for_fence(
-    device: &ID3D12Device,
-    fence: &ID3D12Fence,
-    target: u64,
-    event: HANDLE,
-    operation: &'static str,
-) -> windows::core::Result<()> {
-    use windows::Win32::Foundation::{E_FAIL, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
-
-    if completed_fence(device, fence)? >= target {
-        return Ok(());
-    }
-    // SAFETY: a live fence and its serialized event.
-    unsafe { fence.SetEventOnCompletion(target, event)? };
-    let mut elapsed_us = 0;
-    let mut reported = false;
-    let result = (|| -> windows::core::Result<()> {
-        loop {
-            let completed = completed_fence(device, fence)?;
-            if completed >= target {
-                return Ok(());
-            }
-            let began = frame_log::timing_start();
-            // SAFETY: the caller keeps the event live for the wait.
-            let status = unsafe { WaitForSingleObject(event, 250) };
-            let waited = match status {
-                WAIT_OBJECT_0 | WAIT_TIMEOUT => Ok(()),
-                WAIT_FAILED => Err(windows::core::Error::from_thread()),
-                _ => Err(E_FAIL.into()),
-            };
-            if let Some(began) = began {
-                let waited_us = began.elapsed().as_micros() as u64;
-                FENCE_WAIT_US.fetch_add(waited_us, Ordering::Relaxed);
-                elapsed_us += waited_us;
-                if !reported && (status == WAIT_TIMEOUT || elapsed_us >= 250_000) {
-                    reported = true;
-                    tracing::warn!(operation, frame = crate::frame::current(), target, completed_before_poll = completed, elapsed_us, "long D3D12 fence wait");
-                }
-            }
-            waited?;
-        }
-    })();
-    if reported {
-        tracing::warn!(operation, frame = crate::frame::current(), target, elapsed_us, success = result.is_ok(), "long D3D12 fence wait ended");
-    }
-    result
-}
-
 impl Aside {
     fn finish(&mut self, device: &ID3D12Device) -> windows::core::Result<()> {
         if completed_fence(device, &self.fence)? < self.value {
@@ -348,14 +285,6 @@ impl Aside {
         self.pending = false;
         Ok(())
     }
-}
-
-#[cfg(test)]
-#[test]
-fn fence_value_does_not_treat_device_removal_as_completion() {
-    assert_eq!(checked_fence_value(5, || panic!("device is available")).unwrap(), 5);
-    assert_eq!(checked_fence_value(u64::MAX, || Ok(())).unwrap_err().code(), DXGI_ERROR_DEVICE_REMOVED);
-    assert_eq!(checked_fence_value(u64::MAX, || Err(DXGI_ERROR_DEVICE_HUNG.into())).unwrap_err().code(), DXGI_ERROR_DEVICE_HUNG);
 }
 
 /// New memory of the card is mapped into its address space when this
@@ -577,7 +506,6 @@ static SWEEP_IDLE_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::
 static OOM_IDLE_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SWEEP_COPY_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static OOM_COPY_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FENCE_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Once a second or after an allocation failure, before a submission starts:
 /// lets go of what nothing
@@ -1260,7 +1188,7 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
         sweep_us: SWEEP_US.load(Ordering::Relaxed),
         sweep_settle_us: SWEEP_SETTLE_US.load(Ordering::Relaxed),
         allocation_reclaim_us: ALLOCATION_RECLAIM_US.load(Ordering::Relaxed),
-        fence_wait_us: FENCE_WAIT_US.load(Ordering::Relaxed),
+        fence_wait_us: fence::FENCE_WAIT_US.load(Ordering::Relaxed),
         allocation_oom: ALLOCATION_OOM.each_ref().map(|count| count.load(Ordering::Relaxed)),
         sweep_idle_pool_bytes: SWEEP_IDLE_POOL_BYTES.load(Ordering::Relaxed),
         oom_idle_pool_bytes: OOM_IDLE_POOL_BYTES.load(Ordering::Relaxed),
@@ -5430,6 +5358,7 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 mod device_buffer;
+mod fence;
 mod frame_log;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
