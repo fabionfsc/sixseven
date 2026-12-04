@@ -259,6 +259,9 @@ struct Memory {
     min_dxgi_shared_budget: Option<u64>,
     peak_local: Option<u64>,
     peak_shared: Option<u64>,
+    private_change: MemoryChange,
+    local_change: MemoryChange,
+    shared_change: MemoryChange,
     peak_pools: [Option<u64>; 6],
     peak_tile_heap: Option<u64>,
     peak_mapped_tiles: Option<u64>,
@@ -267,6 +270,30 @@ struct Memory {
     peak_texture_backing: Option<u64>,
     peak_texture_resting: Option<u64>,
     peak_texture_free: Option<(u64, u64)>,
+}
+
+#[derive(Default)]
+struct MemoryChange {
+    first: Option<(f64, u64)>,
+    last: Option<(f64, u64)>,
+}
+
+impl MemoryChange {
+    fn sample(&mut self, time: f64, bytes: Option<u64>) {
+        let Some(bytes) = bytes else { return };
+        if self.first.is_none_or(|(first, _)| time < first) {
+            self.first = Some((time, bytes));
+        }
+        if self.last.is_none_or(|(last, _)| time >= last) {
+            self.last = Some((time, bytes));
+        }
+    }
+
+    fn delta(&self) -> Option<i128> {
+        let (start, first) = self.first?;
+        let (end, last) = self.last?;
+        (start < end).then_some(i128::from(last) - i128::from(first))
+    }
 }
 
 #[derive(Default)]
@@ -380,9 +407,13 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
             out.min_dxgi_local_budget = min(out.min_dxgi_local_budget, bytes(column)?);
         }
         out.min_effective_local_budget = min(out.min_effective_local_budget, effective_local_limit);
-        out.peak_private = max(out.peak_private, bytes(private)?);
+        let private = bytes(private)?;
+        out.peak_private = max(out.peak_private, private);
         out.peak_local = max(out.peak_local, local_used);
         out.peak_shared = max(out.peak_shared, shared_used);
+        out.private_change.sample(time, private);
+        out.local_change.sample(time, local_used);
+        out.shared_change.sample(time, shared_used);
         out.peak_tile_heap = max(out.peak_tile_heap, tile_heap.map(bytes).transpose()?.flatten());
         out.peak_mapped_tiles = max(out.peak_mapped_tiles, mapped_tiles.map(bytes).transpose()?.flatten());
         out.peak_cached_alias_buffers =
@@ -871,6 +902,13 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         mib(a, |m| m.peak_shared),
         mib(b, |m| m.peak_shared),
     );
+    let change = |memory: Option<&Memory>, select: fn(&Memory) -> &MemoryChange| {
+        memory.and_then(|m| select(m).delta())
+            .map_or_else(|| "—".into(), |bytes| format!("{:+.1}", bytes as f64 / MIB))
+    };
+    row("Private commit change (MiB)", change(a, |m| &m.private_change), change(b, |m| &m.private_change));
+    row("DXGI local change (MiB)", change(a, |m| &m.local_change), change(b, |m| &m.local_change));
+    row("DXGI shared change (MiB)", change(a, |m| &m.shared_change), change(b, |m| &m.shared_change));
     row(
         "Min. DXGI local budget (MiB)",
         mib(a, |m| m.min_dxgi_local_budget),
@@ -980,6 +1018,22 @@ fn row(name: &str, baseline: impl fmt::Display, candidate: impl fmt::Display) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_change_uses_timed_endpoints_for_each_counter() {
+        let csv = concat!(
+            "elapsed_ms,physical_available_bytes,commit_available_bytes,process_private_commit_bytes,dxgi_local_used_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,pressure,critical\n",
+            "0,,,200,300,400,,0,0\n",
+            "300,,,45,,0,,0,0\n",
+            "100,,,10,90,0,,0,0\n",
+            "200,,,,40,,,0,0\n",
+        );
+        let report = parse_memory(csv, 100.0, 300.0).unwrap();
+        assert_eq!(report.private_change.delta(), Some(35));
+        assert_eq!(report.local_change.delta(), Some(-50));
+        assert_eq!(report.shared_change.delta(), Some(0));
+        assert_eq!(parse_memory(csv, 100.0, 100.0).unwrap().private_change.delta(), None);
+    }
 
     #[test]
     fn alias_buffer_peak_uses_only_available_samples_in_the_window() {
