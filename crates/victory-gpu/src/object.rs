@@ -57,6 +57,17 @@ impl Object {
             refs: AtomicU32::new(0),
         }
     }
+
+    /// Takes a reference to an object reachable through a weak registry.
+    /// The caller must hold the registry lock to keep its storage alive.
+    #[cfg(windows)]
+    pub(crate) fn retain_live(&self) -> bool {
+        self.refs
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                if n == 0 { None } else { n.checked_add(1) }
+            })
+            .is_ok()
+    }
 }
 
 pub(crate) type This = *const Object;
@@ -132,10 +143,15 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_boxed_before_drop::<T>(this, || {})
+}
+
+pub(crate) fn release_boxed_before_drop<T>(this: This, before_drop: impl FnOnce()) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
+            before_drop();
             let address = this as usize;
             let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
             {
@@ -407,6 +423,20 @@ mod tests {
             S_OK
         );
         this
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_weak_lookup_cannot_retain_a_zero_reference_object() {
+        static TABLE: Table<0> = Table([]);
+        let object = Object::new(&TABLE);
+        assert!(!object.retain_live());
+        let ptr = std::ptr::from_ref(&object);
+        assert_eq!(add_ref(ptr), 1);
+        assert!(object.retain_live());
+        assert_eq!(release(ptr), 1);
+        assert_eq!(release(ptr), 0);
+        assert!(!object.retain_live());
     }
 
     #[test]

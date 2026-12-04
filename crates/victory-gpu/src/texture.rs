@@ -262,7 +262,7 @@ unsafe impl Sync for Through {}
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
 /// Brings `placed`, the texture of a view the title placed in the memory
-/// of `source` in another format (`crate::resource::alias_of`), up to date
+/// of `source` in another format (`crate::resource::copy_alias`), up to date
 /// with what the host wrote to `source`: the texels of every level and
 /// layer are copied as they are, through a buffer (the host copies between
 /// two formats of one texel width in no other way). Recorded the first time

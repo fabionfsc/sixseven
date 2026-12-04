@@ -29,7 +29,7 @@ pub(crate) fn host_texture(list: &HostList, resource: This, state: u32) -> Optio
 /// rules a compute shader's resource view has in the renderer.
 pub(crate) fn prepare_input(list: &HostList, resource: This) -> Option<()> {
     let copy = crate::resource::host_copy(resource)?;
-    let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
+    let aliased = crate::resource::copy_alias(list, resource);
     if !aliased && crate::texture::title_written(&copy.texture) {
         crate::texture::upload(list, resource, &copy);
     }

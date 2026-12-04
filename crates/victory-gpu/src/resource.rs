@@ -1503,7 +1503,7 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
-/// title places in that memory in another format shows ([`alias_of`]). A
+/// title places in that memory in another format shows ([`find_alias`]). A
 /// texture leaves the table before it is freed.
 #[cfg(windows)]
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
@@ -1530,7 +1530,7 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
 #[cfg(windows)]
-pub(crate) fn alias_of(this: This) -> Option<This> {
+fn find_alias<T>(this: This, found: impl FnOnce(This, &Resource) -> T) -> Option<T> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1591,13 +1591,38 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
             );
         }
     }
-    same.then_some(other)
+    same.then(|| found(other, o))
+}
+
+#[cfg(windows)]
+pub(crate) fn has_alias(this: This) -> bool {
+    find_alias(this, |_, _| ()).is_some()
+}
+
+#[cfg(windows)]
+struct AliasSource(This);
+
+#[cfg(windows)]
+impl Drop for AliasSource {
+    fn drop(&mut self) {
+        resource_release(self.0);
+    }
+}
+
+#[cfg(windows)]
+fn retain_alias(this: This) -> Option<AliasSource> {
+    find_alias(this, |other, source| source.object.retain_live().then(|| AliasSource(other))).flatten()
+}
+
+#[cfg(windows)]
+pub(crate) fn copy_alias(list: &crate::host::HostList, this: This) -> bool {
+    retain_alias(this).is_some_and(|source| crate::texture::alias(list, this, source.0))
 }
 
 /// Says (once per kind of pair, at most 64 lines) that the texture the
 /// title placed at `address` ([`texture_at`]), `this`, lies inside the
 /// memory of a texture the host renders to or writes without starting
-/// where that texture starts. [`alias_of`] finds only a view at the very
+/// where that texture starts. [`find_alias`] finds only a view at the very
 /// start; one placed further in (a level, a layer, a corner of an atlas) is
 /// filled from title memory, which the host's writes never reach: what
 /// lay there before (another texture's bytes) or zeros. Diagnostics for
@@ -1606,13 +1631,13 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
 fn placed_inside_target(address: u64, this: This) {
     let hit = {
         let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        targets.range(..address).next_back().map(|(&start, &other)| (start, other))
+        targets.range(..address).next_back().map(|(&start, &other)| (start, other, resource(other as This).desc))
     };
-    let Some((start, other)) = hit else {
+    let Some((start, other, target)) = hit else {
         return;
     };
-    let (r, o) = (resource(this), resource(other as This));
-    let Some(size) = footprint(&o.desc).map(|f| f.size) else {
+    let r = resource(this);
+    let Some(size) = footprint(&target).map(|f| f.size) else {
         return;
     };
     if address >= start.saturating_add(size) {
@@ -1625,10 +1650,10 @@ fn placed_inside_target(address: u64, this: This) {
         r.desc.height,
         r.desc.format,
         u32::from(r.desc.mip_levels),
-        o.desc.width as u32,
-        o.desc.height,
-        o.desc.format,
-        u32::from(o.desc.mip_levels),
+        target.width as u32,
+        target.height,
+        target.format,
+        u32::from(target.mip_levels),
     ];
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.len() < 64 && said.insert(pair) {
@@ -1637,7 +1662,7 @@ fn placed_inside_target(address: u64, this: This) {
             texture = ?other,
             offset = format_args!("{:#x}", address - start),
             target_bytes = size,
-            target_flags = format_args!("{:#x}", o.desc.flags),
+            target_flags = format_args!("{:#x}", target.flags),
             "a placed texture lies inside the memory of a texture the host writes, not at its start: it is filled from title memory, which the host's writes never reach (width, height, format, levels of each): {pair:?}"
         );
     }
@@ -1814,7 +1839,7 @@ fn hosted(this: This, use_kind: HostUse) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !has_alias(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -3777,7 +3802,7 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
-        if !fills(&desc) {
+        if !fills(&desc) && !out.is_null() && object::is(iid, &RESOURCE_IIDS) {
             TARGETS_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -3807,14 +3832,6 @@ impl Drop for Resource {
             all.remove(&address);
             // The sweep holds the texture table while restoring its queue snapshot.
             IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).remove(address);
-            drop(all);
-            if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-                let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
-                }
-            }
         }
         let made = self
             .host
@@ -4254,6 +4271,18 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
+    #[cfg(windows)]
+    return object::release_boxed_before_drop::<Resource>(this, || {
+        let r = resource(this);
+        if r.desc.dimension != BUFFER && !fills(&r.desc) {
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            let at = r.data() as u64;
+            if targets.get(&at) == Some(&(this as usize)) {
+                targets.remove(&at);
+            }
+        }
+    });
+    #[cfg(not(windows))]
     object::release_boxed::<Resource>(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
@@ -4588,6 +4617,36 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_alias_source_stays_alive_until_recording_releases_it() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let target = ResourceDesc { flags: 4, ..texture(64, 64, 42, 1) };
+        let alias = texture(64, 64, 67, 1);
+        let size = footprint(&target).unwrap().size.max(footprint(&alias).unwrap().size);
+        let memory = vec![0u8; size as usize];
+        let create = |desc: &ResourceDesc| {
+            let mut out = std::ptr::null();
+            assert_eq!(
+                create_at_address(
+                    std::ptr::null(), memory.as_ptr() as u64, desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let target = create(&target);
+        let alias = create(&alias);
+        resource(alias).host.placed.store(true, Relaxed);
+        assert!(has_alias(alias));
+        let held = retain_alias(alias).unwrap();
+        assert_eq!(resource_release(target), 1);
+        assert_eq!(resource(held.0).desc.format, 42);
+        drop(held);
+        assert!(retain_alias(alias).is_none());
+        assert_eq!(resource_release(alias), 0);
     }
 
     #[test]

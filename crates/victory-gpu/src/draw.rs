@@ -2911,7 +2911,7 @@ impl State {
             // A view placed in the memory of a texture the host writes, in
             // another format: refresh the alias even if its descriptor
             // already points at the right host resource.
-            if crate::resource::alias_of(resource).is_some() {
+            if crate::resource::has_alias(resource) {
                 match sync.prepare_source(list, &view, resource, (!shown).then_some((index, handle, key))) {
                     Ok(()) => n[if shown { 2 } else { 5 }] += 1,
                     Err(why) => {
@@ -6017,8 +6017,7 @@ fn readable_with_cache(list: &HostList, kind: ResourceType, view: &View, cache: 
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            let aliased = crate::resource::copy_alias(list, *resource as This);
             let copy = crate::resource::host_copy(*resource as This);
             let upload = if aliased {
                 UploadResult::Ready
