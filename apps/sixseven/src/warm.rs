@@ -21,6 +21,27 @@ const LONGEST: Duration = Duration::from_secs(180);
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
+// Older records did not distinguish a built pipeline from a failed attempt.
+const DONE_FORMAT: &str = "built";
+
+fn warmed_keys<'a>(journal: &'a str, fingerprint: &str) -> HashSet<&'a str> {
+    journal.lines().filter_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        if fields.next()? != DONE_FORMAT || fields.next()? != fingerprint {
+            return None;
+        }
+        let key = fields.next()?;
+        (fields.next().is_none() && key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit())).then_some(key)
+    }).collect()
+}
+
+fn record_warmed(out: &mut impl Write, fingerprint: &str, key: &str, built: bool) -> std::io::Result<()> {
+    if built {
+        out.write_all(format!("{DONE_FORMAT} {fingerprint} {key}\n").as_bytes())?;
+    }
+    Ok(())
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = sixseven_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -38,14 +59,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
-    let mut done: HashSet<&str> = HashSet::new();
-    for line in listed.lines() {
-        if let Some((of, key)) = line.split_once(' ')
-            && of == fingerprint
-        {
-            done.insert(key);
-        }
-    }
+    let done = warmed_keys(&listed, &fingerprint);
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
@@ -96,7 +110,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
                             drop(state);
-                            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                            record_warmed(&mut *lock(&done_out), &fingerprint, &keys[n], there)
+                                .context("writing the pipeline warm-up journal")
                         });
                         match ended {
                             Ok(Some((at, why))) => {
@@ -125,8 +140,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
     println!(
-        "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
-        times.len(),
+        "{} built in {:.0} s ({refused} remain eligible for retry, {crashed} ended their process); ms per reported attempt: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
+        times.len() - refused,
         began.elapsed().as_secs_f64(),
         at(0.5),
         at(0.9),
@@ -143,7 +158,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Has a process make `these`, returning the batch position only for an
 /// observed compiler failure. Other failures leave the batch retryable.
-fn child(these: &[usize], each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+fn child(these: &[usize], each: impl FnMut(usize, f64, bool) -> Result<()>) -> Result<Option<(usize, String)>> {
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
@@ -153,7 +168,7 @@ fn child(these: &[usize], each: impl FnMut(usize, f64, bool)) -> Result<Option<(
     run_worker(&mut command, these, each)
 }
 
-fn run_worker(command: &mut Command, these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+fn run_worker(command: &mut Command, these: &[usize], mut each: impl FnMut(usize, f64, bool) -> Result<()>) -> Result<Option<(usize, String)>> {
     let mut process = command.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()
         .context("starting the pipeline warm-up worker")?;
     let Some(out) = process.stdout.take() else {
@@ -198,7 +213,7 @@ fn run_worker(command: &mut Command, these: &[usize], mut each: impl FnMut(usize
                         _ => bail!("invalid warm-up pipeline result"),
                     };
                     made += 1;
-                    each(n, ms, there);
+                    each(n, ms, there)?;
                 }
                 *lock(&heard) = Instant::now();
             }
@@ -285,7 +300,7 @@ mod tests {
         let ended = run_worker(
             &mut worker("echo at 5&echo made 5 8.00 1&echo at 7&exit /b -1073741819"),
             &[5, 7, 9],
-            |n, ms, there| reports.push((n, ms, there)),
+            |n, ms, there| { reports.push((n, ms, there)); Ok(()) },
         ).unwrap();
         assert_eq!(reports, [(5, 8.0, true)]);
         assert_eq!(ended.unwrap().0, 1);
@@ -294,9 +309,23 @@ mod tests {
     #[test]
     fn worker_accepts_complete_reports_and_rejects_wrong_indices() {
         let mut reports = Vec::new();
-        let ended = run_worker(&mut worker("echo at 5&echo made 5 8.00 1"), &[5], |n, _, _| reports.push(n)).unwrap();
+        let ended = run_worker(&mut worker("echo at 5&echo made 5 8.00 1"), &[5], |n, _, _| { reports.push(n); Ok(()) }).unwrap();
         assert!(ended.is_none());
         assert_eq!(reports, [5]);
         assert!(run_worker(&mut worker("echo at 7"), &[5], |_, _, _| panic!("unexpected report")).is_err());
+    }
+
+    #[test]
+    fn only_successful_warm_up_reports_are_checkpointed() {
+        let good = "a".repeat(32);
+        let refused = "b".repeat(32);
+        let mut journal = format!("current {refused}\nbuilt other {refused}\nbuilt current short\n").into_bytes();
+        let ended = run_worker(
+            &mut worker("echo at 5&echo made 5 8.00 0&echo at 7&echo made 7 2.00 1"),
+            &[5, 7],
+            |n, _, built| record_warmed(&mut journal, "current", if n == 5 { &refused } else { &good }, built).map_err(Into::into),
+        ).unwrap();
+        assert!(ended.is_none());
+        assert_eq!(warmed_keys(std::str::from_utf8(&journal).unwrap(), "current"), HashSet::from([good.as_str()]));
     }
 }
