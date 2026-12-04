@@ -2808,7 +2808,7 @@ fn shared_texture_trim_budget(
 #[cfg(any(windows, test))]
 fn shared_reclaim_budget(memory: Option<[u64; 2]>) -> u64 {
     let Some([budget, used]) = memory else { return 0 };
-    if budget == 0 || u128::from(used) * 100 < u128::from(budget) * 85 {
+    if u128::from(used) * 100 < u128::from(budget) * 85 {
         return 0;
     }
     used.saturating_sub(budget / 4 * 3).min(64 << 20)
@@ -6026,7 +6026,9 @@ float4 lit() : SV_Target { return 1.0; }
         const MIB: u64 = 1 << 20;
         let budget = 8_000 * MIB;
         assert_eq!(shared_reclaim_budget(None), 0);
-        assert_eq!(shared_reclaim_budget(Some([0, MIB])), 0);
+        assert_eq!(shared_reclaim_budget(Some([0, 0])), 0);
+        assert_eq!(shared_reclaim_budget(Some([0, MIB])), MIB);
+        assert_eq!(shared_reclaim_budget(Some([0, 100 * MIB])), 64 * MIB);
         assert_eq!(shared_reclaim_budget(Some([budget, 6_800 * MIB - 1])), 0);
         assert_eq!(shared_reclaim_budget(Some([budget, 6_800 * MIB])), 64 * MIB);
         assert_eq!(shared_reclaim_budget(Some([budget, 9_000 * MIB])), 64 * MIB);
@@ -6045,6 +6047,8 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(shared_texture_trim_budget(None, shared, None, || panic!("no cap"), budget), (32 * MIB, false));
         let pressured = Some([8_000 * MIB, 6_800 * MIB]);
         assert_eq!(shared_texture_trim_budget(None, pressured, Some(0), || 0, blocked), (64 * MIB, true));
+        let exhausted = Some([0, MIB]);
+        assert_eq!(shared_texture_trim_budget(Some(false), exhausted, Some(0), || 0, blocked), (MIB, true));
     }
 
     #[test]
