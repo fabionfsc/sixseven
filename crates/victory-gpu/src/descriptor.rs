@@ -446,7 +446,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 let began = crate::host::frame_csv_timing_start();
                 let success = std::panic::catch_unwind(sync_heaps).is_ok();
                 let elapsed_us = began.map(|at| at.elapsed().as_micros() as u64);
-                drop(round);
+                round.end();
                 drop(over);
                 if let Some(elapsed_us) = elapsed_us.filter(|&us| us >= LONG_HEAP_SYNC_US) {
                     tracing::warn!(
