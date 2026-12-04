@@ -2,6 +2,13 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.19
+
+- Preserve deferred texture descriptor updates while a bake checks their readiness (`7e6bcb`, `91c1c5`).
+- Keep alias copy sources alive during command recording and rebuild cached copy layouts when either host allocation changes (`b7c281`, `6a2a05`).
+- Reclaim idle alias copy buffers under VRAM pressure (`8bc853`).
+- Prepare tiles on the same destination allocation used by copies and resolves (`7ed4f1`).
+
 ## v0.1.0-preview.18
 
 - Retry bindless texture uploads and descriptor creation after temporary memory pressure (`efe9da`, `f536fb`).
