@@ -1627,6 +1627,9 @@ mod tests {
     /// before; its staging piece begins as zeros.
     #[test]
     fn a_texture_gives_its_piece_back_when_it_goes() {
+        if !isolated_pool_test("pool::tests::a_texture_gives_its_piece_back_when_it_goes") {
+            return;
+        }
         let Some(host) = crate::host::host() else { return };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -1681,6 +1684,9 @@ mod tests {
 
     #[test]
     fn a_pc_texture_gives_its_piece_back_when_it_goes() {
+        if !isolated_pool_test("pool::tests::a_pc_texture_gives_its_piece_back_when_it_goes") {
+            return;
+        }
         let Some(host) = crate::host::host() else { return };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -1708,5 +1714,27 @@ mod tests {
         assert_eq!(resting(), before + 1);
         // SAFETY: plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    // These tests assert exact changes to process-wide pool counters. Run
+    // each in a fresh process so other GPU tests cannot mutate those pools.
+    fn isolated_pool_test(name: &str) -> bool {
+        const CHILD: &str = "VICTORY_TEST_ISOLATED_POOL";
+        if std::env::var(CHILD).is_ok_and(|child| child == name) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, name)
+            .output()
+            .expect("could not start the isolated pool test");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{name} failed in the isolated process ({})\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
     }
 }
