@@ -4655,6 +4655,104 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn alias_copy_preserves_gpu_bytes_after_source_replacement() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let Some(host) = crate::host::host() else {
+            assert!(!crate::switch::on("VICTORY_D3D12_WARP"), "WARP is required for this check");
+            return;
+        };
+        const COPY_DEST: u32 = D3D12_RESOURCE_STATE_COPY_DEST.0 as u32;
+        const COPY_SOURCE: u32 = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+        let source_desc = ResourceDesc { flags: 4, ..texture(64, 64, 42, 1) };
+        let destination_desc = texture(64, 64, 67, 1);
+        let bytes = footprint(&source_desc).unwrap().size.max(footprint(&destination_desc).unwrap().size);
+        let memory = vec![0u8; bytes as usize];
+        let create = |desc: &ResourceDesc| {
+            let mut resource = std::ptr::null();
+            assert_eq!(create_at_address(std::ptr::null(), memory.as_ptr() as u64, desc, 0,
+                std::ptr::null(), &RESOURCE_IIDS[0], &mut resource), S_OK);
+            resource
+        };
+        let subresource = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed COM pointer into a location that never releases it.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let footprint = |texture: &ID3D12Resource| {
+            let mut rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut bytes = 0;
+            // SAFETY: a live texture and room for one footprint.
+            unsafe {
+                host.device.GetCopyableFootprints(&texture.GetDesc(), 0, 1, 0,
+                    Some(&mut rows), None, None, Some(&mut bytes));
+            }
+            (rows, bytes)
+        };
+        let buffer_location = |buffer: &ID3D12Resource, rows| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed COM pointer into a location that never releases it.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: rows },
+        };
+        let destination = create(&destination_desc);
+        resource(destination).host.placed.store(true, Relaxed);
+        let to = host_copy(destination).unwrap();
+        let (dst_rows, readback_bytes) = footprint(&to.texture);
+        let readback = host.read_back_buffer(readback_bytes).unwrap();
+        for (format, seed) in [(42, 0x19u8), (41, 0xa6)] {
+            let source = create(&ResourceDesc { format, ..source_desc });
+            let from = host_copy(source).unwrap();
+            let (src_rows, upload_bytes) = footprint(&from.texture);
+            let (upload, data) = host.upload_buffer(upload_bytes).unwrap();
+            let pattern = |row: usize, column: usize| seed.wrapping_add((row * 7 + column * 3) as u8);
+            let row_bytes = src_rows.Footprint.Width as usize * 4;
+            for row in 0..src_rows.Footprint.Height as usize {
+                for column in 0..row_bytes {
+                    let offset = src_rows.Offset as usize + row * src_rows.Footprint.RowPitch as usize + column;
+                    // SAFETY: each byte is inside the mapped upload footprint.
+                    unsafe { data.add(offset).write(pattern(row, column)) };
+                }
+            }
+            let list = host.new_list().unwrap();
+            crate::list::ensure_state_copy(&list, &from, COPY_DEST);
+            // SAFETY: the upload and destination remain alive through execution.
+            unsafe {
+                list.list.CopyTextureRegion(&subresource(&from.texture), 0, 0, 0,
+                    &buffer_location(&upload, src_rows), None);
+            }
+            assert!(copy_alias(&list, destination));
+            crate::list::ensure_state_copy(&list, &to, COPY_SOURCE);
+            // SAFETY: the buffers and textures remain alive through execution.
+            unsafe {
+                list.list.CopyTextureRegion(&buffer_location(&readback, dst_rows), 0, 0, 0,
+                    &subresource(&to.texture), None);
+            }
+            list.close();
+            host.execute_sync_internal(&list);
+            let mut result = std::ptr::null_mut();
+            // SAFETY: the fence has completed, and the mapped rows are within the readback footprint.
+            unsafe {
+                readback.Map(0, None, Some(&mut result)).unwrap();
+                for row in 0..dst_rows.Footprint.Height as usize {
+                    for column in 0..dst_rows.Footprint.Width as usize * 4 {
+                        let offset = dst_rows.Offset as usize + row * dst_rows.Footprint.RowPitch as usize + column;
+                        assert_eq!(result.cast::<u8>().add(offset).read(), pattern(row, column));
+                    }
+                }
+                readback.Unmap(0, None);
+            }
+            drop(list);
+            assert_eq!(resource_release(source), 0);
+        }
+        assert_eq!(resource_release(destination), 0);
+        println!("alias copy readback matched both GPU-written sources");
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn the_ocean_height_map_layout_is_addressed_at_a_64_kib_boundary() {
         // SW_4KB_S always; SW_64KB_R_X only at a 64 KiB boundary; SW_64KB_S_X
         // not (no XOR mode but that one has addresses yet).

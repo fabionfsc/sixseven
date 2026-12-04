@@ -44,3 +44,7 @@ jobs:
         env:
           VICTORY_D3D12_WARP: '1'
         run: cargo test -p victory-gpu --lib --features diagnostics --locked placed_texture_growth_preserves_gpu_writes -- --nocapture
+      - name: D3D12 alias copy readback
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: cargo test -p victory-gpu --lib --features diagnostics --locked alias_copy_preserves_gpu_bytes_after_source_replacement -- --nocapture
