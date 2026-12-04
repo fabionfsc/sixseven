@@ -2,6 +2,14 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.22
+
+- Release idle texture and tile heaps outside their pool locks under memory pressure (`bf52d8`, `306c30`).
+- Log the requested buffer width and heap type for D3D12 allocation recovery (`41adb9`).
+- Write recovered allocations and new presentation errors promptly to Performance CSV (`10b398`).
+- Compare process CPU mean, peak and coverage across complete sampling intervals (`649a6c`).
+- Isolate D3D12 pool tests that read process-wide counters (`847e26`).
+
 ## v0.1.0-preview.21
 
 - Fix launcher startup and Play compatibility with .NET Framework and log failed startups (`2001f0`, `6031a1`).
