@@ -2,6 +2,12 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.20
+
+- Report sampled alias buffer cache usage in Memory CSV and benchmark reports (`dd2189`).
+- Keep alias cache lookups available during allocation and retry copy-buffer OOM after reclaim (`13e6cd`, `1997c2`, `9f1a90`).
+- Verify texture bytes after replacing an alias source with a different format in Windows CI (`4d2427`).
+
 ## v0.1.0-preview.19
 
 - Preserve deferred texture descriptor updates while a bake checks their readiness (`7e6bcb`, `91c1c5`).
