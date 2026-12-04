@@ -1538,7 +1538,7 @@ namespace SixSeven
         // with the saved settings (for a shortcut that skips this window); --prepare translates the
         // shaders and compiles the pipelines with the saved settings, then closes without starting
         // the game.
-        public MainForm(string[] args)
+        public MainForm(string[] args, bool startupCheck)
         {
             string gameSelectionError = null;
             for (int n = 0; n < args.Length; n++)
@@ -1623,11 +1623,17 @@ namespace SixSeven
             watch.Tick += delegate { Watch(); };
             Shown += delegate
             {
+                if (startupCheck)
+                {
+                    BeginInvoke(new Action(Close));
+                    return;
+                }
                 if (gameSelectionError == null) FirstStart();
                 else MessageBox.Show(this, gameSelectionError, "SixSeven", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
+                if (startupCheck) return;
                 store.Set("extra", extraBox.Text.Replace("\r", ""));
                 store.Save();
                 if (game != null && !quitting) { e.Cancel = true; Hide(); }
@@ -2262,21 +2268,56 @@ namespace SixSeven
     static class Program
     {
         [STAThread]
-        static void Main(string[] args)
+        static int Main(string[] args)
         {
-            Native.SetProcessDPIAware();
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            bool first;
-            using (Mutex one = new Mutex(true, "SixSevenLauncher-7c1e", out first))
+            bool startupCheck = args.Length == 1 && args[0] == "--check-startup";
+            try
             {
-                if (!first)
+                Native.SetProcessDPIAware();
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                if (startupCheck)
                 {
-                    MessageBox.Show("SixSeven is running already (press F1 in the game for its settings).", "SixSeven", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    return;
+                    Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+                    using (MainForm form = new MainForm(args, true)) Application.Run(form);
+                    return 0;
                 }
-                Application.Run(new MainForm(args));
+                bool first;
+                using (Mutex one = new Mutex(true, "SixSevenLauncher-7c1e", out first))
+                {
+                    if (!first)
+                    {
+                        MessageBox.Show("SixSeven is running already (press F1 in the game for its settings).", "SixSeven", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return 0;
+                    }
+                    Application.Run(new MainForm(args, false));
+                }
+                return 0;
             }
+            catch (Exception error)
+            {
+                string path = StartupLog(error);
+                if (!startupCheck)
+                {
+                    string detail = path == null ? error.Message : error.Message + "\n\nStartup log: " + path;
+                    try { MessageBox.Show(detail, "SixSeven could not open", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+                    catch (Exception) { }
+                }
+                return 1;
+            }
+        }
+
+        static string StartupLog(Exception error)
+        {
+            try
+            {
+                Directory.CreateDirectory(Store.LogDir);
+                string path = Path.Combine(Store.LogDir, "launcher-startup.log");
+                File.AppendAllText(path, DateTimeOffset.Now.ToString("o", CultureInfo.InvariantCulture) +
+                    Environment.NewLine + error.ToString() + Environment.NewLine);
+                return path;
+            }
+            catch (Exception) { return null; }
         }
     }
 }

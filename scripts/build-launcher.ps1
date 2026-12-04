@@ -17,6 +17,17 @@ $exe = Join-Path $out 'sixlauncher.exe'
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"
 if ($Test) {
+    $startup = Start-Process -FilePath $exe -ArgumentList '--check-startup' -PassThru
+    if (-not $startup.WaitForExit(30000)) {
+        $startup.Kill()
+        throw 'the launcher did not open and close its window within 30 seconds'
+    }
+    if ($startup.ExitCode -ne 0) {
+        $startupLog = Join-Path $env:LOCALAPPDATA 'sixseven\logs\launcher-startup.log'
+        if (Test-Path $startupLog) { Get-Content $startupLog -Tail 30 }
+        throw "the launcher startup check failed ($($startup.ExitCode))"
+    }
+    'Launcher startup check passed.'
     $testExe = Join-Path $out 'launcher-tests.exe'
     & $csc -nologo -target:exe -platform:x64 -optimize+ "-out:$testExe" -main:SixSeven.LauncherTests -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Xml.dll (Join-Path $repo 'launcher\Launcher.cs') (Join-Path $repo 'launcher\LauncherTests.cs')
     if ($LASTEXITCODE -ne 0) { throw 'the launcher tests did not compile' }
