@@ -1729,12 +1729,9 @@ pub(crate) fn reclaim_idle_copies() -> u64 {
     if let Ok(pool) = POOL.try_lock() {
         bytes += trim_snapshot_pool(pool, 0, 0);
     }
-    if let Ok(mut pool) = EXACT.pool.try_lock() {
+    if let Ok(pool) = EXACT.pool.try_lock() {
         let (_, finished_sub) = crate::host::submissions();
-        let (buffers, drained_bytes) = pool.drain_ready(crate::frame::current(), finished_sub);
-        bytes += drained_bytes;
-        drop(pool);
-        drop(buffers);
+        bytes += drain_exact_pool(&EXACT.pool, pool, crate::frame::current(), finished_sub);
     }
     bytes
 }
@@ -6646,18 +6643,21 @@ impl<B> ExactPool<B> {
         }
     }
 
+    fn pop_graduated(&mut self, now_frame: u64, finished_sub: u64) -> Option<Quarantined<B>> {
+        let front = self.quarantine.front()?;
+        if now_frame < front.evicted_frame.saturating_add(EXACT_QUARANTINE_FRAMES)
+            || finished_sub < front.retired_sub
+        {
+            return None;
+        }
+        self.quarantine.pop_front()
+    }
+
     /// Moves quarantined buffers whose frame quarantine AND GPU submissions
     /// have both completed into the ready pool.
     fn graduate(&mut self, now_frame: u64, finished_sub: u64) {
-        while let Some(front) = self.quarantine.front() {
-            if now_frame < front.evicted_frame.saturating_add(EXACT_QUARANTINE_FRAMES)
-                || finished_sub < front.retired_sub
-            {
-                break;
-            }
-            if let Some(done) = self.quarantine.pop_front() {
-                self.ready.entry(done.bucket).or_default().push(done.item);
-            }
+        while let Some(done) = self.pop_graduated(now_frame, finished_sub) {
+            self.ready.entry(done.bucket).or_default().push(done.item);
         }
     }
 
@@ -6704,21 +6704,47 @@ impl<B> ExactPool<B> {
         Some(item)
     }
 
-    /// Drains buffers whose frame delay and GPU retirement have both ended.
-    fn drain_ready(&mut self, now_frame: u64, finished_sub: u64) -> (Vec<B>, u64) {
-        self.graduate(now_frame, finished_sub);
-        let before = self.bytes;
-        let mut drained = Vec::new();
-        for (bucket, items) in std::mem::take(&mut self.ready) {
-            self.bytes = self.bytes.saturating_sub(bucket.saturating_mul(items.len() as u64));
-            drained.extend(items);
-        }
-        (drained, before - self.bytes)
-    }
-
     fn quarantined_count(&self) -> usize {
         self.quarantine.len()
     }
+}
+
+/// Detach reusable backing without allocating memory or releasing it under the lock.
+fn drain_exact_pool<'a, B>(
+    pool: &'a Mutex<ExactPool<B>>,
+    mut state: std::sync::MutexGuard<'a, ExactPool<B>>,
+    now_frame: u64,
+    finished_sub: u64,
+) -> u64 {
+    const BATCH: usize = 16;
+    let ready = std::mem::take(&mut state.ready);
+    let ready_bytes = ready.iter().map(|(bucket, items)| bucket * items.len() as u64).sum::<u64>();
+    let mut ready = Some(ready);
+    state.bytes -= ready_bytes;
+    let mut released = ready_bytes;
+    let mut remaining = state.quarantine.len();
+    loop {
+        let mut batch = std::array::from_fn::<_, BATCH, _>(|_| None);
+        let limit = remaining.min(BATCH);
+        let mut count = 0;
+        for slot in &mut batch[..limit] {
+            let Some(done) = state.pop_graduated(now_frame, finished_sub) else { break };
+            state.bytes -= done.bucket;
+            released += done.bucket;
+            *slot = Some(done.item);
+            count += 1;
+        }
+        drop(state);
+        drop(ready.take());
+        drop(batch);
+        remaining -= count;
+        if count < limit || remaining == 0 {
+            break;
+        }
+        let Ok(next) = pool.try_lock() else { break };
+        state = next;
+    }
+    released
 }
 
 /// Persistently mapped host buffer held inside [`ExactPool`].
@@ -6979,17 +7005,13 @@ impl ExactStore {
                 crate::host::retire(shadow);
             }
         }
-        let (drained, bytes) = {
-            let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-            if pressured {
-                pool.drain_ready(now_frame, finished_sub)
-            } else {
-                pool.graduate(now_frame, finished_sub);
-                (Vec::new(), 0)
-            }
-        };
-        drop(drained);
-        bytes
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if pressured {
+            drain_exact_pool(&self.pool, pool, now_frame, finished_sub)
+        } else {
+            pool.graduate(now_frame, finished_sub);
+            0
+        }
     }
 
     fn snapshot(&self) -> (usize, usize, u64) {
@@ -7255,7 +7277,7 @@ mod exact_tests {
 
     use super::{
         EXACT_IDLE_FRAMES, EXACT_MIN_ALLOC, EXACT_MOST, EXACT_QUARANTINE_FRAMES, ExactPolicy,
-        ExactPool, ExactStore, exact_bucket, exact_pool_limit_from,
+        ExactPool, ExactStore, drain_exact_pool, exact_bucket, exact_pool_limit_from,
     };
 
     #[test]
@@ -7305,25 +7327,50 @@ mod exact_tests {
 
     #[test]
     fn drain_ready_reclaims_newly_eligible_buffers_and_preserves_quarantine() {
-        let mut pool: ExactPool<u32> = ExactPool::new();
-        let b = EXACT_MIN_ALLOC;
-        let limit = 4 * b;
-        assert!(pool.push_ready(b, 10, limit).is_ok());
-        assert!(pool.push_quarantine(5, 20, b, 20, limit).is_ok());
-        assert!(pool.push_quarantine(5, 21, b, 21, limit).is_ok());
-        assert!(pool.push_quarantine(6, 21, b, 22, limit).is_ok());
-        assert_eq!(pool.bytes, limit);
+        use std::sync::{Mutex, Weak};
 
+        struct Backing {
+            owner: Weak<Mutex<ExactPool<Backing>>>,
+            released: Arc<Mutex<Vec<u32>>>,
+            id: u32,
+        }
+
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                if let Some(owner) = self.owner.upgrade() {
+                    let _pool = owner.try_lock().expect("release must be outside the pool lock");
+                    self.released.lock().unwrap().push(self.id);
+                }
+            }
+        }
+
+        let pool = Arc::new(Mutex::new(ExactPool::new()));
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let backing = |id| Backing { owner: Arc::downgrade(&pool), released: released.clone(), id };
+        let b = EXACT_MIN_ALLOC;
+        let limit = 21 * b;
+        {
+            let mut state = pool.lock().unwrap();
+            assert!(state.push_ready(b, backing(0), limit).is_ok());
+            for id in 1..=18 {
+                assert!(state.push_quarantine(5, 20, b, backing(id), limit).is_ok());
+            }
+            assert!(state.push_quarantine(5, 21, b, backing(19), limit).is_ok());
+            assert!(state.push_quarantine(6, 21, b, backing(20), limit).is_ok());
+            assert_eq!(state.bytes, limit);
+        }
+
+        let drain = |frame, submission| drain_exact_pool(&pool, pool.lock().unwrap(), frame, submission);
         let now = 5 + EXACT_QUARANTINE_FRAMES;
-        assert_eq!(pool.drain_ready(now, 20), (vec![10, 20], 2 * b));
-        assert_eq!(pool.quarantined_count(), 2);
-        assert_eq!(pool.bytes, 2 * b);
-        assert_eq!(pool.drain_ready(now, 21), (vec![21], b));
-        assert_eq!(pool.quarantined_count(), 1);
-        assert_eq!(pool.bytes, b);
-        assert_eq!(pool.drain_ready(now + 1, 21), (vec![22], b));
-        assert_eq!(pool.quarantined_count(), 0);
-        assert_eq!(pool.bytes, 0);
+        assert_eq!(drain(now, 20), 19 * b);
+        assert_eq!(*released.lock().unwrap(), (0..=18).collect::<Vec<_>>());
+        assert_eq!(pool.lock().unwrap().bytes, 2 * b);
+        assert_eq!(drain(now, 21), b);
+        assert_eq!(pool.lock().unwrap().bytes, b);
+        assert_eq!(drain(now + 1, 21), b);
+        assert_eq!(pool.lock().unwrap().quarantined_count(), 0);
+        assert_eq!(pool.lock().unwrap().bytes, 0);
+        assert_eq!(*released.lock().unwrap(), (0..=20).collect::<Vec<_>>());
     }
 
     #[test]
