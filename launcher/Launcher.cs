@@ -557,7 +557,7 @@ namespace SixSeven
         }
 
         // Where the layer keeps its caches unless told otherwise (victory-core's default).
-        public static readonly string DefaultCacheDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", "cache");
+        public static readonly string DefaultCacheDir = Path.Combine(Store.Dir, "cache");
 
         // The cache folder chosen in the launcher, if it is still there ("": the default).
         public static string CacheDir(Store s)
