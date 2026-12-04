@@ -321,6 +321,50 @@ struct BakeSync {
     keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
 }
 
+impl BakeSync {
+    fn prepare_source(
+        &mut self,
+        list: &HostList,
+        view: &View,
+        resource: This,
+        publication: Option<(u32, u64, u64)>,
+    ) -> Result<(), &'static str> {
+        let _ = crate::residency::take_staging_deferred();
+        let upload = readable_with_cache(list, ResourceType::Srv, view, crate::texture::StagingCache::ReuseOnly);
+        self.finish_source(
+            publication,
+            upload,
+            crate::residency::take_staging_deferred(),
+            crate::residency::upload_refused(),
+        )?;
+        if let Some(copy) = crate::resource::host_copy(resource) {
+            self.keep.push(copy);
+        }
+        Ok(())
+    }
+
+    fn finish_source(
+        &mut self,
+        publication: Option<(u32, u64, u64)>,
+        upload: crate::texture::UploadResult,
+        deferred: bool,
+        uploads_refused: bool,
+    ) -> Result<(), &'static str> {
+        if deferred {
+            return Err("its staging buffer was deferred");
+        }
+        if upload == crate::texture::UploadResult::Missing {
+            return Err(if uploads_refused {
+                "uploads are refused for a moment after the host ran out of memory"
+            } else {
+                "no alias copy or texture upload could be prepared"
+            });
+        }
+        self.publish.extend(publication);
+        Ok(())
+    }
+}
+
 /// The pixel shaders of the title's decoration bake (the title:
 /// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
@@ -2859,15 +2903,15 @@ impl State {
                 continue;
             };
             // A view placed in the memory of a texture the host writes, in
-            // another format (`crate::resource::alias_of`): `readable`
-            // copies that texture's texels into it on the host, no upload.
-            // (Lighting tables read as R9G9B9E5: 6 to 13 sources a run were
-            // counted as failed for want of an upload.)
+            // another format: refresh the alias even if its descriptor
+            // already points at the right host resource.
             if crate::resource::alias_of(resource).is_some() {
-                readable(list, ResourceType::Srv, &view);
-                n[if shown { 2 } else { 5 }] += 1;
-                if !shown {
-                    sync.publish.push((index, handle, key));
+                match sync.prepare_source(list, &view, resource, (!shown).then_some((index, handle, key))) {
+                    Ok(()) => n[if shown { 2 } else { 5 }] += 1,
+                    Err(why) => {
+                        n[8] += 1;
+                        bake_source_failed(index, &view, why);
+                    }
                 }
                 continue;
             }
@@ -2896,26 +2940,10 @@ impl State {
                 sync.publish.push((index, handle, key));
                 continue;
             }
-            let _ = crate::residency::take_staging_deferred();
-            let upload = readable_with_cache(list, ResourceType::Srv, &view, crate::texture::StagingCache::ReuseOnly);
-            let why = if crate::residency::take_staging_deferred() {
-                Some("its staging buffer was deferred")
-            } else if crate::residency::upload_refused() {
-                Some("uploads are refused for a moment after the host ran out of memory")
-            } else if upload == crate::texture::UploadResult::Missing {
-                Some("no upload was recorded (no console layout, an XOR mode, or no staging buffer)")
-            } else {
-                None
-            };
-            if let Some(why) = why {
+            if let Err(why) = sync.prepare_source(list, &view, resource, Some((index, handle, key))) {
                 n[8] += 1;
                 bake_source_failed(index, &view, why);
-                continue;
             }
-            if let Some(copy) = crate::resource::host_copy(resource) {
-                sync.keep.push(copy);
-            }
-            sync.publish.push((index, handle, key));
         }
         Some(n)
     }
@@ -6318,6 +6346,24 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn bake_source_publishes_only_after_preparation() {
+        use super::BakeSync;
+        use crate::texture::UploadResult;
+        let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+        let slot = (7, 32, 5);
+        assert!(sync.finish_source(Some(slot), UploadResult::Missing, false, false).is_err());
+        assert!(sync.finish_source(Some(slot), UploadResult::Missing, false, true).is_err());
+        assert!(sync.finish_source(Some(slot), UploadResult::Ready, true, false).is_err());
+        assert!(sync.publish.is_empty());
+        // An existing descriptor can be refreshed without publishing it again.
+        sync.finish_source(None, UploadResult::Recorded((4096, 64)), false, false).unwrap();
+        assert!(sync.publish.is_empty());
+        // A prepared alias copy is usable during an unrelated upload cooldown.
+        sync.finish_source(Some(slot), UploadResult::Ready, false, true).unwrap();
+        assert_eq!(sync.publish, [slot]);
+    }
 
     #[test]
     fn a_frames_pass_runs_share_the_texspk_cap() {
