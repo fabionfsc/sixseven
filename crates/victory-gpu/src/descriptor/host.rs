@@ -341,6 +341,7 @@ pub(super) fn restore_ready_remakes(mut batch: Vec<u64>) {
 /// Slots that show a placed texture from another level than the title's view
 /// in them says now, and are made from that view when the upload it needs
 /// has run ([`HostHeap::texture_slot_flip`]).
+#[derive(Clone, Copy)]
 struct Flip {
     /// The submission to wait for.
     after: u64,
@@ -552,8 +553,15 @@ static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 /// Deferred slot flips recorded into an open or not-yet-submitted command
 /// list (`HostHeap::flip`), tracked so a one-shot decoration bake draw can
 /// promote them out of the `neutral()` gray stand-in before sampling them.
+struct PendingFlipRecord {
+    origin: (usize, u64),
+    flip: Flip,
+    claimed: bool,
+}
+
+/// A bake is preparing this flip while the originating list may submit or drop.
 pub(crate) struct PendingListFlip {
-    id: u64,
+    id: Option<u64>,
     pub(crate) origin: (usize, u64),
     flip: Flip,
 }
@@ -570,25 +578,79 @@ impl PendingListFlip {
     pub(crate) fn key(&self) -> u64 {
         self.flip.key
     }
+
+    fn restore(mut self) {
+        let id = self.id.take().expect("claimed flip");
+        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(record) = pending.get_mut(&id) {
+            record.claimed = false;
+        }
+    }
+}
+
+impl Drop for PendingListFlip {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            remove_pending_list_flip(id);
+        }
+    }
 }
 
 static NEXT_PENDING_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-static PENDING_LIST_FLIPS: Mutex<Vec<PendingListFlip>> = Mutex::new(Vec::new());
+static PENDING_LIST_FLIPS: Mutex<std::collections::BTreeMap<u64, PendingFlipRecord>> =
+    Mutex::new(std::collections::BTreeMap::new());
 static PENDING_LIST_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct PendingFlipGuard(u64);
+
+impl PendingFlipGuard {
+    fn register(origin: (usize, u64), flip: Flip) -> Self {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
+        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+        pending.insert(id, PendingFlipRecord { origin, flip, claimed: false });
+        PENDING_LIST_COUNT.store(pending.len(), Release);
+        Self(id)
+    }
+
+    fn take(&self) -> Option<Flip> {
+        take_pending_list_flip(self.0)
+    }
+}
+
+impl Drop for PendingFlipGuard {
+    fn drop(&mut self) {
+        remove_pending_list_flip(self.0);
+    }
+}
 
 fn take_pending_list_flip(id: u64) -> Option<Flip> {
     if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return None;
     }
     let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-    let pos = pending.iter().position(|p| p.id == id)?;
-    let entry = pending.swap_remove(pos);
+    let entry = pending.remove(&id)?;
     PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
     Some(entry.flip)
 }
 
 fn remove_pending_list_flip(id: u64) {
     let _ = take_pending_list_flip(id);
+}
+
+fn claim_pending_list_flips(heap: usize) -> Vec<PendingListFlip> {
+    if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    pending
+        .iter_mut()
+        .filter(|(_, record)| record.flip.heap == heap && !record.claimed)
+        .map(|(&id, record)| {
+            record.claimed = true;
+            PendingListFlip { id: Some(id), origin: record.origin, flip: record.flip }
+        })
+        .collect()
 }
 
 /// Makes the slots whose new texture's upload has run
@@ -3257,36 +3319,11 @@ impl HostHeap {
     }
 
     fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
-        use std::sync::atomic::Ordering::{Relaxed, Release};
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
-        let id = NEXT_PENDING_FLIP.fetch_add(1, Relaxed);
         let origin = (std::ptr::from_ref(list) as usize, list.epoch());
-        {
-            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            pending.push(PendingListFlip {
-                id,
-                origin,
-                flip: Flip { after: 0, heap, index, handle, key, late },
-            });
-            PENDING_LIST_COUNT.store(pending.len(), Release);
-        }
-        struct PendingGuard(u64);
-        impl PendingGuard {
-            fn id(&self) -> u64 {
-                self.0
-            }
-        }
-        impl Drop for PendingGuard {
-            fn drop(&mut self) {
-                remove_pending_list_flip(self.0);
-            }
-        }
-        let guard = PendingGuard(id);
+        let guard = PendingFlipGuard::register(origin, Flip { after: 0, heap, index, handle, key, late });
         list.defer_host(move || {
-            // Call a `&self` method so Rust 2021+ moves the whole `guard`
-            // into this closure rather than copying `guard.0` and dropping
-            // `guard` immediately at the end of `flip()`.
-            let Some(mut flip) = take_pending_list_flip(guard.id()) else {
+            let Some(mut flip) = guard.take() else {
                 return;
             };
             flip.after = crate::host::submissions().0;
@@ -3302,7 +3339,7 @@ impl HostHeap {
         let finished = crate::host::submissions().1;
         if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
             let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.iter().any(|p| p.flip.heap == own) {
+            if pending.values().any(|p| p.flip.heap == own && !p.claimed) {
                 return true;
             }
         }
@@ -3316,30 +3353,18 @@ impl HostHeap {
         after.iter().any(|&(at, _)| at > finished)
     }
 
-    /// Drains deferred flips still sitting in unsubmitted command lists for
+    /// Claims deferred flips still sitting in unsubmitted command lists for
     /// this heap so a decoration bake can mirror them out of `neutral()`.
-    /// Entries that cannot be promoted yet (unmapped memory or deferred
-    /// staging) must be returned via [`HostHeap::restore_pending_list_flip`].
+    /// The originating list can still take its record during the claim.
+    /// Return claims that could not be promoted via [`HostHeap::restore_pending_list_flip`].
     pub(crate) fn take_pending_list_flips(&self) -> Vec<PendingListFlip> {
-        if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            return Vec::new();
-        }
-        let own = std::ptr::from_ref(self) as usize;
-        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-        let (mine, rest): (Vec<PendingListFlip>, Vec<PendingListFlip>) =
-            pending.drain(..).partition(|p| p.flip.heap == own);
-        *pending = rest;
-        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
-        mine
+        claim_pending_list_flips(std::ptr::from_ref(self) as usize)
     }
 
-    /// Re-queues an unpromoted deferred flip drained by
-    /// [`HostHeap::take_pending_list_flips`] so its originating command list
-    /// still flips it out of `neutral()` once submitted.
+    /// Makes an unpromoted flip eligible for another bake attempt if its
+    /// originating command list has not already submitted or dropped it.
     pub(crate) fn restore_pending_list_flip(&self, item: PendingListFlip) {
-        let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-        pending.push(item);
-        PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
+        item.restore();
     }
 
     /// Whether title descriptor slot `handle` still holds record `key`.
@@ -8097,70 +8122,61 @@ mod zero_alloc_tests {
 mod bake_flip_tests {
     use super::*;
 
+    fn register(heap: usize, index: u32) -> PendingFlipGuard {
+        PendingFlipGuard::register((1, 1), Flip {
+            after: 0, heap, index, handle: 0, key: 11, late: Some(1),
+        })
+    }
+
     #[test]
     fn pending_list_flips_promote_once_and_clean_up() {
-        let heap = 0xdead_beefusize;
-        let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        {
-            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            pending.push(PendingListFlip {
-                id: id1,
-                origin: (1, 1),
-                flip: Flip { after: 0, heap, index: 7, handle: 0, key: 11, late: Some(1) },
-            });
-            pending.push(PendingListFlip {
-                id: id2,
-                origin: (2, 1),
-                flip: Flip { after: 0, heap, index: 8, handle: 0, key: 12, late: Some(1) },
-            });
-            PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
-        }
-        let taken = take_pending_list_flip(id1).expect("id1 should be present");
-        assert_eq!(taken.index, 7);
-        assert!(take_pending_list_flip(id1).is_none(), "second take must be a no-op");
-        remove_pending_list_flip(id2);
-        assert!(take_pending_list_flip(id2).is_none(), "removed entry must be gone");
+        let origin = register(0xdead_beef, 7);
+        assert_eq!(origin.take().unwrap().index, 7);
+        assert!(origin.take().is_none());
+        let dropped = register(0xdead_beef, 8);
+        let id = dropped.0;
+        drop(dropped);
+        assert!(take_pending_list_flip(id).is_none());
     }
 
     #[test]
     fn deferred_flip_closure_keeps_pending_entry_alive_until_called_or_dropped() {
-        let heap = 0xcafe_babeusize;
-        let id1 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let id2 = NEXT_PENDING_FLIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        {
-            let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            for (id, idx) in [(id1, 10), (id2, 11)] {
-                pending.push(PendingListFlip {
-                    id,
-                    origin: (3, 1),
-                    flip: Flip { after: 0, heap, index: idx, handle: 0, key: 20, late: Some(1) },
-                });
-            }
-            PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
-        }
-        struct TestGuard(u64);
-        impl TestGuard {
-            fn id(&self) -> u64 {
-                self.0
-            }
-        }
-        impl Drop for TestGuard {
-            fn drop(&mut self) {
-                remove_pending_list_flip(self.0);
-            }
-        }
-        let make_cb = |id: u64| -> Box<dyn Fn() -> Option<u32> + Send + 'static> {
-            let guard = TestGuard(id);
-            Box::new(move || take_pending_list_flip(guard.id()).map(|f| f.index))
+        let heap = 0xcafe_babe;
+        let make_cb = |guard: PendingFlipGuard| -> Box<dyn Fn() -> Option<u32> + Send> {
+            Box::new(move || guard.take().map(|flip| flip.index))
         };
-        let cb1 = make_cb(id1);
-        let cb2 = make_cb(id2);
-        // Must still be present after make_cb returns (guard moved, not dropped).
+        let first = register(heap, 10);
+        let second = register(heap, 11);
+        let id = second.0;
+        let cb1 = make_cb(first);
+        let cb2 = make_cb(second);
         assert_eq!(cb1(), Some(10));
         assert_eq!(cb1(), None);
         drop(cb2);
-        assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+        assert!(take_pending_list_flip(id).is_none());
+    }
+
+    #[test]
+    fn restoring_a_bake_claim_does_not_resurrect_a_finished_origin() {
+        let heap = 0xcafe_f00d;
+        let submitting = register(heap, 1);
+        let dropping = register(heap, 2);
+        let open = register(heap, 3);
+        let [submitted, dropped, retry] = claim_pending_list_flips(heap).try_into().ok().unwrap();
+        assert!(claim_pending_list_flips(heap).is_empty());
+
+        // The list can submit or be reset while the bake checks the texture.
+        assert_eq!(submitting.take().unwrap().index, 1);
+        drop(dropping);
+        submitted.restore();
+        dropped.restore();
+        retry.restore();
+
+        let [retry]: [PendingListFlip; 1] = claim_pending_list_flips(heap).try_into().ok().unwrap();
+        assert_eq!(retry.index(), 3);
+        // A completed bake consumes its claim, so the origin has no flip left.
+        drop(retry);
+        assert!(open.take().is_none());
     }
 }
 
