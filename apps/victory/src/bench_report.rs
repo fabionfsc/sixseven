@@ -7,6 +7,8 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 
 const MIB: f64 = (1 << 20) as f64;
+// Subtracting two rounded CSV times can place an interval one microsecond early.
+const START_ROUNDING_MS: f64 = 0.001_001;
 
 struct Csv<'a> {
     headers: Vec<&'a str>,
@@ -256,6 +258,7 @@ struct Memory {
     min_system_commit_limit: Option<u64>,
     min_system_commit_headroom: Option<u64>,
     peak_working_set: Option<u64>,
+    cpu: CpuSamples,
     peak_private: Option<u64>,
     min_dxgi_local_budget: Option<u64>,
     min_effective_local_budget: Option<u64>,
@@ -273,6 +276,25 @@ struct Memory {
     peak_texture_backing: Option<u64>,
     peak_texture_resting: Option<u64>,
     peak_texture_free: Option<(u64, u64)>,
+}
+
+#[derive(Default)]
+struct CpuSamples {
+    weighted: f64,
+    covered_ms: f64,
+    peak: Option<f64>,
+}
+
+impl CpuSamples {
+    fn record(&mut self, percent: f64, interval_ms: f64) {
+        self.weighted += percent * interval_ms;
+        self.covered_ms += interval_ms;
+        self.peak = Some(self.peak.map_or(percent, |peak| peak.max(percent)));
+    }
+
+    fn mean(&self) -> Option<f64> {
+        (self.covered_ms > 0.0).then(|| self.weighted / self.covered_ms)
+    }
 }
 
 #[derive(Default)]
@@ -340,6 +362,7 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
     let system_commit_limit = csv.column("system_commit_limit_bytes").ok();
     let private = csv.column("process_private_commit_bytes")?;
     let working_set = csv.column("process_working_set_bytes").ok();
+    let cpu = csv.column("process_cpu_pct").ok().zip(csv.column("process_cpu_interval_ms").ok());
     let local = csv.column("dxgi_local_used_bytes")?;
     let shared = csv.column("dxgi_shared_used_bytes")?;
     let local_budget = csv.column("effective_local_budget_bytes")?;
@@ -369,6 +392,17 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
         let time = milliseconds(row[elapsed])?;
         if !(start..=end).contains(&time) {
             continue;
+        }
+        if let Some((percent, interval)) = cpu
+            && !row[percent].is_empty()
+            && !row[interval].is_empty()
+        {
+            let percent: f64 = row[percent].parse().context("invalid process CPU percentage")?;
+            ensure!((0.0..=100.0).contains(&percent), "invalid process CPU percentage {percent}");
+            let interval_ms = milliseconds(row[interval])?;
+            if interval_ms > 0.0 && time - interval_ms + START_ROUNDING_MS >= start {
+                out.cpu.record(percent, interval_ms);
+            }
         }
         let bytes = |column: usize| -> Result<Option<u64>> {
             let value = row[column];
@@ -533,9 +567,6 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let mut allocation_oom = [None::<u64>; ALLOCATION_OOM_COLUMNS.len()];
     let mut reclaimed_bytes = [None::<u64>; RECLAIM_BYTES_COLUMNS.len()];
     let mut texture_activity = [None::<u64>; TEXTURE_ACTIVITY_COLUMNS.len()];
-    // Both CSV times are rounded to microseconds, so their difference can
-    // be one microsecond below the written time of the previous present.
-    const START_ROUNDING_MS: f64 = 0.001_001;
     for frame in frames.iter().filter(|frame| {
         frame.elapsed_ms > start
             && frame.elapsed_ms <= end
@@ -849,6 +880,9 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         m.and_then(get)
             .map_or_else(|| "—".into(), |bytes| format!("{:.1}", bytes as f64 / MIB))
     };
+    let cpu_metric = |m: Option<&Memory>, get: fn(&CpuSamples) -> Option<f64>| {
+        m.and_then(|m| get(&m.cpu)).map_or_else(|| "—".into(), |value| format!("{value:.2}"))
+    };
     let pressure = |m: Option<&Memory>, get: fn(&Memory) -> &BudgetSamples| {
         m.map(get)
             .filter(|m| m.count > 0)
@@ -899,6 +933,10 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         mib(a, |m| m.peak_working_set),
         mib(b, |m| m.peak_working_set),
     );
+    row("Mean process CPU (%)", cpu_metric(a, CpuSamples::mean), cpu_metric(b, CpuSamples::mean));
+    row("Peak sampled process CPU (%)", cpu_metric(a, |cpu| cpu.peak), cpu_metric(b, |cpu| cpu.peak));
+    let cpu_seconds = |cpu: &CpuSamples| cpu.peak.map(|_| cpu.covered_ms / 1000.0);
+    row("Process CPU coverage (s)", cpu_metric(a, cpu_seconds), cpu_metric(b, cpu_seconds));
     row(
         "Peak private commit (MiB)",
         mib(a, |m| m.peak_private),
@@ -1416,6 +1454,7 @@ mod tests {
         );
         assert_eq!(out.peak_shared, Some(2));
         assert_eq!(out.peak_working_set, None);
+        assert_eq!(out.cpu.mean(), None);
         assert_eq!(out.peak_system_commit, None);
         assert_eq!(out.min_system_commit_limit, None);
         assert_eq!(out.min_system_commit_headroom, None);
@@ -1429,6 +1468,25 @@ mod tests {
             parse_memory(text, 1000.0, 1000.0).unwrap().peak_shared,
             Some(0)
         );
+    }
+
+    #[test]
+    fn process_cpu_uses_complete_intervals_and_weights_by_duration() {
+        let capture = concat!(
+            "elapsed_ms,physical_available_bytes,commit_available_bytes,process_private_commit_bytes,dxgi_local_used_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,pressure,critical,process_cpu_pct,process_cpu_interval_ms\n",
+            "0,,,,,,,0,0,,\n",
+            "1000,,,,,,,0,0,80,1000\n",
+            "2000,,,,,,,0,0,20,1000\n",
+            "3000,,,,,,,0,0,,\n",
+            "5000,,,,,,,0,0,40,3000\n",
+            "6000,,,,,,,0,0,0,1000\n",
+        );
+        let cpu = parse_memory(capture, 1000.0, 5000.0).unwrap().cpu;
+        assert_eq!((cpu.mean(), cpu.peak, cpu.covered_ms), (Some(35.0), Some(40.0), 4000.0));
+        let cpu = parse_memory(capture, 2001.0, 5000.0).unwrap().cpu;
+        assert_eq!((cpu.mean(), cpu.peak), (None, None));
+        let cpu = parse_memory(capture, 5000.0, 6000.0).unwrap().cpu;
+        assert_eq!((cpu.mean(), cpu.peak), (Some(0.0), Some(0.0)));
     }
 
     #[test]
