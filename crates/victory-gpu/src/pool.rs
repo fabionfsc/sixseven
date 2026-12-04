@@ -133,16 +133,17 @@ fn reclaim_pool<B: Clone>(pool: &Mutex<Pool<B>>, tick: u64, limit: usize) -> u64
 }
 
 fn spare_limits([local, host_memory]: [Option<[u64; 2]>; 2], keep: bool, pressure: bool, critical: bool) -> [usize; 2] {
+    use crate::residency::segment_at_or_above;
+
     let keep = keep && !pressure;
-    let host_usage = crate::residency::shared_budget_usage_pct(host_memory).unwrap_or(0);
-    let host_limit = if critical || host_usage >= 100 {
+    let host_limit = if critical || segment_at_or_above(host_memory, 100) == Some(true) {
         0
-    } else if pressure || host_usage >= 85 {
+    } else if pressure || segment_at_or_above(host_memory, 85) == Some(true) {
         1
     } else {
         spares(host_memory, keep)
     };
-    let local_limit = if crate::residency::shared_budget_usage_pct(local).is_some_and(|usage| usage >= 100) {
+    let local_limit = if segment_at_or_above(local, 100) == Some(true) {
         0
     } else {
         spares(local, keep)
@@ -1316,6 +1317,9 @@ mod tests {
         assert_eq!(spare_limits([roomy, roomy], true, false, false), [SPARE_KEPT, SPARE_KEPT]);
         assert_eq!(spare_limits([full, full], true, false, false), [0, 0]);
         assert_eq!(spare_limits([full, roomy], true, false, false), [0, SPARE_KEPT]);
+        assert_eq!(spare_limits([Some([0, 10]), roomy], true, false, false), [0, SPARE_KEPT]);
+        assert_eq!(spare_limits([roomy, Some([0, 10])], true, false, false), [SPARE_KEPT, 0]);
+        assert_eq!(spare_limits([Some([0, 0]), Some([0, 0])], true, false, false), [SPARE, SPARE]);
         assert_eq!(spare_limits([None, roomy], true, false, false), [SPARE, SPARE_KEPT]);
         assert_eq!(spare_limits([roomy, roomy], false, false, false), [SPARE, SPARE]);
         assert_eq!(spare_limits([roomy, roomy], true, true, false), [SPARE, 1]);

@@ -21,9 +21,10 @@ pub(crate) fn available_memory() -> Option<[u64; 2]> {
     memory_status().map(|status| [status.ullAvailPhys, status.ullAvailPageFile])
 }
 
-pub(crate) fn shared_budget_usage_pct(memory: Option<[u64; 2]>) -> Option<u128> {
-    let [budget, used] = memory?;
-    (u128::from(used) * 100).checked_div(u128::from(budget))
+/// A zero budget with nonzero usage is over budget at every threshold.
+pub(crate) fn segment_at_or_above(memory: Option<[u64; 2]>, percent: u8) -> Option<bool> {
+    let [budget, used] = memory.filter(|&reading| reading != [0, 0])?;
+    Some(u128::from(used) * 100 >= u128::from(budget) * u128::from(percent))
 }
 
 pub(crate) fn host_buffer_budget(
@@ -43,7 +44,7 @@ pub(crate) fn host_buffer_budget(
 }
 
 fn next_host_buffer_pressure(was: bool, memory: Option<[u64; 2]>) -> bool {
-    shared_budget_usage_pct(memory).map_or(was, |usage| usage >= if was { 75 } else { 85 })
+    segment_at_or_above(memory, if was { 75 } else { 85 }).unwrap_or(was)
 }
 
 pub(crate) fn refresh_host_buffer_pressure(memory: Option<[u64; 2]>) {
@@ -55,10 +56,10 @@ pub(crate) fn host_buffer_pressured() -> bool {
 }
 
 pub(crate) fn host_cache_idle_ms(memory: Option<[u64; 2]>) -> Option<u64> {
-    match shared_budget_usage_pct(memory)? {
-        85.. => Some(HOST_CACHE_PRESSURE_IDLE_MS),
-        75..=84 => Some(5_000),
-        _ => None,
+    if segment_at_or_above(memory, 85)? {
+        Some(HOST_CACHE_PRESSURE_IDLE_MS)
+    } else {
+        segment_at_or_above(memory, 75)?.then_some(5_000)
     }
 }
 
@@ -165,10 +166,10 @@ fn has_growth_reserve(total: u64, physical: u64, commit: u64, bytes: u64) -> boo
     charge <= physical.saturating_sub(physical_reserve).min(commit.saturating_sub(commit_reserve))
 }
 
-/// Reserve room for required uploads in the DXGI segment that backs staging.
-/// An unavailable budget leaves the RAM and commit checks in charge.
+/// Keep room for required uploads when speculative staging needs new backing.
+/// An unavailable or all-zero sample leaves the RAM and commit checks in charge.
 pub(crate) fn staging_fits_segment_budget(memory: Option<[u64; 2]>, bytes: u64) -> bool {
-    let Some([budget, used]) = memory.filter(|&[budget, _]| budget != 0) else {
+    let Some([budget, used]) = memory.filter(|&reading| reading != [0, 0]) else {
         return true;
     };
     let Some(charge) = bytes.checked_next_multiple_of(64 << 10) else {
@@ -357,7 +358,8 @@ mod tests {
     fn host_cache_idle_time_uses_the_budget_of_its_backing_segment() {
         let discrete = |shared| host_cache_idle_ms(host_buffer_budget(Some(false), || shared, || Some([1000, 1100])));
         assert_eq!(discrete(None), None);
-        assert_eq!(discrete(Some([0, 10])), None);
+        assert_eq!(discrete(Some([0, 0])), None);
+        assert_eq!(discrete(Some([0, 10])), Some(HOST_CACHE_PRESSURE_IDLE_MS));
         assert_eq!(discrete(Some([1000, 749])), None);
         assert_eq!(discrete(Some([1000, 750])), Some(5_000));
         assert_eq!(discrete(Some([1000, 849])), Some(5_000));
@@ -370,6 +372,18 @@ mod tests {
         assert_eq!(uma(Some([1000, 750])), Some(5_000));
         assert_eq!(uma(Some([1000, 849])), Some(5_000));
         assert_eq!(uma(Some([1000, 850])), Some(2_000));
+    }
+
+    #[test]
+    fn exhausted_segment_defers_staging_growth_until_budget_returns() {
+        let exhausted = Some([0, 10 * MIB]);
+        assert!(next_host_buffer_pressure(false, exhausted));
+        assert!(next_host_buffer_pressure(true, Some([0, 0])));
+        assert!(!staging_fits_segment_budget(exhausted, MIB));
+        assert!(staging_fits_segment_budget(Some([0, 0]), MIB));
+        let recovered = Some([128 * MIB, 10 * MIB]);
+        assert!(!next_host_buffer_pressure(true, recovered));
+        assert!(staging_fits_segment_budget(recovered, MIB));
     }
 
     #[test]
