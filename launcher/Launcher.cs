@@ -647,7 +647,7 @@ namespace SixSeven
             var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string adapter = (Environment.GetEnvironmentVariable("VICTORY_ADAPTER") ?? "").Trim();
             if (adapter.Length > 0) env["VICTORY_ADAPTER"] = adapter;
-            foreach (string raw in store.Get("extra", "").Split('\n'))
+            foreach (string raw in store.Get("extra", "").Split(new[] { '\n' }))
             {
                 string line = raw.Trim();
                 int eq = line.IndexOf('=');
@@ -1770,7 +1770,8 @@ namespace SixSeven
                 d.ShowNewFolderButton = true;
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 string chosen = Path.GetFullPath(d.SelectedPath);
-                bool isDefault = string.Equals(chosen.TrimEnd(Path.DirectorySeparatorChar), Settings.DefaultCacheDir.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
+                char[] separators = { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
+                bool isDefault = string.Equals(chosen.TrimEnd(separators), Settings.DefaultCacheDir.TrimEnd(separators), StringComparison.OrdinalIgnoreCase);
                 store.Set("cache_dir", isDefault ? "" : chosen);
                 store.Save();
                 ShowPaths();
@@ -1968,7 +1969,7 @@ namespace SixSeven
         internal static string QuotePath(string path)
         {
             // A trailing backslash must be escaped so it cannot escape the closing quote.
-            int trailing = path.Length - path.TrimEnd('\\').Length;
+            int trailing = path.Length - path.TrimEnd(new[] { '\\' }).Length;
             return "\"" + path + new string('\\', trailing) + "\"";
         }
 
