@@ -2,6 +2,11 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.25
+
+- Log long shader preparation, pipeline waits, and D3D12 pipeline operations separately when Performance CSV is enabled (`5a7428`).
+- Keep failed pipeline warm-up attempts eligible for retry by recording only successful builds (`e7c365`).
+
 ## v0.1.0-preview.24
 
 - Use SixSeven names for the runtime, launcher settings, switches, scripts and configuration files. Save data defaults to `%LOCALAPPDATA%\sixseven\data` (`6b1b3b`).
