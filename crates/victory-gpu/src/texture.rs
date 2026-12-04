@@ -312,7 +312,7 @@ fn drain_idle_alias_buffers(
     map: &mut HashMap<usize, Arc<Through>>,
     now: u64,
     idle_ms: u64,
-) -> Vec<Arc<Through>> {
+) -> DetachedBuffers<Through> {
     drain_unshared(map, |entry| {
         crate::host::long_ago_at(now, entry.used.load(Ordering::Relaxed), idle_ms, IDLE_STAGING_FRAMES)
             && crate::host::references(&entry.buffer) == 1
@@ -744,28 +744,54 @@ pub(crate) fn let_go() -> [u64; 2] {
 
 const IDLE_STAGING_FRAMES: u64 = 4;
 
+struct DetachedBuffers<T> {
+    inline: [Option<Arc<T>>; 8],
+    extra: Vec<Arc<T>>,
+}
+
+impl<T> DetachedBuffers<T> {
+    fn iter(&self) -> impl Iterator<Item = &Arc<T>> {
+        self.inline.iter().flatten().chain(&self.extra)
+    }
+
+    fn len(&self) -> usize {
+        self.inline.iter().flatten().count() + self.extra.len()
+    }
+}
+
 fn drain_unshared<T>(
     map: &mut HashMap<usize, Arc<T>>,
     eligible: impl Fn(&T) -> bool,
-) -> Vec<Arc<T>> {
-    let mut gone = Vec::new();
-    if map.is_empty() {
-        return gone;
-    }
+) -> DetachedBuffers<T> {
+    drain_unshared_with(map, eligible, |extra| extra.try_reserve(1).is_ok())
+}
+
+fn drain_unshared_with<T>(
+    map: &mut HashMap<usize, Arc<T>>,
+    eligible: impl Fn(&T) -> bool,
+    mut reserve_extra: impl FnMut(&mut Vec<Arc<T>>) -> bool,
+) -> DetachedBuffers<T> {
+    let mut gone = DetachedBuffers { inline: std::array::from_fn(|_| None), extra: Vec::new() };
     let mut idle = map.extract_if(|_, entry| Arc::strong_count(entry) == 1 && eligible(entry));
-    while gone.try_reserve(1).is_ok() {
+    // An OOM retry can release several buffers even if the temporary vector
+    // cannot grow. Reserve the overflow slots before removing more entries.
+    for slot in &mut gone.inline {
+        let Some((_, staging)) = idle.next() else { return gone };
+        *slot = Some(staging);
+    }
+    while reserve_extra(&mut gone.extra) {
         let Some((_, staging)) = idle.next() else { break };
-        gone.push(staging);
+        gone.extra.push(staging);
     }
     gone
 }
 
-fn drop_idle_staging(gone: Vec<Arc<Staging>>) -> u64 {
+fn drop_idle_staging(gone: DetachedBuffers<Staging>) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
-    if gone.is_empty() {
+    let count = gone.len() as u64;
+    if count == 0 {
         return 0;
     }
-    let count = gone.len() as u64;
     // A pooled piece returns to its quarantine. Its backing has not been freed.
     let (bytes, dedicated) = gone.iter().fold((0, 0), |(bytes, dedicated), staging| {
         let released = if staging._piece.is_none() { staging.bytes } else { 0 };
@@ -811,6 +837,20 @@ fn staging_drain_keeps_referenced_and_ineligible_entries() {
     assert!(!staging.contains_key(&0));
     assert!(Arc::ptr_eq(&staging[&1], &in_use));
     assert!(!*staging[&2]);
+}
+
+#[test]
+fn staging_drain_reclaims_buffers_when_temporary_storage_cannot_grow() {
+    let live = Arc::new(true);
+    let mut staging: HashMap<_, _> = (0..10).map(|key| (key, Arc::new(true))).collect();
+    staging.insert(10, live.clone());
+    staging.insert(11, Arc::new(false));
+    let gone = drain_unshared_with(&mut staging, |&eligible| eligible, |_| false);
+    assert_eq!((gone.len(), gone.extra.capacity()), (8, 0));
+    assert_eq!(staging.len(), 4, "unhandled idle entries remain eligible for the next pass");
+    assert!(Arc::ptr_eq(&staging[&10], &live));
+    assert!(!*staging[&11]);
+    assert_eq!(drain_unshared(&mut staging, |&eligible| eligible).len(), 2);
 }
 
 #[test]
