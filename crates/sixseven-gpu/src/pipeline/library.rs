@@ -480,6 +480,12 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
+
+/// Keep opaque driver blobs apart by translator build. The title pipeline
+/// journals stay at the root and remain available to the warm-up tools.
+fn library_dir(root: &std::path::Path, translator: &str) -> PathBuf {
+    root.join("host-library").join(translator)
+}
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
@@ -488,7 +494,10 @@ fn library() -> Option<&'static Library> {
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
+            let blob = DIR.get().map_or(Blob::None, |root| {
+                let dir = library_dir(root, env!("SIXSEVEN_TRANSLATOR"));
+                Blob::of(&dir)
+            });
             let library = open(&device, blob);
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
@@ -772,7 +781,9 @@ fn save_to(dir: &std::path::Path, library: &Library) -> std::io::Result<()> {
     let bytes = if library.added.load(Ordering::Relaxed) == 0 {
         0
     } else {
-        let (bytes, in_place) = write_library(dir, &library.added, |file| {
+        let blob_dir = library_dir(dir, env!("SIXSEVEN_TRANSLATOR"));
+        std::fs::create_dir_all(&blob_dir)?;
+        let (bytes, in_place) = write_library(&blob_dir, &library.added, |file| {
             let _all = one_call();
             // No store between asking the size and writing; loads go on.
             let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
@@ -1128,6 +1139,30 @@ mod tests {
             }
             assert_eq!(name("compute", &[], &[&shader], ""), expected.finalize().to_hex()[..32]);
         }
+    }
+
+    #[test]
+    fn pipeline_blob_selection_is_scoped_to_the_translator() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = |translator| library_dir(root.path(), translator);
+        let original = dir("original");
+        let updated = dir("updated");
+        std::fs::write(root.path().join(LIBRARY_FILE), b"unversioned").unwrap();
+        std::fs::create_dir_all(&original).unwrap();
+        std::fs::write(original.join(LIBRARY_FILE), b"old snapshot").unwrap();
+        std::fs::write(original.join(NEXT_FILE), b"pending old snapshot").unwrap();
+        assert!(matches!(Blob::of(&updated), Blob::None));
+        assert!(original.join(NEXT_FILE).is_file());
+        std::fs::create_dir_all(&updated).unwrap();
+        let added = AtomicU64::new(1);
+        write_library(&updated, &added, |file| {
+            let snapshot = b"updated snapshot";
+            file.write_all(snapshot)?;
+            Ok((snapshot.len(), 1))
+        }).unwrap();
+        assert_eq!(Blob::of(&updated).bytes(), b"updated snapshot");
+        assert_eq!(Blob::of(&original).bytes(), b"pending old snapshot");
+        assert_eq!(std::fs::read(root.path().join(LIBRARY_FILE)).unwrap(), b"unversioned");
     }
 
     #[test]
