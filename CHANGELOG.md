@@ -2,6 +2,13 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.21
+
+- Fix launcher startup and Play compatibility with .NET Framework and log failed startups (`2001f0`, `6031a1`).
+- Store new default shader and pipeline caches under `%LOCALAPPDATA%\sixseven\cache` (`637cbe`).
+- Record system details, process CPU use and allocation reclaim time in opt-in Performance CSV captures (`11a269`).
+- Report net process commit and DXGI memory changes in benchmark windows (`8b0f8b`).
+
 ## v0.1.0-preview.20
 
 - Report sampled alias buffer cache usage in Memory CSV and benchmark reports (`dd2189`).
