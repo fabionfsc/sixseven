@@ -244,6 +244,8 @@ fn staging_lock_counts_backing_and_time_separately() {
 /// texture's layout first.
 struct Through {
     buffer: ID3D12Resource,
+    bytes: u64,
+    used: AtomicU64,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -260,6 +262,55 @@ unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+
+fn drain_idle_alias_buffers(
+    map: &mut HashMap<usize, Arc<Through>>,
+    now: u64,
+    idle_ms: u64,
+) -> Vec<Arc<Through>> {
+    drain_unshared(map, |entry| {
+        crate::host::long_ago_at(now, entry.used.load(Ordering::Relaxed), idle_ms, IDLE_STAGING_FRAMES)
+            && crate::host::references(&entry.buffer) == 1
+    })
+}
+
+/// Reclaim only buffers no recording or command list still holds.
+pub(crate) fn trim_idle_alias_buffers(idle_ms: u64) -> u64 {
+    let Ok(mut table) = THROUGH.try_lock() else { return 0 };
+    let Some(map) = table.as_mut() else { return 0 };
+    let gone = drain_idle_alias_buffers(map, crate::host::moment(), idle_ms);
+    drop(table);
+    let bytes = gone.iter().map(|entry| entry.bytes).sum();
+    drop(gone);
+    bytes
+}
+
+#[cfg(test)]
+pub(crate) fn test_alias_buffer_reclaim(host: &crate::host::Host) {
+    let bytes = 64 << 10;
+    let old = (4 << 32) | 10;
+    let now = (8 << 32) | 30;
+    let buffer = || Arc::new(Through {
+        buffer: host.uav_buffer(bytes).unwrap(),
+        bytes,
+        used: AtomicU64::new(old),
+        parts: Vec::new(),
+    });
+    let recording = buffer();
+    let list = host.new_list().unwrap();
+    let listed = buffer();
+    list.keep(&listed.buffer);
+    let recent = buffer();
+    recent.used.store(now, Ordering::Relaxed);
+    let mut map = HashMap::from([(0, buffer()), (1, recording.clone()), (2, listed), (3, recent)]);
+    assert_eq!(drain_idle_alias_buffers(&mut map, now, 2_000).len(), 1);
+    assert!(!map.contains_key(&0));
+    assert_eq!(map.len(), 3);
+    drop(recording);
+    drop(list);
+    assert_eq!(drain_idle_alias_buffers(&mut map, now, 2_000).len(), 2);
+    assert!(map.contains_key(&3));
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::copy_alias`), up to date
@@ -363,6 +414,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    bytes: bytes[0],
+                    used: AtomicU64::new(crate::host::moment()),
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
@@ -370,6 +423,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
+    through.used.fetch_max(crate::host::moment(), Ordering::Relaxed);
     let first = list.first_use(placed as usize);
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
@@ -630,7 +684,7 @@ pub(crate) fn let_go() -> [u64; 2] {
 
 const IDLE_STAGING_FRAMES: u64 = 4;
 
-fn drain_idle_staging<T>(
+fn drain_unshared<T>(
     map: &mut HashMap<usize, Arc<T>>,
     eligible: impl Fn(&T) -> bool,
 ) -> Vec<Arc<T>> {
@@ -638,8 +692,7 @@ fn drain_idle_staging<T>(
     if map.is_empty() {
         return gone;
     }
-    // Command lists retain their staging state until reset.
-    let mut idle = map.extract_if(|_, staging| Arc::strong_count(staging) == 1 && eligible(staging));
+    let mut idle = map.extract_if(|_, entry| Arc::strong_count(entry) == 1 && eligible(entry));
     while gone.try_reserve(1).is_ok() {
         let Some((_, staging)) = idle.next() else { break };
         gone.push(staging);
@@ -678,7 +731,7 @@ fn staging_idle(staging: &Staging, idle_ms: u64) -> bool {
 pub(crate) fn reclaim_idle_staging() -> u64 {
     let Ok(mut table) = STAGING.try_lock() else { return 0 };
     let Some(map) = table.as_mut() else { return 0 };
-    let gone = drain_idle_staging(map, |s| {
+    let gone = drain_unshared(map, |s| {
         s._piece.is_none() && staging_idle(s, crate::residency::HOST_CACHE_PRESSURE_IDLE_MS)
     });
     drop(table);
@@ -693,7 +746,7 @@ fn staging_drain_keeps_referenced_and_ineligible_entries() {
         (1, Arc::clone(&in_use)),
         (2, Arc::new(false)),
     ]);
-    let gone = drain_idle_staging(&mut staging, |&eligible| eligible);
+    let gone = drain_unshared(&mut staging, |&eligible| eligible);
     assert_eq!(gone.len(), 1);
     assert!(!staging.contains_key(&0));
     assert!(Arc::ptr_eq(&staging[&1], &in_use));
@@ -718,7 +771,7 @@ pub(crate) fn let_go_idle(host_cache_idle_ms: Option<u64>) {
         .min(host_cache_idle_ms.unwrap_or(u64::MAX));
     let mut table = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = table.as_mut() else { return };
-    let gone = drain_idle_staging(map, |s| staging_idle(s, idle_ms));
+    let gone = drain_unshared(map, |s| staging_idle(s, idle_ms));
     drop(table);
     drop_idle_staging(gone);
 }
@@ -808,13 +861,12 @@ pub(crate) fn forget(resource: usize) {
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
     }
+    drop(set);
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
     HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
-    let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(through) = through.as_mut() {
-        through.remove(&resource);
-    }
+    let removed = THROUGH.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|map| map.remove(&resource));
+    drop(removed);
 }
 
 /// Whether `resource`'s host copy takes its contents from title memory:

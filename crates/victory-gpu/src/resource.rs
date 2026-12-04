@@ -6017,6 +6017,7 @@ float4 lit() : SV_Target { return 1.0; }
             );
             return;
         };
+        crate::texture::test_alias_buffer_reclaim(host);
         // 256x256 BC7, nine levels, 4 KiB blocks.
         let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
         let whole = placed_bytes(&desc).unwrap();

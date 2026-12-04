@@ -598,6 +598,12 @@ fn sweep() {
     let host_cache_idle_ms = crate::residency::host_cache_idle_ms(host_memory);
     let copy_pool_bytes = crate::shadow::let_go_idle(urgent, host_cache_idle_ms);
     crate::texture::let_go_idle(host_cache_idle_ms);
+    let alias_idle_ms = vram_idle_ms(local.map(|[budget, used]| [budget, used, 0, 0]));
+    let alias_idle_ms = if urgent { alias_idle_ms.min(crate::residency::HOST_CACHE_PRESSURE_IDLE_MS) } else { alias_idle_ms };
+    let alias_bytes = crate::texture::trim_idle_alias_buffers(alias_idle_ms);
+    if alias_bytes != 0 {
+        trail(|| format!("released {} KiB of idle alias buffers", alias_bytes >> 10));
+    }
     crate::resource::let_go_idle(shared, began.is_some());
     if urgent {
         URGENT_SWEEPS.fetch_add(1, Ordering::Relaxed);
@@ -3384,14 +3390,15 @@ fn reclaim_for_allocation(operation: &str) -> bool {
     let idle_lists = crate::list::trim_idle_lists(true);
     let bytes = bytes + crate::ahead::discard_idle_buffers() as u64 * crate::ahead::SIZE;
     let staging_bytes = crate::texture::reclaim_idle_staging();
+    let alias_bytes = crate::texture::trim_idle_alias_buffers(crate::residency::HOST_CACHE_PRESSURE_IDLE_MS);
     let idle_copies_bytes = crate::shadow::reclaim_idle_copies();
     let idle_heap_bytes = crate::pool::reclaim_idle_blocks();
-    OOM_IDLE_POOL_BYTES.fetch_add(bytes + staging_bytes + idle_heap_bytes, Ordering::Relaxed);
+    OOM_IDLE_POOL_BYTES.fetch_add(bytes + staging_bytes + alias_bytes + idle_heap_bytes, Ordering::Relaxed);
     OOM_COPY_POOL_BYTES.fetch_add(idle_copies_bytes, Ordering::Relaxed);
-    if bytes == 0 && staging_bytes == 0 && idle_copies_bytes == 0 && idle_heap_bytes == 0 && preludes == 0 && idle_lists == 0 {
+    if bytes == 0 && staging_bytes == 0 && alias_bytes == 0 && idle_copies_bytes == 0 && idle_heap_bytes == 0 && preludes == 0 && idle_lists == 0 {
         return false;
     }
-    tracing::info!(operation, bytes, staging_bytes, idle_copies_bytes, idle_heap_bytes, preludes, idle_lists, "released idle resources before retrying a D3D12 allocation");
+    tracing::info!(operation, bytes, staging_bytes, alias_bytes, idle_copies_bytes, idle_heap_bytes, preludes, idle_lists, "released idle resources before retrying a D3D12 allocation");
     true
 }
 
