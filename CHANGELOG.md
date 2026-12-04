@@ -2,6 +2,11 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.24
+
+- Use SixSeven names for the runtime, launcher settings, switches, scripts and configuration files. Save data defaults to `%LOCALAPPDATA%\sixseven\data` (`6b1b3b`).
+- Continue reclaiming idle textures when the candidate sort cannot allocate memory, and skip local selection when the reclaim target is zero (`dcb6ce`).
+
 ## v0.1.0-preview.23
 
 - Reclaim idle staging and exact-view buffers without adding temporary heap allocations to the normal reclaim batch (`0b4b65`, `bd083a`).
