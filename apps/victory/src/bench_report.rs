@@ -262,6 +262,7 @@ struct Memory {
     peak_pools: [Option<u64>; 6],
     peak_tile_heap: Option<u64>,
     peak_mapped_tiles: Option<u64>,
+    peak_cached_alias_buffers: Option<u64>,
     peak_attached_snapshots: Option<u64>,
     peak_texture_backing: Option<u64>,
     peak_texture_resting: Option<u64>,
@@ -316,6 +317,7 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
     let shared_budget = csv.column("dxgi_shared_budget_bytes").ok();
     let tile_heap = csv.column("tile_heap_bytes").ok();
     let mapped_tiles = csv.column("mapped_tile_bytes").ok();
+    let alias_buffers = csv.column("cached_alias_buffer_bytes").ok();
     let attached_snapshots = csv.column("attached_snapshot_bytes").ok();
     let texture_backing = csv.column("texture_pool_backing_bytes").ok();
     let texture_resting = csv.column("texture_pool_resting_bytes").ok();
@@ -383,6 +385,8 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
         out.peak_shared = max(out.peak_shared, shared_used);
         out.peak_tile_heap = max(out.peak_tile_heap, tile_heap.map(bytes).transpose()?.flatten());
         out.peak_mapped_tiles = max(out.peak_mapped_tiles, mapped_tiles.map(bytes).transpose()?.flatten());
+        out.peak_cached_alias_buffers =
+            max(out.peak_cached_alias_buffers, alias_buffers.map(bytes).transpose()?.flatten());
         out.peak_attached_snapshots = max(
             out.peak_attached_snapshots,
             attached_snapshots.map(bytes).transpose()?.flatten(),
@@ -927,6 +931,15 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         mib(a, |m| m.peak_mapped_tiles),
         mib(b, |m| m.peak_mapped_tiles),
     );
+    if a.is_some_and(|m| m.peak_cached_alias_buffers.is_some())
+        || b.is_some_and(|m| m.peak_cached_alias_buffers.is_some())
+    {
+        row(
+            "Peak cached alias buffers (MiB)",
+            mib(a, |m| m.peak_cached_alias_buffers),
+            mib(b, |m| m.peak_cached_alias_buffers),
+        );
+    }
     row(
         "Peak idle snapshots (MiB)",
         mib(a, |m| m.peak_pools[1]),
@@ -967,6 +980,18 @@ fn row(name: &str, baseline: impl fmt::Display, candidate: impl fmt::Display) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alias_buffer_peak_uses_only_available_samples_in_the_window() {
+        let headers = "elapsed_ms,physical_available_bytes,commit_available_bytes,process_private_commit_bytes,dxgi_local_used_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,pressure,critical";
+        let current = format!("{headers},cached_alias_buffer_bytes\n0,,,,,,,0,0,800\n100,,,,,,,0,0,0\n200,,,,,,,0,0,400\n300,,,,,,,0,0,\n");
+        let peak = |csv, start, end| parse_memory(csv, start, end).unwrap().peak_cached_alias_buffers;
+        assert_eq!(peak(&current, 100.0, 300.0), Some(400));
+        assert_eq!(peak(&current, 100.0, 100.0), Some(0));
+        assert_eq!(peak(&current, 300.0, 300.0), None);
+        let legacy = format!("{headers}\n100,,,,,,,0,0\n");
+        assert_eq!(peak(&legacy, 100.0, 100.0), None);
+    }
 
     #[test]
     fn texture_pool_report_keeps_the_largest_range_paired_with_the_free_sample() {

@@ -264,6 +264,12 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
+/// Requested bytes of the buffers currently owned by the alias cache.
+pub(crate) fn cached_alias_buffer_bytes() -> Option<u64> {
+    let table = THROUGH.try_lock().ok()?;
+    Some(table.iter().flat_map(|map| map.values()).map(|entry| entry.bytes).sum())
+}
+
 fn matching_alias_buffer(
     map: &HashMap<usize, Arc<Through>>,
     resource: usize,

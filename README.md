@@ -31,7 +31,7 @@ The script writes `target\sixseven-windows-x64.zip` and an unpacked folder of th
 
 ## Diagnostics
 
-Use **Logs** in the launcher to open `%LOCALAPPDATA%\sixseven\logs`. Enable **Frame timing CSV** to record frame intervals, draw counts and urgent memory sweeps. The companion `-memory.csv` samples RAM, commit, DXGI usage and idle buffers about once a second. The launcher gives the log and both CSVs the same run identifier.
+Use **Logs** in the launcher to open `%LOCALAPPDATA%\sixseven\logs`. Enable **Frame timing CSV** to record frame intervals, draw counts and urgent memory sweeps. The companion `-memory.csv` samples RAM, commit, DXGI usage and buffer caches about once a second. The launcher gives the log and both CSVs the same run identifier.
 
 The memory CSV records CPU snapshot capacity attached to live buffer copies separately from idle snapshot capacity. Attached capacity includes snapshots retained between submissions. Both values are sampled.
 
