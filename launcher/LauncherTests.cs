@@ -35,6 +35,9 @@ namespace SixSeven
             RecommendedSettings();
             RunLogSettings();
             PerformanceCaptureSettings();
+            Check(MainForm.GameKeyFromLog("sixseven-key F1") == "F1", "The launcher reads the runtime's menu key.");
+            Check(MainForm.GameKeyFromLog("sixseven-key F2") == "F2", "The launcher reads the runtime's capture key.");
+            Check(MainForm.GameKeyFromLog("frame 100") == null, "Ordinary output does not act as a key.");
             Console.WriteLine("Launcher tests passed.");
         }
 
@@ -44,23 +47,23 @@ namespace SixSeven
             var amd = new Card { Name = "Integrated Graphics", VendorId = 0x1002 };
             Check(nvidia.Nvidia && nvidia.Rtx50 && !nvidia.Amd, "DXGI vendor ID identifies NVIDIA.");
             Check(amd.Amd && !amd.Nvidia, "DXGI vendor ID identifies integrated AMD.");
-            string previous = Environment.GetEnvironmentVariable("VICTORY_ADAPTER");
+            string previous = Environment.GetEnvironmentVariable("SIXSEVEN_ADAPTER");
             try
             {
-                Environment.SetEnvironmentVariable("VICTORY_ADAPTER", " GeForce ");
+                Environment.SetEnvironmentVariable("SIXSEVEN_ADAPTER", " GeForce ");
                 var store = new Store();
-                Check(Settings.Environment_(store, nvidia)["VICTORY_ADAPTER"] == "GeForce",
+                Check(Settings.Environment_(store, nvidia)["SIXSEVEN_ADAPTER"] == "GeForce",
                     "The environment adapter must reach the runtime.");
-                store.Set("extra", "# ADAPTER=ignored\nadapter= AMD \nVICTORY_ADAPTER= Radeon ");
-                Check(Settings.Switches(store)["VICTORY_ADAPTER"] == "Radeon",
+                store.Set("extra", "# ADAPTER=ignored\nadapter= AMD \nSIXSEVEN_ADAPTER= Radeon ");
+                Check(Settings.Switches(store)["SIXSEVEN_ADAPTER"] == "Radeon",
                     "Both adapter spellings must share the same precedence.");
-                Check(Settings.Environment_(store, amd)["VICTORY_ADAPTER"] == "Radeon",
+                Check(Settings.Environment_(store, amd)["SIXSEVEN_ADAPTER"] == "Radeon",
                     "The launcher and runtime must use the same override.");
                 store.Set("extra", "ADAPTER=");
-                Check(Settings.Environment_(store, amd)["VICTORY_ADAPTER"] == "",
+                Check(Settings.Environment_(store, amd)["SIXSEVEN_ADAPTER"] == "",
                     "An empty explicit adapter must restore automatic selection.");
             }
-            finally { Environment.SetEnvironmentVariable("VICTORY_ADAPTER", previous); }
+            finally { Environment.SetEnvironmentVariable("SIXSEVEN_ADAPTER", previous); }
         }
 
         static void RecommendedSettings()
@@ -92,13 +95,13 @@ namespace SixSeven
             string defaults = MainForm.RunSettings("series-s", env);
             Check(defaults.Contains("console=series-s") && defaults.Contains("frame_interval_ms=title default")
                 && defaults.Contains("vram_limit_mib=auto"), "The run log must identify default values.");
-            env["victory_display"] = "windowed";
-            env["VICTORY_RENDER_1080P"] = "1";
-            env["VICTORY_FRAME_INTERVAL_MS"] = "25";
-            env["VICTORY_DLSS"] = "1";
-            env["VICTORY_DLSS_MODE"] = "quality";
-            env["VICTORY_VRAM_BUDGET_MB"] = "6144";
-            env["VICTORY_GAME_DIR"] = @"C:\Game Files";
+            env["sixseven_display"] = "windowed";
+            env["SIXSEVEN_RENDER_1080P"] = "1";
+            env["SIXSEVEN_FRAME_INTERVAL_MS"] = "25";
+            env["SIXSEVEN_DLSS"] = "1";
+            env["SIXSEVEN_DLSS_MODE"] = "quality";
+            env["SIXSEVEN_VRAM_BUDGET_MB"] = "6144";
+            env["SIXSEVEN_GAME_DIR"] = @"C:\Game Files";
             string custom = MainForm.RunSettings("series-x", env);
             Check(custom.Contains("console=series-x") && custom.Contains("display=windowed")
                 && custom.Contains("render_1080p=1") && custom.Contains("frame_interval_ms=25")
@@ -115,12 +118,12 @@ namespace SixSeven
             Check(env.Count == 0, "Performance capture defaults to off.");
             store.Set("frame_csv", "on");
             MainForm.SetFrameCapture(store, env, "test", "Core i7-9700K", 31.92, 26100);
-            Check(env["VICTORY_BENCH_CSV"].EndsWith("frames-test.csv") &&
-                env["VICTORY_BENCH_CPU_MODEL"] == "Core i7-9700K" && env["VICTORY_BENCH_RAM_GIB"] == "31.92" &&
-                env["VICTORY_BENCH_WINDOWS_BUILD"] == "26100", "An enabled capture must receive the run path and system details.");
-            env["VICTORY_BENCH_CSV"] = "custom.csv";
+            Check(env["SIXSEVEN_BENCH_CSV"].EndsWith("frames-test.csv") &&
+                env["SIXSEVEN_BENCH_CPU_MODEL"] == "Core i7-9700K" && env["SIXSEVEN_BENCH_RAM_GIB"] == "31.92" &&
+                env["SIXSEVEN_BENCH_WINDOWS_BUILD"] == "26100", "An enabled capture must receive the run path and system details.");
+            env["SIXSEVEN_BENCH_CSV"] = "custom.csv";
             MainForm.SetFrameCapture(store, env, "test", "", 0, 0);
-            Check(env["VICTORY_BENCH_CSV"] == "custom.csv", "A custom capture path must be preserved.");
+            Check(env["SIXSEVEN_BENCH_CSV"] == "custom.csv", "A custom capture path must be preserved.");
         }
 
         static void BeforeStart()

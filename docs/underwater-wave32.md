@@ -18,12 +18,12 @@ wave64 code cleared the block locations where the halves need to meet, so the
 wave-wide fallback found nothing to widen. The retry is now accepted only when
 it fits the host's wave (`emit_program`), which keeps those locations for
 `widen`. The fallback applies to the listed digests. Set
-`VICTORY_WAVE_WIDE=0` to disable it.
+`SIXSEVEN_WAVE_WIDE=0` to disable it.
 
 ## Verification (contributor, RTX 4090)
 
-`victory translate <kernels> --list --pipelines --validate --jobs 1` with
-`VICTORY_HOST_MAX_WAVE=32` emitted, validated and created all four compute
+`sixseven translate <kernels> --list --pipelines --validate --jobs 1` with
+`SIXSEVEN_HOST_MAX_WAVE=32` emitted, validated and created all four compute
 pipelines (two on pre.4). In the game the fixed build recorded the submerged
 dispatch and its temporal follow-up; its transmission outputs and the lit HDR
 target held lighting, exposure stayed finite, and bloom ran without flooding

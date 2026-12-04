@@ -38,7 +38,7 @@ in that order of size:
 | Descriptor records of draws' tables left to the draws | 280 ms | about 124 |
 | Our hash passes over card copies, 64 threads a piece | card 79 ms | 66 |
 | Preparing on a thread of its own, refreshes and records spread | 103 | 75 |
-| List calls written down and translated by eight threads (`VICTORY_THIN`) | 75 | 68 |
+| List calls written down and translated by eight threads (`SIXSEVEN_THIN`) | 75 | 68 |
 | Submissions joined, card steps, textures sent ahead | 68 | about 63 |
 | Title bytes under shader writes compared with AVX2 on six threads | 14 ms of it | 4-7 |
 | Stores into guarded memory looked at first, fewer guards reset | 69 ms of threads' time | about 6 |
@@ -50,11 +50,11 @@ in that order of size:
 - **Boats sank, the sea plane went under.** The ocean's height and displacement maps are
   textures that compute passes write and the title's physics sample on the CPU. They were
   never brought back to title memory. Fixed by Geckomacabre's read-back as merged in
-  fxceless/victory-fork f5c03f3b; on by default here (`VICTORY_TEXTURE_BACK=0`: off).
+  fxceless/victory-fork f5c03f3b; on by default here (`SIXSEVEN_TEXTURE_BACK=0`: off).
   With it the boat stays up through a whole run; without it sank in every one.
 - **A device loss about every 16 minutes**: a page fault inside a texture made in the same
   tenth of a second. A slot showed it before its upload had run.
-  `VICTORY_SHOW_AFTER=1`; none in the sessions since (likely fixed, not proven).
+  `SIXSEVEN_SHOW_AFTER=1`; none in the sessions since (likely fixed, not proven).
 - **A rare lost write** (6 of 200 runs of a stress test): a view was mapped between our
   look at its guards and our lock, and views were opened one after another. None in 603
   runs after.
@@ -70,13 +70,13 @@ in that order of size:
 - Unordered early pipelines for everything (AMD's compiler crashed).
 - Series S profile, smaller textures, a second drawing queue, `ASYNC_SUBMIT` off.
 - Mapping pages on sixteen threads: no more pages mapped, frames longer.
-- Scalar buffer loads four dwords a call (`VICTORY_SHADER_OPT=127`): no gain on this card.
+- Scalar buffer loads four dwords a call (`SIXSEVEN_SHADER_OPT=127`): no gain on this card.
 - Wave sizes, fused multiply-adds, fast reciprocals, raw picked buffers, leaving out
-  barriers: nothing to 0.1 ms each. Exact RDNA float rules (`VICTORY_RDNA_FLOAT`): 0.8 ms.
+  barriers: nothing to 0.1 ms each. Exact RDNA float rules (`SIXSEVEN_RDNA_FLOAT`): 0.8 ms.
 - Running the console's shader code natively on the card: the Windows driver takes no raw
   code, the two generations differ, and a Vulkan host layer ends at the same compiler. What
   is left to gain from shader code was guessed at under 1 ms.
-- An on-screen panel of numbers (`VICTORY_PANEL`): it helps finding where a frame goes but
+- An on-screen panel of numbers (`SIXSEVEN_PANEL`): it helps finding where a frame goes but
   costs some, so it is off and F3 shows it.
 
 ## What is next
@@ -84,16 +84,16 @@ in that order of size:
 1. The preparing thread: split what one submission does over two threads in a row; ask
    for the next submission while this one is sent; view the card's own buffers where fills
    copy them now.
-2. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
+2. The card: small buffers' copies in its own memory (`SIXSEVEN_CARD_BUFFERS_MIN_KB=64`,
    after fxceless c36971b2; not measured here yet), and the passes that run for nothing
    without rays.
 3. Stalls: 270-660 s of a session were full of frames over 200 ms, almost all while new
-   pipelines were made. `victory warm`, and a quarter of the workers for the slow ones.
+   pipelines were made. `sixseven warm`, and a quarter of the workers for the slow ones.
 4. Outdoor flicker: suspected to be one bad indirect record that uses up its list's
    budget, so that every later draw of it is empty. The log's frame line counts them;
-   `VICTORY_INDIRECT_REST=0` is the experiment.
+   `SIXSEVEN_INDIRECT_REST=0` is the experiment.
 5. Memory, 40-46 GB private: lists' allocators 9 GB, windows 7, uploads 4
-   (`VICTORY_MEMORY_MAP=1` lists it).
+   (`SIXSEVEN_MEMORY_MAP=1` lists it).
 
 ## The other repositories, compared
 
@@ -135,7 +135,7 @@ Gameplay standing still holds the title's 33.3 ms. What is over it:
 |---|---|---|
 | Retired objects released by the thread that tells the title the card is done | that stage 533 ms in 60 frames, 12 stalls of 10-27 ms | about 100 ms, none or one |
 | Single-channel one-level textures uploaded by every list every frame | 21 % of the submitting thread, frames 48-69 ms | 2 %, 33-43 ms |
-| Stores into guarded memory (`VICTORY_STORE_BESIDE`, `VICTORY_GUARD_HOT`) | guards waited for 8.7 ms a frame, protections 14.3 ms | 2.5 ms, 8.7 ms |
+| Stores into guarded memory (`SIXSEVEN_STORE_BESIDE`, `SIXSEVEN_GUARD_HOT`) | guards waited for 8.7 ms a frame, protections 14.3 ms | 2.5 ms, 8.7 ms |
 
 What the thread that releases retired objects does, counted: 1.0 to 1.5 million slot references a second at about
 40 ns each, and at a scene's start some 4,700 objects whose last reference it is, 0.1 to several ms each (2.2 s
@@ -143,12 +143,12 @@ of 5 s). The count is cheap; the end of host objects is what costs.
 
 ## Measured and not worth it
 
-- `VICTORY_PORT_CONSTANTS=1`: constant fills 4,693 to 68 a frame and the submitting thread 31.5 to 27.5 ms, but
+- `SIXSEVEN_PORT_CONSTANTS=1`: constant fills 4,693 to 68 a frame and the submitting thread 31.5 to 27.5 ms, but
   the frame 34.3 to 37.2 ms and the card 98 % busy (it reads the title's memory over the bus).
-- `VICTORY_WC_BAR=1` (buffers in card memory the CPU maps): flicker, broken faces.
-- `VICTORY_COPY_BESIDE=1`: textures waiting 3,800 to 13,000, slower frames.
-- `VICTORY_GUARD_HOT` alone: nothing; with `VICTORY_STORE_BESIDE` a little.
-- `VICTORY_DSTORAGE_WORKERS=8` in place of 16: each request three times shorter, no fewer long frames.
+- `SIXSEVEN_WC_BAR=1` (buffers in card memory the CPU maps): flicker, broken faces.
+- `SIXSEVEN_COPY_BESIDE=1`: textures waiting 3,800 to 13,000, slower frames.
+- `SIXSEVEN_GUARD_HOT` alone: nothing; with `SIXSEVEN_STORE_BESIDE` a little.
+- `SIXSEVEN_DSTORAGE_WORKERS=8` in place of 16: each request three times shorter, no fewer long frames.
 - mimalloc for the layer's own code, and the fills' destinations read in one walk: no change in frame time (the
   allocator's share of the submitting thread's samples, about a tenth in an older profile, is gone).
 - List translation: its eight threads are about 90 % idle. It is not a limit.
@@ -158,5 +158,5 @@ of 5 s). The count is cheap; the end of host objects is what costs.
 
 Its graphics settings object (the one that holds the frame rate) differs between the console profiles in some
 38 fields: levels of 1 to 3 on Series X where Series S has 0 or 1, one scale of 1.0 against 0.8, the output size.
-`VICTORY_SETTINGS_DUMP` writes them out; `VICTORY_SETTINGS_SET` sets single ones, for finding which of them a
+`SIXSEVEN_SETTINGS_DUMP` writes them out; `SIXSEVEN_SETTINGS_SET` sets single ones, for finding which of them a
 lighter profile at the Series X output size could use.

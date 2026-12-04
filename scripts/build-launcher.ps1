@@ -2,7 +2,7 @@
 # .NET Framework that Windows 10 and 11 have; nothing to install.
 #   .\scripts\build-launcher.ps1
 #   .\scripts\build-launcher.ps1 -Test       runs the launcher tests
-#   .\scripts\build-launcher.ps1 -Package     also builds victory.exe (profile dist: one optimized unit, x86-64-v3; without this PC's paths in it)
+#   .\scripts\build-launcher.ps1 -Package     also builds sixseven.exe (profile dist: one optimized unit, x86-64-v3; without this PC's paths in it)
 #                                             and puts both, a README.txt and the licence into
 #                                             target\sixseven-windows-x64 and its .zip
 param([switch]$Package, [switch]$Test)
@@ -41,18 +41,18 @@ if ($Package) {
     Push-Location $repo
     # (cargo writes its progress to the error stream: that must not end this script)
     $ErrorActionPreference = 'Continue'
-    try { & cargo build --profile dist --locked -p victory --target-dir (Join-Path $repo 'target\dist'); $built = $LASTEXITCODE }
+    try { & cargo build --profile dist --locked -p sixseven --target-dir (Join-Path $repo 'target\dist'); $built = $LASTEXITCODE }
     finally { Pop-Location; Remove-Item Env:RUSTFLAGS; $ErrorActionPreference = 'Stop' }
     if ($built -ne 0) { throw 'the layer did not build' }
-    $victory = Join-Path $repo 'target\dist\dist\victory.exe'
+    $sixseven = Join-Path $repo 'target\dist\dist\sixseven.exe'
     $dir = Join-Path $repo 'target\sixseven-windows-x64'
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force $dir | Out-Null
     Copy-Item $exe $dir
-    Copy-Item $victory (Join-Path $dir 'sixseven.exe')
+    Copy-Item $sixseven (Join-Path $dir 'sixseven.exe')
     Copy-Item (Join-Path $repo 'launcher\README.txt') $dir
     Copy-Item (Join-Path $repo 'LICENSE') $dir
-    # Windows-10-Patch: the Agility SDK runtime beside sixseven.exe (see apps\victory\src\agility.rs)
+    # Windows-10-Patch: the Agility SDK runtime beside sixseven.exe (see apps\sixseven\src\agility.rs)
     $agility = Join-Path $repo 'agility\D3D12'
     if (Test-Path $agility) { Copy-Item -Recurse $agility $dir }
     $zip = "$dir.zip"

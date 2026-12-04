@@ -44,8 +44,8 @@ using Microsoft.Win32;
 namespace SixSeven
 {
     // The launcher reads no keys, changes no other program's window and starts no system tools: the
-    // game's own window tells it of F1 and F2 (VICTORY_LAUNCHER_KEYS) and takes its display mode itself
-    // (VICTORY_DISPLAY). Those things, done from outside the game, made antivirus programs flag it.
+    // game's own window tells it of F1 and F2 (SIXSEVEN_LAUNCHER_KEYS) and takes its display mode itself
+    // (SIXSEVEN_DISPLAY). Those things, done from outside the game, made antivirus programs flag it.
     static class Native
     {
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -174,7 +174,7 @@ namespace SixSeven
     // A page file whose size Windows manages grows as needed: no warning then.
     // Windows 10's own Direct3D 12 refuses the root signatures every translated shader uses (descriptor
     // heaps indexed directly); sixseven.exe then loads Microsoft's newer runtime (the D3D12 Agility SDK)
-    // from a D3D12 folder beside it (apps\victory\src\agility.rs). `victory get-d3d12` fetches it.
+    // from a D3D12 folder beside it (apps\sixseven\src\agility.rs). `sixseven get-d3d12` fetches it.
     static class D3d12Check
     {
         public static bool Windows10()
@@ -355,7 +355,7 @@ namespace SixSeven
         public static Card Detect(Store store)
         {
             string named;
-            Settings.Switches(store).TryGetValue("VICTORY_ADAPTER", out named);
+            Settings.Switches(store).TryGetValue("SIXSEVEN_ADAPTER", out named);
             named = named ?? "";
             Card best = new Card();
             try
@@ -488,7 +488,7 @@ namespace SixSeven
                 new Opt("profile", "Profile", false, "1",
                     new string[] { "1", "2", "3", "4" },
                     new string[] { "Profile 1 (the saves so far)", "Profile 2", "Profile 3", "Profile 4" },
-                    "Separate players on one PC: each profile has its own saves and game settings (a data folder of its own under %LOCALAPPDATA%\victory), and its own name in the game (Player, Player 2, ...). Profile 1 is the folder every earlier version used."),
+                    "Separate players on one PC: each profile has its own saves and game settings (a data folder of its own under %LOCALAPPDATA%\\sixseven), and its own name in the game (Player, Player 2, ...). Profile 1 uses the default save folder."),
                 new Opt("priority", "Process priority", true, "normal",
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
@@ -510,38 +510,38 @@ namespace SixSeven
 
         // The switch set tested on an RTX 4070 SUPER (see scripts\play-sixseven.ps1 for what each is).
         static readonly string[] Base = {
-            "VICTORY_THIN=1", "VICTORY_JOIN_PARTS=8", "VICTORY_RELAY=2", "VICTORY_RELAY_COPY=1", "VICTORY_WIDE_BACK=1",
-            "VICTORY_CARD_REHASH_RUNS=1", "VICTORY_JOIN_COPIES=1", "VICTORY_CARD_STEPS=2", "VICTORY_CARD_AWAKE=1",
-            "VICTORY_CARD_BUFFERS_MIN_KB=64", "VICTORY_INDIRECT_WINDOW=1", "VICTORY_INDIRECT_BATCH=2", "VICTORY_UPLOAD_AHEAD=1",
-            "VICTORY_SHOW_AFTER=1", "VICTORY_MAP_THREADS=1", "VICTORY_WC_NO_BACK=1", "VICTORY_WC_NO_BACK_MIN_KB=1024",
-            "VICTORY_SOFT_VIEWS=copies", "VICTORY_TEXTURE_POOL=1", "VICTORY_RIPE_BLOCKS=0", "VICTORY_TEXTURE_NO_WAIT=1",
-            "VICTORY_TEXTURE_CATCHUP=0", "VICTORY_TEXTURE_STAGE_MS=16", "VICTORY_LEVELS_ON_DEMAND=0", "VICTORY_PRELUDE_UPLOADS=1",
-            "VICTORY_SHOW_NEW_LATER=1", "VICTORY_POOL_SMALL=0", "VICTORY_TABLED_REREAD=1", "VICTORY_QUEUE_HOST_TEXTURES=0",
+            "SIXSEVEN_THIN=1", "SIXSEVEN_JOIN_PARTS=8", "SIXSEVEN_RELAY=2", "SIXSEVEN_RELAY_COPY=1", "SIXSEVEN_WIDE_BACK=1",
+            "SIXSEVEN_CARD_REHASH_RUNS=1", "SIXSEVEN_JOIN_COPIES=1", "SIXSEVEN_CARD_STEPS=2", "SIXSEVEN_CARD_AWAKE=1",
+            "SIXSEVEN_CARD_BUFFERS_MIN_KB=64", "SIXSEVEN_INDIRECT_WINDOW=1", "SIXSEVEN_INDIRECT_BATCH=2", "SIXSEVEN_UPLOAD_AHEAD=1",
+            "SIXSEVEN_SHOW_AFTER=1", "SIXSEVEN_MAP_THREADS=1", "SIXSEVEN_WC_NO_BACK=1", "SIXSEVEN_WC_NO_BACK_MIN_KB=1024",
+            "SIXSEVEN_SOFT_VIEWS=copies", "SIXSEVEN_TEXTURE_POOL=1", "SIXSEVEN_RIPE_BLOCKS=0", "SIXSEVEN_TEXTURE_NO_WAIT=1",
+            "SIXSEVEN_TEXTURE_CATCHUP=0", "SIXSEVEN_TEXTURE_STAGE_MS=16", "SIXSEVEN_LEVELS_ON_DEMAND=0", "SIXSEVEN_PRELUDE_UPLOADS=1",
+            "SIXSEVEN_SHOW_NEW_LATER=1", "SIXSEVEN_POOL_SMALL=0", "SIXSEVEN_TABLED_REREAD=1", "SIXSEVEN_QUEUE_HOST_TEXTURES=0",
             // A frame's texture passes within 8 ms together; helpers woken at each submission's start (PR #13).
-            "VICTORY_TEXSPK_PASS_MS=8", "VICTORY_PASSES_HOT=1",
+            "SIXSEVEN_TEXSPK_PASS_MS=8", "SIXSEVEN_PASSES_HOT=1",
             // Submissions prepared while the one before is sent, the write watch asked beside the first steps,
             // card steps' slots on the sender (v0.8.2; measured with DLSS Balanced and 60 fps on an RTX 4070 SUPER).
-            "VICTORY_SUBMIT_SPLIT=1", "VICTORY_ASK_FIRST=1", "VICTORY_OFF_LINE=1",
+            "SIXSEVEN_SUBMIT_SPLIT=1", "SIXSEVEN_ASK_FIRST=1", "SIXSEVEN_OFF_LINE=1",
             // Write faults open guarded blocks without the guards' lock (issue #8): the title's threads
             // waited 13-17 ms a frame for it; frame time 2-3 % lower (runs mem5/mem6).
-            "VICTORY_FAULT_UNLOCKED=1",
+            "SIXSEVEN_FAULT_UNLOCKED=1",
             // Stores of the title's into guarded memory done beside the guard, and blocks written again and again
             // left open for 50 ms (session opt1, 2026-11-28, 34 A/B phases: waits for the guards 8.7 -> 2.5 ms a
             // frame, changes of protection 14.3 -> 8.7 ms; on in every short launch after it, no fault seen).
-            "VICTORY_STORE_BESIDE=1", "VICTORY_GUARD_HOT=50",
-            "VICTORY_HEAP_SYNC_FIRST=1", "VICTORY_SYNC_IN_PLACE=1", "VICTORY_SPANS_QUICK=1", "VICTORY_SYNC_FINE=1",
-            "VICTORY_HEAP_SYNC_AT_SUBMIT=1", "VICTORY_HELPER_PRIORITY=1", "VICTORY_AMBIENT=0.8", "VICTORY_AMBIENT_AIR=1.5",
-            "VICTORY_AMBIENT_SPECULAR=1", "VICTORY_EARLY_DEPTH=1", "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298",
-            "VICTORY_PIPELINE_BOOK=1",
+            "SIXSEVEN_STORE_BESIDE=1", "SIXSEVEN_GUARD_HOT=50",
+            "SIXSEVEN_HEAP_SYNC_FIRST=1", "SIXSEVEN_SYNC_IN_PLACE=1", "SIXSEVEN_SPANS_QUICK=1", "SIXSEVEN_SYNC_FINE=1",
+            "SIXSEVEN_HEAP_SYNC_AT_SUBMIT=1", "SIXSEVEN_HELPER_PRIORITY=1", "SIXSEVEN_AMBIENT=0.8", "SIXSEVEN_AMBIENT_AIR=1.5",
+            "SIXSEVEN_AMBIENT_SPECULAR=1", "SIXSEVEN_EARLY_DEPTH=1", "SIXSEVEN_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298",
+            "SIXSEVEN_PIPELINE_BOOK=1",
         };
 
         // Switches that do not change a shader's translation: left out of the stamp that decides
         // whether the shaders are gone through again.
         public static readonly string[] NotOfShaders = {
-            "VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_FRAMEGEN", "VICTORY_STREAMLINE_DIR", "VICTORY_VRAM_BUDGET_MB",
-            "VICTORY_FRAME_INTERVAL_MS", "VICTORY_RECORD", "VICTORY_LOG", "VICTORY_GAME_DIR", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_RIPE_BLOCKS",
-            "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
-            "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
+            "SIXSEVEN_DLSS", "SIXSEVEN_DLSS_MODE", "SIXSEVEN_FRAMEGEN", "SIXSEVEN_STREAMLINE_DIR", "SIXSEVEN_VRAM_BUDGET_MB",
+            "SIXSEVEN_FRAME_INTERVAL_MS", "SIXSEVEN_RECORD", "SIXSEVEN_LOG", "SIXSEVEN_GAME_DIR", "SIXSEVEN_LEVELS_ON_DEMAND", "SIXSEVEN_RIPE_BLOCKS",
+            "SIXSEVEN_AMBIENT", "SIXSEVEN_AMBIENT_AIR", "SIXSEVEN_AMBIENT_SPECULAR", "SIXSEVEN_DISPLAY", "SIXSEVEN_LAUNCHER_KEYS", "SIXSEVEN_CONTROLS_FILE",
+            "SIXSEVEN_PLACED_ORDER", "SIXSEVEN_FRAMEGEN_FRAMES", "SIXSEVEN_DATA_DIR", "SIXSEVEN_GAMERTAG", "SIXSEVEN_TEARING", "SIXSEVEN_FSR_FRAMEGEN", "SIXSEVEN_LEAVE_OUT", "SIXSEVEN_HELPER_PRIORITY", "SIXSEVEN_FG_RECT", "SIXSEVEN_FG_BARS_CLEAR",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -558,7 +558,7 @@ namespace SixSeven
             return dir.Length > 0 && File.Exists(Path.Combine(dir, "sl.interposer.dll")) ? dir : "";
         }
 
-        // Where the layer keeps its caches unless told otherwise (victory-core's default).
+        // Where the layer keeps its caches unless told otherwise (sixseven-core's default).
         public static readonly string DefaultCacheDir = Path.Combine(Store.Dir, "cache");
 
         // The cache folder chosen in the launcher, if it is still there ("": the default).
@@ -578,68 +578,68 @@ namespace SixSeven
             Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (string kv in Base) { int eq = kv.IndexOf('='); env[kv.Substring(0, eq)] = kv.Substring(eq + 1); }
             string res = s.Get("resolution", "1440");
-            if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
+            if (res == "1440") env["SIXSEVEN_NATIVE_1440P"] = "1";
             string dlss = s.Get("dlss", "balanced");
             if (dlss != "off" && DlssUsable(s, card))
             {
-                env["VICTORY_DLSS"] = "1";
-                env["VICTORY_DLSS_MODE"] = dlss;
-                env["VICTORY_STREAMLINE_DIR"] = StreamlineDir(s);
+                env["SIXSEVEN_DLSS"] = "1";
+                env["SIXSEVEN_DLSS_MODE"] = dlss;
+                env["SIXSEVEN_STREAMLINE_DIR"] = StreamlineDir(s);
                 string fg = s.Get("framegen", "0");
                 if (fg == "1" || (card.Rtx50 && (fg == "3" || fg == "4")))
                 {
-                    env["VICTORY_FRAMEGEN"] = "1";
+                    env["SIXSEVEN_FRAMEGEN"] = "1";
                     // 3x and 4x: Multi Frame Generation, RTX 50 only (the layer asks no more than the card can).
-                    if (fg != "1" && card.Rtx50) env["VICTORY_FRAMEGEN_FRAMES"] = fg;
+                    if (fg != "1" && card.Rtx50) env["SIXSEVEN_FRAMEGEN_FRAMES"] = fg;
                 }
             }
             double limit;
-            if (double.TryParse(s.Get("vram", "auto"), out limit)) env["VICTORY_VRAM_BUDGET_MB"] = ((int)(limit * 1024)).ToString();
+            if (double.TryParse(s.Get("vram", "auto"), out limit)) env["SIXSEVEN_VRAM_BUDGET_MB"] = ((int)(limit * 1024)).ToString();
             string textures = s.Get("textures", "auto");
             // (auto was "on demand under 11 GB" until 2026-11-28: on a 6 GB card it left the opening's textures and
             // models missing, ~19,600 waiting; off, as the layer's default, they load)
-            if (textures == "ondemand") env["VICTORY_LEVELS_ON_DEMAND"] = "1";
-            env["VICTORY_AMBIENT"] = s.Get("ambient", "0.8");
-            env["VICTORY_DISPLAY"] = s.Get("display", "fullscreen");
+            if (textures == "ondemand") env["SIXSEVEN_LEVELS_ON_DEMAND"] = "1";
+            env["SIXSEVEN_AMBIENT"] = s.Get("ambient", "0.8");
+            env["SIXSEVEN_DISPLAY"] = s.Get("display", "fullscreen");
             // Water without its tiled light (the two programs that leave black tiles on NVIDIA).
-            if (s.Get("water", "light") == "nopatches") env["VICTORY_LEAVE_OUT"] = env["VICTORY_LEAVE_OUT"] + ",5dc3b25986622949,6f225b641c5b0708";
+            if (s.Get("water", "light") == "nopatches") env["SIXSEVEN_LEAVE_OUT"] = env["SIXSEVEN_LEAVE_OUT"] + ",5dc3b25986622949,6f225b641c5b0708";
             // Lossless Scaling (an app the player starts): DLSS Frame Generation off (the DLSS block above sets it only
             // for 1, 3 and 4), borderless full screen, and frames shown at the next refresh, so its capture of the
             // window gets whole frames.
             // AMD FSR 3 frame generation (the layer checks AMD's signatures; without the files it stays off and says so).
             if (s.Get("framegen", "0") == "fsr")
             {
-                env["VICTORY_FSR_FRAMEGEN"] = "1";
+                env["SIXSEVEN_FSR_FRAMEGEN"] = "1";
                 // Generation kept inside the picture, the letterbox and binocular bars cleared (VIctory-NVIDIA 12e9a1c9).
-                env["VICTORY_FG_RECT"] = "auto";
-                env["VICTORY_FG_BARS_CLEAR"] = "1";
+                env["SIXSEVEN_FG_RECT"] = "auto";
+                env["SIXSEVEN_FG_BARS_CLEAR"] = "1";
             }
             if (s.Get("framegen", "0") == "lossless")
             {
                 // As in the one Lossless Scaling session that did not freeze the development PC (2026-11-30): a window
                 // (the app scales it), our helper threads at normal priority, frames at the next refresh, and 2.5 GB of
                 // the card left to the app when the card's memory is set to automatic.
-                env["VICTORY_DISPLAY"] = "windowed";
-                env["VICTORY_TEARING"] = "0";
-                env["VICTORY_HELPER_PRIORITY"] = "0";
-                if (!env.ContainsKey("VICTORY_VRAM_BUDGET_MB") && card.Gb > 4) env["VICTORY_VRAM_BUDGET_MB"] = ((int)((card.Gb - 2.5) * 1024)).ToString();
+                env["SIXSEVEN_DISPLAY"] = "windowed";
+                env["SIXSEVEN_TEARING"] = "0";
+                env["SIXSEVEN_HELPER_PRIORITY"] = "0";
+                if (!env.ContainsKey("SIXSEVEN_VRAM_BUDGET_MB") && card.Gb > 4) env["SIXSEVEN_VRAM_BUDGET_MB"] = ((int)((card.Gb - 2.5) * 1024)).ToString();
             }
-            env["VICTORY_LAUNCHER_KEYS"] = "1";
+            env["SIXSEVEN_LAUNCHER_KEYS"] = "1";
             if (!File.Exists(ControlSet.FilePath)) new ControlSet().Save();
-            env["VICTORY_CONTROLS_FILE"] = ControlSet.FilePath;
-            if (CacheDir(s).Length > 0) env["VICTORY_CACHE_DIR"] = CacheDir(s);
+            env["SIXSEVEN_CONTROLS_FILE"] = ControlSet.FilePath;
+            if (CacheDir(s).Length > 0) env["SIXSEVEN_CACHE_DIR"] = CacheDir(s);
             string fps = s.Get("fps", "title");
-            if (fps == "40") env["VICTORY_FRAME_INTERVAL_MS"] = "25";
-            else if (fps == "60") env["VICTORY_FRAME_INTERVAL_MS"] = "16.667";
+            if (fps == "40") env["SIXSEVEN_FRAME_INTERVAL_MS"] = "25";
+            else if (fps == "60") env["SIXSEVEN_FRAME_INTERVAL_MS"] = "16.667";
             // Profiles 2-4: saves and settings in a data folder of their own (issue #11).
             string profile = s.Get("profile", "1");
             if (profile == "2" || profile == "3" || profile == "4")
             {
-                env["VICTORY_DATA_DIR"] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", "data-profile" + profile);
-                env["VICTORY_GAMERTAG"] = "Player " + profile;
+                env["SIXSEVEN_DATA_DIR"] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "sixseven", "data-profile" + profile);
+                env["SIXSEVEN_GAMERTAG"] = "Player " + profile;
             }
-            if (s.Get("log", "full") == "warn") env["VICTORY_LOG"] = "warn";
-            if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
+            if (s.Get("log", "full") == "warn") env["SIXSEVEN_LOG"] = "warn";
+            if (Diag(s)) env["SIXSEVEN_RECORD"] = CaptureDir;
             foreach (KeyValuePair<string, string> option in Switches(s)) env[option.Key] = option.Value;
             return env;
         }
@@ -647,15 +647,15 @@ namespace SixSeven
         internal static Dictionary<string, string> Switches(Store store)
         {
             var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            string adapter = (Environment.GetEnvironmentVariable("VICTORY_ADAPTER") ?? "").Trim();
-            if (adapter.Length > 0) env["VICTORY_ADAPTER"] = adapter;
+            string adapter = (Environment.GetEnvironmentVariable("SIXSEVEN_ADAPTER") ?? "").Trim();
+            if (adapter.Length > 0) env["SIXSEVEN_ADAPTER"] = adapter;
             foreach (string raw in store.Get("extra", "").Split(new[] { '\n' }))
             {
                 string line = raw.Trim();
                 int eq = line.IndexOf('=');
                 if (eq <= 0 || line.StartsWith("#")) continue;
                 string name = line.Substring(0, eq).Trim();
-                if (!name.StartsWith("VICTORY_", StringComparison.OrdinalIgnoreCase)) name = "VICTORY_" + name;
+                if (!name.StartsWith("SIXSEVEN_", StringComparison.OrdinalIgnoreCase)) name = "SIXSEVEN_" + name;
                 env[name.ToUpperInvariant()] = line.Substring(eq + 1).Trim();
             }
             return env;
@@ -1157,7 +1157,7 @@ namespace SixSeven
 
     // The settings while playing (F1).
     // The keyboard and mouse controls: %LOCALAPPDATA%\sixseven\controls.txt. The game reads it
-    // (VICTORY_CONTROLS_FILE) when it starts and again within half a second of every change.
+    // (SIXSEVEN_CONTROLS_FILE) when it starts and again within half a second of every change.
     // Lines "<function> <key> <key>" (virtual keys in hex, 0 for none), "mouse 0|1",
     // "sensitivity <x>", "invert_y 0|1", "deadzone <x>". A gamepad works beside them.
     class ControlSet
@@ -1531,7 +1531,7 @@ namespace SixSeven
         IntPtr window = IntPtr.Zero;
         bool quitting;
 
-        string Victory { get { return Path.Combine(here, Settings.Diag(store) ? "sixseven-diag.exe" : "sixseven.exe"); } }
+        string RuntimeExecutable { get { return Path.Combine(here, Settings.Diag(store) ? "sixseven-diag.exe" : "sixseven.exe"); } }
 
         readonly bool playAtOnce;
         readonly bool prepareOnly;
@@ -1588,7 +1588,7 @@ namespace SixSeven
             extraBox.Font = Scaling.Font("Consolas", 9f);
             extraBox.Location = new Point(x + 130, y); extraBox.Size = new Size(w - 130, 50);
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
-            extraBox.Enter += delegate { panel.Hint.Text = "One NAME=value a line, for example AMBIENT=0.6 (VICTORY_ is put in front). The switches are described in the README and in the code where each is read. They override the lists above."; };
+            extraBox.Enter += delegate { panel.Hint.Text = "One NAME=value a line, for example AMBIENT=0.6 (SIXSEVEN_ is put in front). The switches are described in the README and in the code where each is read. They override the lists above."; };
             extraBox.Leave += delegate { RefreshAdapter(); };
             y += 60;
             status = new Label();
@@ -1671,7 +1671,7 @@ namespace SixSeven
 
         void FirstStart()
         {
-            if (!File.Exists(Victory))
+            if (!File.Exists(RuntimeExecutable))
             {
                 status.Text = "sixseven.exe is not beside this launcher. Keep the files of the release together.";
                 return;
@@ -1754,7 +1754,7 @@ namespace SixSeven
 
         void FindStreamline()
         {
-            foreach (string guess in new string[] { Environment.GetEnvironmentVariable("VICTORY_STREAMLINE_DIR"), Path.Combine(here, "streamline") })
+            foreach (string guess in new string[] { Environment.GetEnvironmentVariable("SIXSEVEN_STREAMLINE_DIR"), Path.Combine(here, "streamline") })
             {
                 if (string.IsNullOrEmpty(guess) || !Directory.Exists(guess)) continue;
                 string found = InterposerFolder(guess, 3);
@@ -1830,13 +1830,13 @@ namespace SixSeven
         {
             if (game != null || loading != null) return;
             RefreshAdapter();
-            if (!File.Exists(Victory)) { status.Text = "sixseven.exe is not beside this launcher."; return; }
+            if (!File.Exists(RuntimeExecutable)) { status.Text = "sixseven.exe is not beside this launcher."; return; }
             string exe = store.Get("game_exe", "");
             if (exe.Length == 0 || !File.Exists(exe)) { PickGame(); exe = store.Get("game_exe", ""); if (exe.Length == 0 || !File.Exists(exe)) return; }
             string memory = MemoryCheck.Warning();
             if (memory != null && MessageBox.Show(this, memory, "SixSeven", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             Dictionary<string, string> env = Settings.Environment_(store, card);
-            env["VICTORY_GAME_DIR"] = Path.GetDirectoryName(exe);
+            env["SIXSEVEN_GAME_DIR"] = Path.GetDirectoryName(exe);
             string console = Settings.SeriesS(store) ? "series-s" : "series-x";
             preparation = new PreparationProcess();
             loading = new LoadingForm();
@@ -1900,8 +1900,8 @@ namespace SixSeven
                 Dictionary<string, string> toolEnv = new Dictionary<string, string>(env, StringComparer.OrdinalIgnoreCase);
                 // The tools cannot ask the card as a run does: NVIDIA and Intel cards run waves of
                 // 32 lanes, AMD cards the console's 64.
-                if (!card.Amd && !toolEnv.ContainsKey("VICTORY_HOST_WAVE")) toolEnv["VICTORY_HOST_WAVE"] = "32";
-                FileInfo layer = new FileInfo(Victory);
+                if (!card.Amd && !toolEnv.ContainsKey("SIXSEVEN_HOST_WAVE")) toolEnv["SIXSEVEN_HOST_WAVE"] = "32";
+                FileInfo layer = new FileInfo(RuntimeExecutable);
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in toolEnv)
                     if (Array.IndexOf(Settings.NotOfShaders, p.Key.ToUpperInvariant()) < 0) parts.Add(p.Key + "=" + p.Value);
@@ -1985,7 +1985,7 @@ namespace SixSeven
             // Switches left over in this session do not reach the run.
             List<string> old = new List<string>();
             foreach (System.Collections.DictionaryEntry e in i.EnvironmentVariables)
-                if (e.Key.ToString().StartsWith("VICTORY_", StringComparison.OrdinalIgnoreCase)) old.Add(e.Key.ToString());
+                if (e.Key.ToString().StartsWith("SIXSEVEN_", StringComparison.OrdinalIgnoreCase)) old.Add(e.Key.ToString());
             foreach (string k in old) i.EnvironmentVariables.Remove(k);
             foreach (KeyValuePair<string, string> p in env) i.EnvironmentVariables[p.Key] = p.Value;
             return i;
@@ -2013,11 +2013,11 @@ namespace SixSeven
             return string.Format(CultureInfo.InvariantCulture,
                 "console={0}; display={1}; requested_output_mode={2}; native_1440p={3}; render_1080p={4}; " +
                 "frame_interval_ms={5}; dlss_requested={6}; dlss_mode={7}; dlss_fg_requested={8}; fsr_fg_requested={9}; vram_limit_mib={10}",
-                console, setting("VICTORY_DISPLAY", "fullscreen"), setting("VICTORY_DISPLAY_MODE", "profile default"),
-                setting("VICTORY_NATIVE_1440P", "0"), setting("VICTORY_RENDER_1080P", "0"),
-                setting("VICTORY_FRAME_INTERVAL_MS", "title default"), setting("VICTORY_DLSS", "0"),
-                setting("VICTORY_DLSS_MODE", "default"), setting("VICTORY_FRAMEGEN", "0"),
-                setting("VICTORY_FSR_FRAMEGEN", "0"), setting("VICTORY_VRAM_BUDGET_MB", "auto"));
+                console, setting("SIXSEVEN_DISPLAY", "fullscreen"), setting("SIXSEVEN_DISPLAY_MODE", "profile default"),
+                setting("SIXSEVEN_NATIVE_1440P", "0"), setting("SIXSEVEN_RENDER_1080P", "0"),
+                setting("SIXSEVEN_FRAME_INTERVAL_MS", "title default"), setting("SIXSEVEN_DLSS", "0"),
+                setting("SIXSEVEN_DLSS_MODE", "default"), setting("SIXSEVEN_FRAMEGEN", "0"),
+                setting("SIXSEVEN_FSR_FRAMEGEN", "0"), setting("SIXSEVEN_VRAM_BUDGET_MB", "auto"));
         }
 
         int RunTool(string arguments, Dictionary<string, string> env, string logFile, Action<string> line, bool warming = false)
@@ -2027,7 +2027,7 @@ namespace SixSeven
             using (Process p = new Process())
             {
                 w.AutoFlush = true;
-                p.StartInfo = Info(Victory, arguments, here, env);
+                p.StartInfo = Info(RuntimeExecutable, arguments, here, env);
                 DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
                 {
                     if (e.Data == null) return;
@@ -2048,7 +2048,7 @@ namespace SixSeven
             }
         }
 
-        // Ends a tool or the game. The processes `victory warm` starts end by themselves at their
+        // Ends a tool or the game. The processes `sixseven warm` starts end by themselves at their
         // next line once the one that started them is gone.
         static void EndProcess(Process p)
         {
@@ -2064,12 +2064,12 @@ namespace SixSeven
 
         internal static void SetFrameCapture(Store store, Dictionary<string, string> env, string run, string cpu, double ram, int windowsBuild)
         {
-            if (store.Get("frame_csv", Settings.FrameCsvDefault) == "on" && !env.ContainsKey("VICTORY_BENCH_CSV"))
-                env["VICTORY_BENCH_CSV"] = Path.Combine(Store.LogDir, "frames-" + run + ".csv");
-            if (!env.ContainsKey("VICTORY_BENCH_CSV")) return;
-            if (cpu.Length > 0) env["VICTORY_BENCH_CPU_MODEL"] = cpu;
-            if (ram > 0) env["VICTORY_BENCH_RAM_GIB"] = ram.ToString("0.00", CultureInfo.InvariantCulture);
-            if (windowsBuild > 0) env["VICTORY_BENCH_WINDOWS_BUILD"] = windowsBuild.ToString(CultureInfo.InvariantCulture);
+            if (store.Get("frame_csv", Settings.FrameCsvDefault) == "on" && !env.ContainsKey("SIXSEVEN_BENCH_CSV"))
+                env["SIXSEVEN_BENCH_CSV"] = Path.Combine(Store.LogDir, "frames-" + run + ".csv");
+            if (!env.ContainsKey("SIXSEVEN_BENCH_CSV")) return;
+            if (cpu.Length > 0) env["SIXSEVEN_BENCH_CPU_MODEL"] = cpu;
+            if (ram > 0) env["SIXSEVEN_BENCH_RAM_GIB"] = ram.ToString("0.00", CultureInfo.InvariantCulture);
+            if (windowsBuild > 0) env["SIXSEVEN_BENCH_WINDOWS_BUILD"] = windowsBuild.ToString(CultureInfo.InvariantCulture);
         }
 
         void Start(string exe, string console, Dictionary<string, string> env)
@@ -2085,8 +2085,8 @@ namespace SixSeven
                 // capture this run's first frame, and a run takes one capture: F2 then did nothing (2026-11-29).
                 try { File.Delete(Path.Combine(Settings.CaptureDir, "go")); } catch (IOException) { } catch (UnauthorizedAccessException) { }
                 // Let the launcher own priority for both startup and live changes.
-                if (!env.ContainsKey("VICTORY_PROCESS_PRIORITY"))
-                    env["VICTORY_PROCESS_PRIORITY"] = "normal";
+                if (!env.ContainsKey("SIXSEVEN_PROCESS_PRIORITY"))
+                    env["SIXSEVEN_PROCESS_PRIORITY"] = "normal";
                 string run = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N");
                 logPath = Path.Combine(Store.LogDir, "sixseven-" + run + ".log");
                 string cpu = ProcessorName();
@@ -2096,26 +2096,23 @@ namespace SixSeven
                 log = new StreamWriter(new FileStream(logPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read), new UTF8Encoding(false));
                 log.AutoFlush = true;
                 List<string> parts = new List<string>();
-                foreach (KeyValuePair<string, string> p in env) if (p.Key != "VICTORY_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
+                foreach (KeyValuePair<string, string> p in env) if (p.Key != "SIXSEVEN_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
                 log.WriteLine("# launcher {0}; card: {1}; adapter_vendor=0x{2:X4}; runtime={3}",
-                    Application.ProductVersion, card.Description, card.VendorId, Path.GetFileName(Victory));
+                    Application.ProductVersion, card.Description, card.VendorId, Path.GetFileName(RuntimeExecutable));
                 log.WriteLine("# system windows_build={0}; cpu={1}; logical_processors={2}; ram_gib={3}",
                     windowsBuild > 0 ? windowsBuild.ToString(CultureInfo.InvariantCulture) : "unknown",
                     cpu.Length > 0 ? cpu : "unknown", Environment.ProcessorCount,
                     ram > 0 ? ram.ToString("0.00", CultureInfo.InvariantCulture) : "unknown");
                 log.WriteLine("# settings " + RunSettings(console, env) + "; switches: " + string.Join(" ", parts.ToArray()));
                 Process p2 = new Process();
-                p2.StartInfo = Info(Victory, "run " + QuotePath(exe) + " --console " + console + " --execute", here, env);
+                p2.StartInfo = Info(RuntimeExecutable, "run " + QuotePath(exe) + " --console " + console + " --execute", here, env);
                 StreamWriter w = log;
                 DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
                 {
                     if (e.Data == null) return;
-                    if (e.Data.StartsWith("victory-key ", StringComparison.Ordinal))
-                    {
-                        string key = e.Data.Substring(12).Trim();
-                        Ui(delegate { GameKey(key); });
-                    }
+                    string key = GameKeyFromLog(e.Data);
+                    if (key != null) Ui(delegate { GameKey(key); });
                     lock (w) { try { w.WriteLine(e.Data); } catch (ObjectDisposedException) { } }
                 };
                 p2.OutputDataReceived += on;
@@ -2192,7 +2189,13 @@ namespace SixSeven
             }
         }
 
-        // A key the game's window was given (its line "victory-key F1" on standard output).
+        internal static string GameKeyFromLog(string line)
+        {
+            const string prefix = "sixseven-key ";
+            return line.StartsWith(prefix, StringComparison.Ordinal) ? line.Substring(prefix.Length).Trim() : null;
+        }
+
+        // A key the game's window was given (its line "sixseven-key F1" on standard output).
         void GameKey(string key)
         {
             if (game == null) return;

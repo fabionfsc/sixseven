@@ -39,12 +39,12 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
       - name: D3D12 texture readback
-        run: cargo test -p victory-gpu --lib --features diagnostics --locked replay::gpu::tests::texture_ -- --nocapture
+        run: cargo test -p sixseven-gpu --lib --features diagnostics --locked replay::gpu::tests::texture_ -- --nocapture
       - name: D3D12 placed texture growth
         env:
-          VICTORY_D3D12_WARP: '1'
-        run: cargo test -p victory-gpu --lib --features diagnostics --locked placed_texture_growth_preserves_gpu_writes -- --nocapture
+          SIXSEVEN_D3D12_WARP: '1'
+        run: cargo test -p sixseven-gpu --lib --features diagnostics --locked placed_texture_growth_preserves_gpu_writes -- --nocapture
       - name: D3D12 alias copy readback
         env:
-          VICTORY_D3D12_WARP: '1'
-        run: cargo test -p victory-gpu --lib --features diagnostics --locked alias_copy_preserves_gpu_bytes_after_source_replacement -- --nocapture
+          SIXSEVEN_D3D12_WARP: '1'
+        run: cargo test -p sixseven-gpu --lib --features diagnostics --locked alias_copy_preserves_gpu_bytes_after_source_replacement -- --nocapture
