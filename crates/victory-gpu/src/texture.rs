@@ -336,13 +336,17 @@ pub(crate) fn test_alias_buffer_reclaim(host: &crate::host::Host) {
     let old = (4 << 32) | 10;
     let now = (8 << 32) | 30;
     let buffer = || Arc::new(Through {
-        buffer: host.uav_buffer(bytes).unwrap(),
+        buffer: host.alias_copy_buffer(bytes).unwrap(),
         copies: [10, 20],
         bytes,
         used: AtomicU64::new(old),
         parts: Vec::new(),
     });
     let recording = buffer();
+    // SAFETY: the test owns this live buffer.
+    let desc = unsafe { recording.buffer.GetDesc() };
+    assert_eq!(desc.Flags, D3D12_RESOURCE_FLAG_NONE);
+    assert_eq!(desc.Width, bytes);
     let key = usize::MAX;
     assert!(alias_buffer(key, [10, 20], || {
         assert!(cached_alias_buffer_bytes().is_some());
@@ -451,7 +455,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         if bytes[0] == 0 || bytes[0] == u64::MAX || bytes[0] != bytes[1] || !alike {
             return None;
         }
-        let buffer = host.uav_buffer(bytes[0])?;
+        let buffer = host.alias_copy_buffer(bytes[0])?;
         crate::host::name(&buffer, || {
             format!(
                 "alias copy {}x{} f{} to f{}",
