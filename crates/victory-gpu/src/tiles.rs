@@ -155,43 +155,66 @@ static POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
 
 /// Releases idle tile backing without waiting for a thread allocating tiles.
 pub(crate) fn reclaim_idle_heaps() -> u64 {
-    let Ok(mut pool) = POOL.try_lock() else {
-        return 0;
-    };
-    let (idle, count) = take_idle_heaps(&mut pool, |heap| heap.free_tiles() == HEAP_TILES);
-    let bytes = count * u64::from(HEAP_TILES) * TILE;
-    STATS[3].fetch_sub(bytes, Ordering::Relaxed);
-    STATS[8].fetch_add(count, Ordering::Relaxed);
-    drop(pool);
-    drop(idle);
-    bytes
+    const HEAP_BYTES: u64 = HEAP_TILES as u64 * TILE;
+    let count = release_idle_heaps(&POOL, |heap| heap.free_tiles() == HEAP_TILES, || {
+        STATS[3].fetch_sub(HEAP_BYTES, Ordering::Relaxed);
+        STATS[8].fetch_add(1, Ordering::Relaxed);
+    });
+    count * HEAP_BYTES
 }
 
-fn take_idle_heaps<T>(pool: &mut [Option<T>], is_idle: impl Fn(&T) -> bool) -> (Vec<T>, u64) {
-    let mut idle = Vec::new();
+fn release_idle_heaps<T>(pool: &Mutex<Vec<Option<T>>>, is_idle: impl Fn(&T) -> bool, detached: impl Fn()) -> u64 {
+    let Ok(mut slots) = pool.try_lock() else { return 0 };
+    let end = slots.len();
+    let mut next = 0;
     let mut count = 0;
-    for slot in pool {
-        if slot.as_ref().is_some_and(&is_idle) {
-            count += 1;
-            // Reclaim can be called after allocation fails. If the temporary
-            // list cannot grow, release this heap immediately.
-            if idle.try_reserve(1).is_ok() {
-                idle.extend(slot.take());
-            } else {
-                drop(slot.take());
-            }
+    while let Some(offset) = slots[next..end].iter().position(|slot| slot.as_ref().is_some_and(&is_idle)) {
+        let index = next + offset;
+        let heap = slots[index].take();
+        detached();
+        drop(slots);
+        // Normally only one idle heap is kept. Release it without allocating
+        // temporary storage or calling the driver with the pool locked.
+        drop(heap);
+        count += 1;
+        next = index + 1;
+        if next == end {
+            break;
         }
+        let Ok(remaining) = pool.try_lock() else { break };
+        slots = remaining;
     }
-    (idle, count)
+    count
 }
 
 #[cfg(test)]
 #[test]
 fn urgent_tile_heap_reclaim_preserves_live_slots() {
-    let mut pool = [Some(HEAP_TILES), None, Some(HEAP_TILES - 1)];
-    assert_eq!(take_idle_heaps(&mut pool, |&free| free == HEAP_TILES), (vec![HEAP_TILES], 1));
-    assert_eq!(pool, [None, None, Some(HEAP_TILES - 1)]);
-    assert_eq!(take_idle_heaps(&mut pool, |&free| free == HEAP_TILES), (Vec::new(), 0));
+    use std::sync::{Arc, Weak};
+
+    struct Backing {
+        owner: Weak<Mutex<Vec<Option<Backing>>>>,
+        idle: bool,
+    }
+
+    impl Drop for Backing {
+        fn drop(&mut self) {
+            if let Some(owner) = self.owner.upgrade() {
+                let slots = owner.try_lock().expect("heap release must run outside the lock");
+                assert!(slots[2].is_some());
+            }
+        }
+    }
+
+    let pool = Arc::new(Mutex::new(Vec::new()));
+    let backing = |idle| Some(Backing { owner: Arc::downgrade(&pool), idle });
+    *pool.lock().unwrap() = vec![backing(true), None, backing(false), backing(true)];
+    let detached = std::cell::Cell::new(0);
+    assert_eq!(release_idle_heaps(&pool, |heap| heap.idle, || detached.set(detached.get() + 1)), 2);
+    assert_eq!(detached.get(), 2);
+    let slots = pool.lock().unwrap();
+    assert_eq!(slots.iter().map(Option::is_some).collect::<Vec<_>>(), [false, false, true, false]);
+    assert_eq!(release_idle_heaps(&pool, |heap| heap.idle, || panic!("pool is locked")), 0);
 }
 
 /// `count` tiles of one heap, in as many runs as it takes, the lowest free
