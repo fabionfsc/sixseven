@@ -2664,16 +2664,6 @@ impl State {
         let mut promoted = 0usize;
         if !pending.is_empty() {
             let this_list = (std::ptr::from_ref(list) as usize, list.epoch());
-            let sampled = UsedResource {
-                kind: ResourceType::Srv,
-                root: RootType::Table,
-                table_offset_dwords: 0,
-                lower_bound: 0,
-                stride: 0,
-                dwords: 8,
-                user_data: 0,
-                slot: 0,
-            };
             for item in pending {
                 let (origin, index, handle, key) = (item.origin, item.index(), item.handle(), item.key());
                 if !host.slot_still_at(handle, key) {
@@ -2690,33 +2680,40 @@ impl State {
                         continue;
                     }
                 }
-                if sync.is_some() || origin != this_list {
+                if (sync.is_some() || origin != this_list)
+                    && !matches!(view, View::Shader(0, _))
+                    && crate::descriptor::host::is_texture_view(&view)
+                {
                     let placed = crate::descriptor::host::placed_texture(&view);
-                    if let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) {
-                        let resource = resource as This;
-                        let texture = crate::resource::host_resource(resource);
-                        let title_fills = texture.is_some_and(crate::texture::title_written);
-                        let first = match (&placed, &view) {
-                            (Some(_), View::Placed(_, _, desc)) => crate::resource::first_mip(desc),
-                            _ => 0,
-                        };
-                        if let (Some(sync), Some(copy)) = (sync.as_deref_mut(), crate::resource::host_copy(resource)) {
-                            sync.keep.push(copy);
+                    let Some(&View::Shader(resource, _)) = placed.as_ref().or(Some(&view)) else {
+                        host.restore_pending_list_flip(item);
+                        continue;
+                    };
+                    let resource = resource as This;
+                    let Some(copy) = crate::resource::host_copy(resource) else {
+                        host.restore_pending_list_flip(item);
+                        continue;
+                    };
+                    let first = match (&placed, &view) {
+                        (Some(_), View::Placed(_, _, desc)) => crate::resource::first_mip(desc),
+                        _ => 0,
+                    };
+                    if crate::texture::title_written(&copy.texture)
+                        && !crate::texture::ahead::there(resource)
+                        && (sync.is_some() || !crate::texture::unchanged(resource, first))
+                    {
+                        let _ = crate::residency::take_staging_deferred();
+                        let upload = readable_with_cache(list, ResourceType::Srv, &view, crate::texture::StagingCache::ReuseOnly);
+                        let failed = crate::residency::take_staging_deferred()
+                            || crate::residency::upload_refused()
+                            || !upload.usable();
+                        if failed {
+                            host.restore_pending_list_flip(item);
+                            continue;
                         }
-                        if title_fills
-                            && !crate::texture::ahead::there(resource)
-                            && (sync.is_some() || !crate::texture::unchanged(resource, first))
-                        {
-                            let _ = crate::residency::take_staging_deferred();
-                            let upload = readable_with_cache(list, sampled.kind, &view, crate::texture::StagingCache::ReuseOnly);
-                            let failed = crate::residency::take_staging_deferred()
-                                || crate::residency::upload_refused()
-                                || !upload.usable();
-                            if failed {
-                                host.restore_pending_list_flip(item);
-                                continue;
-                            }
-                        }
+                    }
+                    if let Some(sync) = sync.as_deref_mut() {
+                        sync.keep.push(copy);
                     }
                 }
                 if let Some(sync) = sync.as_deref_mut() {
@@ -2744,6 +2741,11 @@ impl State {
                 );
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_flush_for_bake(list: &HostList, host: &crate::descriptor::host::HostHeap) {
+        Self::default().flush_for_bake(list, host, None);
     }
 
     /// Whether a graphics draw is a one-shot texture compositor / decoration

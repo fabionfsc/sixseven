@@ -5985,6 +5985,25 @@ float4 lit() : SV_Target { return 1.0; }
         let mut words = [0u32; 4];
         let handle = words.as_mut_ptr() as u64;
         crate::descriptor::create_srv(std::ptr::null(), texture, std::ptr::null(), handle);
+        let origin = host.new_list().unwrap();
+        let bake = host.new_list().unwrap();
+        heap.texture_slot_flip(&origin, 0, handle);
+        {
+            let _speculative = SpeculativeTexture::new();
+            DEFER_NEXT_SPECULATIVE_TEXTURE.set(true);
+            crate::draw::State::test_flush_for_bake(&bake, &heap);
+            assert!(speculative_texture_deferred());
+            assert!(heap.shows_none(0));
+            assert!(resource(texture).host.made.lock().unwrap().is_none());
+        }
+        let pending = heap.take_pending_list_flips();
+        assert_eq!(pending.len(), 1);
+        for flip in pending {
+            heap.restore_pending_list_flip(flip);
+        }
+        drop(origin);
+        drop(bake);
+        assert!(heap.take_pending_list_flips().is_empty());
         {
             let _speculative = SpeculativeTexture::new();
             DEFER_NEXT_SPECULATIVE_TEXTURE.set(true);
