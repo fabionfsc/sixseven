@@ -463,7 +463,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !changed && before.is_none() {
         return true;
     }
-    card_writes(list, placed, &to.texture, None);
+    card_writes(list, placed, to, None);
     crate::list::ensure_state_copy(list, to, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
@@ -1524,8 +1524,13 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
 /// shortcut: two lists that write the same new level, submitted in the
 /// other order than recorded, lose the first one's write under the zeros
 /// of the other; so does an upload recorded and not yet submitted.
-pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resource, level: Option<u32>) {
-    let Some(on_demand) = crate::resource::host_tiled(resource) else {
+pub(crate) fn card_writes(
+    list: &HostList,
+    resource: This,
+    copy: &Arc<crate::resource::HostTexture>,
+    level: Option<u32>,
+) {
+    let Some(on_demand) = crate::resource::OnDemand::from_copy(copy) else {
         return;
     };
     let Some(tiled) = on_demand.tiled() else {
@@ -1545,7 +1550,8 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
         && let Some(host) = host()
     {
         const COPY_DEST: u32 = 0x400;
-        crate::list::ensure_state(list, resource, COPY_DEST);
+        crate::list::ensure_state_copy(list, copy, COPY_DEST);
+        let texture = &copy.texture;
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
         for level in (0..u32::from(d.MipLevels).min(32)).filter(|&level| fresh & (1u32 << level) != 0) {

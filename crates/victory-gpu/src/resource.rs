@@ -3650,7 +3650,7 @@ pub(crate) fn host_tiled(this: This) -> Option<OnDemand> {
     if this.is_null() || !crate::tiles::wanted() {
         return None;
     }
-    hosted(this, HostUse::Existing).map(|(host, _)| host).filter(|host| host.tiled.is_some()).map(OnDemand)
+    OnDemand::from_copy(&made_copy(this)?)
 }
 
 /// The first level a view of title texture `this` may show, if its host
@@ -3677,6 +3677,10 @@ unsafe impl Sync for OnDemand {}
 
 #[cfg(windows)]
 impl OnDemand {
+    pub(crate) fn from_copy(copy: &std::sync::Arc<HostTexture>) -> Option<Self> {
+        copy.tiled.as_ref().map(|_| Self(copy.clone()))
+    }
+
     pub(crate) fn tiled(&self) -> Option<&crate::tiles::Tiled> {
         self.0.tiled.as_ref()
     }
