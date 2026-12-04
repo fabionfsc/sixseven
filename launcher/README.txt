@@ -27,10 +27,11 @@ Start
    folder on another drive if C: is short of room. They are made again
    there on the next start.
 4. Choose your settings and press Play.
-   "Frame timing CSV" records game frame intervals and draw counts in a new
-   file under Logs. The companion -memory.csv records RAM, commit, DXGI usage
-   and idle buffers on the same timeline. The log and both CSVs share a run
-   identifier. Both recordings are off by default.
+   "Performance CSV" records frame intervals and draw counts under Logs.
+   The first row includes the CPU, GPU, dedicated VRAM, RAM and Windows build.
+   The companion -memory.csv samples process CPU use, RAM,
+   commit and DXGI memory on the same timeline. The log and both CSVs share
+   a run identifier. Performance capture is off by default.
    Use the command below to compare captures of the same route and settings.
      sixseven.exe bench-report baseline.csv candidate.csv --from 30 --to 180
    The report compares the elapsed time covered by both files. Memory data is
@@ -87,5 +88,5 @@ Report a problem
 ----------------
 Include the SixSeven version, Windows version, GPU and driver, the profile
 you used, and the scene or steps where the problem occurs. Attach the log
-from that run. For stutter or memory pressure, turn on "Frame timing CSV"
+from that run. For stutter or memory pressure, turn on "Performance CSV"
 before reproducing it and attach both CSV files from the same run.

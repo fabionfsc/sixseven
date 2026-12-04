@@ -34,6 +34,7 @@ namespace SixSeven
             AdapterSettings();
             RecommendedSettings();
             RunLogSettings();
+            PerformanceCaptureSettings();
             Console.WriteLine("Launcher tests passed.");
         }
 
@@ -104,6 +105,22 @@ namespace SixSeven
                 && custom.Contains("dlss_requested=1") && custom.Contains("dlss_mode=quality")
                 && custom.Contains("vram_limit_mib=6144") && !custom.Contains("Game Files"),
                 "The summary must use the final runtime settings without including the game path.");
+        }
+
+        static void PerformanceCaptureSettings()
+        {
+            var store = new Store();
+            var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            MainForm.SetFrameCapture(store, env, "test", "Core i7-9700K", 31.92, 26100);
+            Check(env.Count == 0, "Performance capture defaults to off.");
+            store.Set("frame_csv", "on");
+            MainForm.SetFrameCapture(store, env, "test", "Core i7-9700K", 31.92, 26100);
+            Check(env["VICTORY_BENCH_CSV"].EndsWith("frames-test.csv") &&
+                env["VICTORY_BENCH_CPU_MODEL"] == "Core i7-9700K" && env["VICTORY_BENCH_RAM_GIB"] == "31.92" &&
+                env["VICTORY_BENCH_WINDOWS_BUILD"] == "26100", "An enabled capture must receive the run path and system details.");
+            env["VICTORY_BENCH_CSV"] = "custom.csv";
+            MainForm.SetFrameCapture(store, env, "test", "", 0, 0);
+            Check(env["VICTORY_BENCH_CSV"] == "custom.csv", "A custom capture path must be preserved.");
         }
 
         static void BeforeStart()

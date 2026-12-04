@@ -58,6 +58,7 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    adapter_info: Option<(String, u64)>,
     /// Whether node 0 has unified memory, when the D3D12 query succeeds.
     pub(crate) memory_is_uma: Option<bool>,
     /// Whether that adapter is a software one (WARP or the basic render
@@ -551,6 +552,7 @@ fn sweep_enabled() -> bool {
 static URGENT_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_SWEEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SWEEP_SETTLE_US: AtomicU64 = AtomicU64::new(0);
+static ALLOCATION_RECLAIM_US: AtomicU64 = AtomicU64::new(0);
 static SWEEP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SWEEP_IDLE_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static OOM_IDLE_POOL_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1172,6 +1174,20 @@ fn private_commit(private: u64, pagefile_usage: u64) -> Option<u64> {
     (bytes != 0).then_some(bytes)
 }
 
+/// Process CPU time in 100 ns units, with the system's logical CPU count.
+fn process_cpu() -> Option<(u64, u32)> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetProcessTimes};
+    static PROCESSORS: OnceLock<u32> = OnceLock::new();
+    // SAFETY: a system query with the documented all-groups selector.
+    let processors = *PROCESSORS.get_or_init(|| unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) });
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: our own process and four separate, writable FILETIME outputs.
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) } != 0;
+    let ticks = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    (ok && processors != 0).then(|| (ticks(kernel).saturating_add(ticks(user)), processors))
+}
+
 /// Current system commit charge and limit in bytes.
 fn system_commit() -> Option<[u64; 2]> {
     use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
@@ -1200,6 +1216,7 @@ fn sample_frame_memory() -> frame_log::MemorySample {
     frame_log::MemorySample {
         ram_and_commit: crate::residency::available_memory(),
         process_memory: process_memory(),
+        process_cpu: process_cpu(),
         system_commit: system_commit(),
         video_memory: video_memory_columns(groups, vram_budget_cap()),
         staging: crate::texture::live_staging_bytes(),
@@ -1223,6 +1240,7 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
         shared_texture_bytes: crate::resource::SHARED_TEXTURES_RETIRED.load(Ordering::Relaxed),
         sweep_us: SWEEP_US.load(Ordering::Relaxed),
         sweep_settle_us: SWEEP_SETTLE_US.load(Ordering::Relaxed),
+        allocation_reclaim_us: ALLOCATION_RECLAIM_US.load(Ordering::Relaxed),
         fence_wait_us: FENCE_WAIT_US.load(Ordering::Relaxed),
         allocation_oom: ALLOCATION_OOM.each_ref().map(|count| count.load(Ordering::Relaxed)),
         sweep_idle_pool_bytes: SWEEP_IDLE_POOL_BYTES.load(Ordering::Relaxed),
@@ -1483,13 +1501,16 @@ fn create() -> windows::core::Result<Host> {
         }
         let software = warp || desc.as_ref().is_none_or(software_adapter);
         let vendor = desc.as_ref().map(|desc| desc.VendorId);
-        if let Some(desc) = desc {
+        let adapter_info = if let Some(desc) = desc {
             let end = desc.Description.iter().position(|&unit| unit == 0).unwrap_or(desc.Description.len());
             let name = String::from_utf16_lossy(&desc.Description[..end]);
-            tracing::info!(adapter = %name, vendor = desc.VendorId, device = desc.DeviceId, dedicated_mib = desc.DedicatedVideoMemory >> 20, software, "host D3D12 adapter");
+            let dedicated_mib = (desc.DedicatedVideoMemory as u64) >> 20;
+            tracing::info!(adapter = %name, vendor = desc.VendorId, device = desc.DeviceId, dedicated_mib, software, "host D3D12 adapter");
+            Some((name, dedicated_mib))
         } else {
             tracing::warn!(warp, "could not identify the host D3D12 adapter");
-        }
+            None
+        };
         require_direct_heaps(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
@@ -1586,6 +1607,7 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            adapter_info,
             memory_is_uma,
             software,
             fallback_view: OnceLock::new(),
@@ -3386,6 +3408,7 @@ fn trim_list_uploads(limit: u64) -> u64 {
 }
 
 fn reclaim_for_allocation(operation: &str) -> bool {
+    let began = frame_log::timing_start();
     let bytes = trim_spare_chunks(0) + trim_list_uploads(0);
     let preludes = trim_preludes(0);
     let idle_lists = crate::list::trim_idle_lists(true);
@@ -3394,6 +3417,9 @@ fn reclaim_for_allocation(operation: &str) -> bool {
     let alias_bytes = crate::texture::trim_idle_alias_buffers(crate::residency::HOST_CACHE_PRESSURE_IDLE_MS);
     let idle_copies_bytes = crate::shadow::reclaim_idle_copies();
     let idle_heap_bytes = crate::pool::reclaim_idle_blocks();
+    if let Some(began) = began {
+        ALLOCATION_RECLAIM_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
     OOM_IDLE_POOL_BYTES.fetch_add(bytes + staging_bytes + alias_bytes + idle_heap_bytes, Ordering::Relaxed);
     OOM_COPY_POOL_BYTES.fetch_add(idle_copies_bytes, Ordering::Relaxed);
     if bytes == 0 && staging_bytes == 0 && alias_bytes == 0 && idle_copies_bytes == 0 && idle_heap_bytes == 0 && preludes == 0 && idle_lists == 0 {
@@ -11756,7 +11782,7 @@ struct Meter {
 }
 
 impl Meter {
-    fn new() -> Self {
+    fn new(adapter_info: Option<(&str, u64)>) -> Self {
         let now = std::time::Instant::now();
         let drawn = crate::draw::drawn();
         Meter {
@@ -11772,7 +11798,7 @@ impl Meter {
             last: now,
             intervals: Vec::with_capacity(512),
             caption: None,
-            frame_log: frame_log::FrameLog::open(now, drawn, sample_frame_reclaim()),
+            frame_log: frame_log::FrameLog::open(now, drawn, sample_frame_reclaim(), adapter_info),
         }
     }
 
@@ -12684,7 +12710,7 @@ impl Host {
                 copy,
                 ahead: Vec::new(),
                 hwnd,
-                meter: Meter::new(),
+                meter: Meter::new(self.adapter_info.as_ref().map(|(name, mib)| (name.as_str(), *mib))),
                 composer: None,
                 tearing,
                 presents_tearing: tearing,

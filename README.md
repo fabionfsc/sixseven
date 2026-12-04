@@ -31,7 +31,11 @@ The script writes `target\sixseven-windows-x64.zip` and an unpacked folder of th
 
 ## Diagnostics
 
-Use **Logs** in the launcher to open `%LOCALAPPDATA%\sixseven\logs`. Enable **Frame timing CSV** to record frame intervals, draw counts and urgent memory sweeps. The companion `-memory.csv` samples RAM, commit, DXGI usage and buffer caches about once a second. The launcher gives the log and both CSVs the same run identifier.
+Use **Logs** in the launcher to open `%LOCALAPPDATA%\sixseven\logs`. Enable **Performance CSV** to record frame intervals, draw counts and urgent memory sweeps. The first frame row records the CPU, the actual D3D12 adapter and its dedicated VRAM, total physical RAM and the Windows build when available. The companion `-memory.csv` samples process CPU use, RAM, commit, DXGI memory and buffer caches about once a second. Both CSVs share the run identifier with the log. Performance capture is off by default.
+
+`process_cpu_pct` is the share of the system's logical CPU capacity used by the SixSeven process during the sample interval. The first sample has no preceding interval, so its CPU field is empty.
+
+`allocation_reclaim_us` measures time spent reclaiming resources after D3D12 allocation failures. It is separate from periodic sweeps and fence waits. Work on concurrent callers can overlap, so the sum is not a direct measure of frame delay.
 
 The memory CSV records CPU snapshot capacity attached to live buffer copies separately from idle snapshot capacity. Attached capacity includes snapshots retained between submissions. Both values are sampled.
 
@@ -68,7 +72,7 @@ Frame timing describes the runtime loop. New captures also record held, occluded
 
 ## Report a problem
 
-Include the SixSeven version, Windows version, RAM, GPU and driver, selected profile, and the steps or scene where the problem occurs. Attach the log from that run. For stutter or memory pressure, enable **Frame timing CSV** before reproducing the issue and attach both CSVs from the same run. [Open an issue](https://github.com/fabionfsc/sixseven/issues/new).
+Include the SixSeven version, Windows version, RAM, GPU and driver, selected profile, and the steps or scene where the problem occurs. Attach the log from that run. For stutter or memory pressure, enable **Performance CSV** before reproducing the issue and attach both CSVs from the same run. [Open an issue](https://github.com/fabionfsc/sixseven/issues/new).
 
 ## License
 

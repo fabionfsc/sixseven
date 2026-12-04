@@ -10,6 +10,7 @@ use super::PresentResult;
 pub(super) struct MemorySample {
     pub(super) ram_and_commit: Option<[u64; 2]>,
     pub(super) process_memory: [Option<u64>; 2],
+    pub(super) process_cpu: Option<(u64, u32)>,
     pub(super) system_commit: Option<[u64; 2]>,
     pub(super) video_memory: [Option<u64>; 5],
     pub(super) staging: u64,
@@ -29,6 +30,7 @@ pub(super) struct MemorySample {
 struct MemoryLog {
     file: BufWriter<File>,
     next_sample: Instant,
+    previous_cpu: Option<(f64, u64)>,
 }
 
 impl MemoryLog {
@@ -39,11 +41,12 @@ impl MemoryLog {
         let mut file = BufWriter::new(File::create_new(path)?);
         writeln!(
             file,
-            "frame,elapsed_ms,physical_available_bytes,commit_available_bytes,process_working_set_bytes,process_private_commit_bytes,dxgi_local_budget_bytes,dxgi_local_used_bytes,dxgi_shared_budget_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,texture_staging_bytes,idle_snapshots_bytes,idle_list_uploads_bytes,idle_scratch_bytes,pressure,critical,idle_ahead_shared_bytes,idle_ahead_card_bytes,system_commit_used_bytes,system_commit_limit_bytes,tile_heap_bytes,mapped_tile_bytes,attached_snapshot_bytes,texture_pool_backing_bytes,texture_pool_resting_bytes,texture_pool_free_bytes,texture_pool_largest_free_bytes,cached_alias_buffer_bytes"
+            "frame,elapsed_ms,physical_available_bytes,commit_available_bytes,process_working_set_bytes,process_private_commit_bytes,dxgi_local_budget_bytes,dxgi_local_used_bytes,dxgi_shared_budget_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,texture_staging_bytes,idle_snapshots_bytes,idle_list_uploads_bytes,idle_scratch_bytes,pressure,critical,idle_ahead_shared_bytes,idle_ahead_card_bytes,system_commit_used_bytes,system_commit_limit_bytes,tile_heap_bytes,mapped_tile_bytes,attached_snapshot_bytes,texture_pool_backing_bytes,texture_pool_resting_bytes,texture_pool_free_bytes,texture_pool_largest_free_bytes,cached_alias_buffer_bytes,process_cpu_pct"
         )?;
         Ok(Self {
             file,
             next_sample: start,
+            previous_cpu: None,
         })
     }
 
@@ -82,11 +85,20 @@ impl MemoryLog {
         } else {
             write!(self.file, ",,,,")?;
         }
+        write!(self.file, ",")?;
         if let Some(bytes) = memory.cached_alias_buffer_bytes {
-            writeln!(self.file, ",{bytes}")?;
-        } else {
-            writeln!(self.file, ",")?;
+            write!(self.file, "{bytes}")?;
         }
+        write!(self.file, ",")?;
+        if let Some((ticks, processors)) = memory.process_cpu
+            && let Some((before_ms, before_ticks)) = self.previous_cpu.replace((elapsed, ticks))
+            && let Some(delta) = ticks.checked_sub(before_ticks)
+            && elapsed > before_ms
+        {
+            let percent = delta as f64 / ((elapsed - before_ms) * 100.0 * f64::from(processors));
+            write!(self.file, "{percent:.2}")?;
+        }
+        writeln!(self.file)?;
         self.file.flush()
     }
 }
@@ -97,6 +109,7 @@ pub(super) struct FrameLog {
     last: Instant,
     drawn: u64,
     reclaim: ReclaimSample,
+    hardware: [String; 5],
     frame: u64,
     memory: Option<MemoryLog>,
 }
@@ -107,6 +120,7 @@ pub(super) struct ReclaimSample {
     pub(super) shared_texture_bytes: u64,
     pub(super) sweep_us: u64,
     pub(super) sweep_settle_us: u64,
+    pub(super) allocation_reclaim_us: u64,
     pub(super) fence_wait_us: u64,
     // No retry, local success/failure, then concurrent success/failure.
     pub(super) allocation_oom: [u64; 5],
@@ -134,21 +148,37 @@ pub(super) fn timing_start() -> Option<Instant> {
 }
 
 impl FrameLog {
-    pub(super) fn open(now: Instant, drawn: u64, reclaim: ReclaimSample) -> Option<Self> {
+    pub(super) fn open(
+        now: Instant,
+        drawn: u64,
+        reclaim: ReclaimSample,
+        adapter_info: Option<(&str, u64)>,
+    ) -> Option<Self> {
         let path = std::env::var_os("VICTORY_BENCH_CSV")?;
         let path = Path::new(&path);
-        Self::create(path, now, drawn, reclaim)
+        let cpu_model = std::env::var("VICTORY_BENCH_CPU_MODEL").unwrap_or_default();
+        let ram = std::env::var("VICTORY_BENCH_RAM_GIB").unwrap_or_default();
+        let windows_build = std::env::var("VICTORY_BENCH_WINDOWS_BUILD").unwrap_or_default();
+        let dedicated = adapter_info.map(|(_, mib)| mib.to_string()).unwrap_or_default();
+        let gpu_model = adapter_info.map_or("", |(name, _)| name);
+        Self::create(path, now, drawn, reclaim, [&cpu_model, gpu_model, &dedicated, &ram, &windows_build])
             .inspect_err(|error| {
                 tracing::warn!(path = %path.display(), %error, "cannot create frame CSV");
             })
             .ok()
     }
 
-    fn create(path: &Path, now: Instant, drawn: u64, reclaim: ReclaimSample) -> io::Result<Self> {
+    fn create(
+        path: &Path,
+        now: Instant,
+        drawn: u64,
+        reclaim: ReclaimSample,
+        hardware: [&str; 5],
+    ) -> io::Result<Self> {
         let mut file = BufWriter::new(File::create_new(path)?);
         writeln!(
             file,
-            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes,present_outcome,present_hresult,present_retried,texture_staging_hits,texture_staging_misses,texture_staging_pooled,texture_staging_dedicated,texture_staging_wait_ns,texture_staging_hit_hold_ns,texture_staging_pooled_hold_ns,texture_staging_dedicated_hold_ns,texture_staging_unbacked_hold_ns"
+            "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes,present_outcome,present_hresult,present_retried,texture_staging_hits,texture_staging_misses,texture_staging_pooled,texture_staging_dedicated,texture_staging_wait_ns,texture_staging_hit_hold_ns,texture_staging_pooled_hold_ns,texture_staging_dedicated_hold_ns,texture_staging_unbacked_hold_ns,cpu_model,gpu_model,gpu_dedicated_mib,ram_gib,windows_build,allocation_reclaim_us"
         )?;
         let memory = MemoryLog::create(path, now)
             .inspect_err(
@@ -161,6 +191,8 @@ impl FrameLog {
             last: now,
             drawn,
             reclaim,
+            // Keep labels on one row and compatible with the numeric CSV reader.
+            hardware: hardware.map(|model| model.trim().replace([',', '\r', '\n', '"'], " ")),
             frame: 0,
             memory,
         })
@@ -187,6 +219,9 @@ impl FrameLog {
         let sweep_settle_us = reclaim
             .sweep_settle_us
             .saturating_sub(self.reclaim.sweep_settle_us);
+        let allocation_reclaim_us = reclaim
+            .allocation_reclaim_us
+            .saturating_sub(self.reclaim.allocation_reclaim_us);
         let fence_wait_us = reclaim
             .fence_wait_us
             .saturating_sub(self.reclaim.fence_wait_us);
@@ -235,7 +270,12 @@ impl FrameLog {
         let [hits, misses, pooled, dedicated, wait_ns, hit_hold_ns, pooled_hold_ns, dedicated_hold_ns, unbacked_hold_ns] = std::array::from_fn(|i| {
             reclaim.staging_lock[i].saturating_sub(self.reclaim.staging_lock[i])
         });
-        writeln!(self.file, ",{hits},{misses},{pooled},{dedicated},{wait_ns},{hit_hold_ns},{pooled_hold_ns},{dedicated_hold_ns},{unbacked_hold_ns}")?;
+        let [cpu, gpu, dedicated_mib, ram, windows_build] = if self.frame == 1 {
+            self.hardware.each_ref().map(String::as_str)
+        } else {
+            [""; 5]
+        };
+        writeln!(self.file, ",{hits},{misses},{pooled},{dedicated},{wait_ns},{hit_hold_ns},{pooled_hold_ns},{dedicated_hold_ns},{unbacked_hold_ns},{cpu},{gpu},{dedicated_mib},{ram},{windows_build},{allocation_reclaim_us}")?;
         let sample_due = self
             .memory
             .as_ref()
@@ -285,6 +325,7 @@ mod tests {
                 sweep_us: 1000,
                 fence_wait_us: 1000,
                 sweep_settle_us: 100,
+                allocation_reclaim_us: 50,
                 allocation_oom: [1, 1, 1, 5, 7],
                 sweep_idle_pool_bytes: 200,
                 oom_idle_pool_bytes: 100,
@@ -301,6 +342,7 @@ mod tests {
                 texture_sweep_bytes: [80, 60, 0, 0],
                 staging_lock: [0; 9],
             },
+            ["Core i7-9700K", "RTX 3070 Ti, Example", "8192", "31.92", "26100"],
         )
         .unwrap();
         log.present(
@@ -313,6 +355,7 @@ mod tests {
                 sweep_us: 1000,
                 fence_wait_us: 1100,
                 sweep_settle_us: 100,
+                allocation_reclaim_us: 50,
                 allocation_oom: [1, 1, 1, 5, 7],
                 sweep_idle_pool_bytes: 200,
                 oom_idle_pool_bytes: 100,
@@ -342,6 +385,7 @@ mod tests {
                 sweep_us: 1320,
                 fence_wait_us: 1600,
                 sweep_settle_us: 180,
+                allocation_reclaim_us: 175,
                 allocation_oom: [1, 2, 1, 6, 7],
                 sweep_idle_pool_bytes: 1200,
                 oom_idle_pool_bytes: 110,
@@ -376,6 +420,7 @@ mod tests {
                 sweep_us: 1320,
                 fence_wait_us: 1600,
                 sweep_settle_us: 180,
+                allocation_reclaim_us: 175,
                 allocation_oom: [3, 2, 2, 6, 8],
                 sweep_idle_pool_bytes: 1200,
                 oom_idle_pool_bytes: 610,
@@ -401,15 +446,15 @@ mod tests {
                 .contains("3,30.000,3.000,0,0,63")
         );
         drop(log);
-        assert!(FrameLog::create(&path, start, 10, ReclaimSample::default()).is_err());
+        assert!(FrameLog::create(&path, start, 10, ReclaimSample::default(), [""; 5]).is_err());
         let csv = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             csv,
             concat!(
-                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes,present_outcome,present_hresult,present_retried,texture_staging_hits,texture_staging_misses,texture_staging_pooled,texture_staging_dedicated,texture_staging_wait_ns,texture_staging_hit_hold_ns,texture_staging_pooled_hold_ns,texture_staging_dedicated_hold_ns,texture_staging_unbacked_hold_ns\n",
-                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,accepted,0x00000000,1,0,0,0,0,0,0,0,0,0\n",
-                "2,27.000,15.000,5,2,0,320,500,0,2,0,1000,10,50,0,1,0,80,3,0,3,2,4,2,0,17,4,3,1024,700,512,0,held,,0,8,5,2,1,600,400,700,200,100\n",
-                "3,30.000,3.000,0,0,63,0,0,2,0,2,0,500,0,210,0,1,0,0,2,4,0,1,0,4,0,0,1,0,0,256,63,occluded,0x087a0001,0,1,2,0,1,800,80,0,2600,400\n"
+                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes,present_outcome,present_hresult,present_retried,texture_staging_hits,texture_staging_misses,texture_staging_pooled,texture_staging_dedicated,texture_staging_wait_ns,texture_staging_hit_hold_ns,texture_staging_pooled_hold_ns,texture_staging_dedicated_hold_ns,texture_staging_unbacked_hold_ns,cpu_model,gpu_model,gpu_dedicated_mib,ram_gib,windows_build,allocation_reclaim_us\n",
+                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,accepted,0x00000000,1,0,0,0,0,0,0,0,0,0,Core i7-9700K,RTX 3070 Ti  Example,8192,31.92,26100,0\n",
+                "2,27.000,15.000,5,2,0,320,500,0,2,0,1000,10,50,0,1,0,80,3,0,3,2,4,2,0,17,4,3,1024,700,512,0,held,,0,8,5,2,1,600,400,700,200,100,,,,,,125\n",
+                "3,30.000,3.000,0,0,63,0,0,2,0,2,0,500,0,210,0,1,0,0,2,4,0,1,0,4,0,0,1,0,0,256,63,occluded,0x087a0001,0,1,2,0,1,800,80,0,2600,400,,,,,,0\n"
             )
         );
     }
@@ -419,10 +464,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frames.csv");
         let start = Instant::now();
-        let mut log = FrameLog::create(&path, start, 0, ReclaimSample::default()).unwrap();
+        let mut log = FrameLog::create(&path, start, 0, ReclaimSample::default(), [""; 5]).unwrap();
         log.present(start, 0, PresentResult::default(), ReclaimSample::default(), || MemorySample {
             ram_and_commit: Some([10, 20]),
             process_memory: [Some(5), None],
+            process_cpu: Some((2_000_000, 4)),
             system_commit: Some([50, 200]),
             tile_heap_bytes: 67_108_864,
             mapped_tile_bytes: 65_536,
@@ -455,22 +501,22 @@ mod tests {
             0,
             PresentResult::default(),
             ReclaimSample::default(),
-            MemorySample::default,
+            || MemorySample { process_cpu: Some((22_000_000, 4)), ..MemorySample::default() },
         )
         .unwrap();
         drop(log);
         let text = std::fs::read_to_string(dir.path().join("frames-memory.csv")).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].split(',').count(), 29);
-        assert!(lines[0].ends_with(",attached_snapshot_bytes,texture_pool_backing_bytes,texture_pool_resting_bytes,texture_pool_free_bytes,texture_pool_largest_free_bytes,cached_alias_buffer_bytes"));
+        assert_eq!(lines[0].split(',').count(), 30);
+        assert!(lines[0].ends_with(",attached_snapshot_bytes,texture_pool_backing_bytes,texture_pool_resting_bytes,texture_pool_free_bytes,texture_pool_largest_free_bytes,cached_alias_buffer_bytes,process_cpu_pct"));
         assert_eq!(
             lines[1],
-            "1,0.000,10,20,5,,100,0,,,90,0,128,0,0,1,0,131072,65536,50,200,67108864,65536,256,1024,0,512,256,4096"
+            "1,0.000,10,20,5,,100,0,,,90,0,128,0,0,1,0,131072,65536,50,200,67108864,65536,256,1024,0,512,256,4096,"
         );
-        assert_eq!(lines[2].split(',').count(), 29);
+        assert_eq!(lines[2].split(',').count(), 30);
         assert!(lines[2].starts_with("3,1000.000,"));
-        assert!(lines[2].ends_with(",,,0,0,0,,,,,"));
+        assert!(lines[2].ends_with(",,,0,0,0,,,,,,50.00"));
     }
 
     #[test]
@@ -480,7 +526,7 @@ mod tests {
         let memory = dir.path().join("frames-memory.csv");
         std::fs::write(&memory, "prior").unwrap();
         let start = Instant::now();
-        let mut log = FrameLog::create(&path, start, 0, ReclaimSample::default()).unwrap();
+        let mut log = FrameLog::create(&path, start, 0, ReclaimSample::default(), [""; 5]).unwrap();
         log.present(start, 0, PresentResult::default(), ReclaimSample::default(), || {
             panic!("memory output was unavailable")
         })

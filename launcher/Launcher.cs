@@ -439,6 +439,8 @@ namespace SixSeven
 
     static class Settings
     {
+        internal const string FrameCsvDefault = "off";
+
         public static Opt[] Options(Card card)
         {
             return new Opt[] {
@@ -495,10 +497,10 @@ namespace SixSeven
                     new string[] { "release", "diag" },
                     new string[] { "Release", "Diagnostics (slower; F2 saves the frame)" },
                     "Diagnostics: for finding faults. Needs sixseven-diag.exe beside the launcher (built from the source with the diagnostics feature; not in the release). While playing, F2 saves the frame being drawn, with everything needed to look at it later, under %LOCALAPPDATA%\\sixseven\\captures (several GB each)."),
-                new Opt("frame_csv", "Frame timing CSV", false, "off",
+                new Opt("frame_csv", "Performance CSV", false, FrameCsvDefault,
                     new string[] { "off", "on" },
                     new string[] { "Off", "Record to Logs" },
-                    "Records game frame intervals, draw counts and a companion RAM and VRAM CSV. Generated frames are not counted."),
+                    "Records frame timing, hardware models and draw counts. A companion CSV records process CPU use, RAM and VRAM. Generated frames are not counted."),
                 new Opt("log", "Log", false, "full",
                     new string[] { "full", "warn" },
                     new string[] { "Full (for bug reports)", "Warnings only" },
@@ -2060,6 +2062,16 @@ namespace SixSeven
             catch (Exception) { }
         }
 
+        internal static void SetFrameCapture(Store store, Dictionary<string, string> env, string run, string cpu, double ram, int windowsBuild)
+        {
+            if (store.Get("frame_csv", Settings.FrameCsvDefault) == "on" && !env.ContainsKey("VICTORY_BENCH_CSV"))
+                env["VICTORY_BENCH_CSV"] = Path.Combine(Store.LogDir, "frames-" + run + ".csv");
+            if (!env.ContainsKey("VICTORY_BENCH_CSV")) return;
+            if (cpu.Length > 0) env["VICTORY_BENCH_CPU_MODEL"] = cpu;
+            if (ram > 0) env["VICTORY_BENCH_RAM_GIB"] = ram.ToString("0.00", CultureInfo.InvariantCulture);
+            if (windowsBuild > 0) env["VICTORY_BENCH_WINDOWS_BUILD"] = windowsBuild.ToString(CultureInfo.InvariantCulture);
+        }
+
         void Start(string exe, string console, Dictionary<string, string> env)
         {
             if (preparation.Cancelled) { BackToLauncher("Cancelled."); return; }
@@ -2077,16 +2089,15 @@ namespace SixSeven
                     env["VICTORY_PROCESS_PRIORITY"] = "normal";
                 string run = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N");
                 logPath = Path.Combine(Store.LogDir, "sixseven-" + run + ".log");
-                if (store.Get("frame_csv", "off") == "on" && !env.ContainsKey("VICTORY_BENCH_CSV"))
-                    env["VICTORY_BENCH_CSV"] = Path.Combine(Store.LogDir, "frames-" + run + ".csv");
+                string cpu = ProcessorName();
+                int windowsBuild = D3d12Check.WindowsBuild();
+                double ram = MemoryCheck.RamGb();
+                SetFrameCapture(store, env, run, cpu, ram, windowsBuild);
                 log = new StreamWriter(new FileStream(logPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read), new UTF8Encoding(false));
                 log.AutoFlush = true;
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in env) if (p.Key != "VICTORY_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
-                int windowsBuild = D3d12Check.WindowsBuild();
-                string cpu = ProcessorName();
-                double ram = MemoryCheck.RamGb();
                 log.WriteLine("# launcher {0}; card: {1}; adapter_vendor=0x{2:X4}; runtime={3}",
                     Application.ProductVersion, card.Description, card.VendorId, Path.GetFileName(Victory));
                 log.WriteLine("# system windows_build={0}; cpu={1}; logical_processors={2}; ram_gib={3}",
