@@ -263,6 +263,36 @@ unsafe impl Sync for Through {}
 
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+// Serialize misses without holding the cache lock during driver allocation.
+static THROUGH_CREATION: Mutex<()> = Mutex::new(());
+
+fn alias_buffer(
+    resource: usize,
+    copies: [u64; 2],
+    create: impl FnOnce() -> Option<Through>,
+) -> Option<Arc<Through>> {
+    let lookup = || {
+        let table = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        matching_alias_buffer(table.as_ref()?, resource, copies).cloned()
+    };
+    if let Some(found) = lookup() {
+        return Some(found);
+    }
+
+    let creation = THROUGH_CREATION.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = lookup() {
+        return Some(found);
+    }
+    let entry = Arc::new(create()?);
+    let replaced = {
+        let mut table = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        table.get_or_insert_with(HashMap::new).insert(resource, entry.clone())
+    };
+    drop(creation);
+    drop(replaced);
+    Some(entry)
+}
+
 
 /// Requested bytes of the buffers currently owned by the alias cache.
 pub(crate) fn cached_alias_buffer_bytes() -> Option<u64> {
@@ -313,6 +343,15 @@ pub(crate) fn test_alias_buffer_reclaim(host: &crate::host::Host) {
         parts: Vec::new(),
     });
     let recording = buffer();
+    let key = usize::MAX;
+    assert!(alias_buffer(key, [10, 20], || {
+        assert!(cached_alias_buffer_bytes().is_some());
+        None
+    }).is_none());
+    let cached = alias_buffer(key, [10, 20], || Arc::try_unwrap(buffer()).ok()).unwrap();
+    let reused = alias_buffer(key, [10, 20], || panic!("allocated for a cache hit")).unwrap();
+    assert!(Arc::ptr_eq(&cached, &reused));
+    drop(THROUGH.lock().unwrap_or_else(|e| e.into_inner()).as_mut().unwrap().remove(&key));
     let list = host.new_list().unwrap();
     let listed = buffer();
     list.keep(&listed.buffer);
@@ -360,96 +399,86 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let to = &write.0;
     let copies = [from.serial, to.serial];
     let Some(host) = host() else { return false };
-    let (through, replaced) = {
-        let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
-        match matching_alias_buffer(map, placed as usize, copies) {
-            Some(through) => (through.clone(), None),
-            None => {
-                // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.texture.GetDesc(), to.texture.GetDesc()) };
-                // Levels times layers (a volume's slices are one part).
-                let count = |d: &D3D12_RESOURCE_DESC| {
-                    let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-                        1
-                    } else {
-                        u32::from(d.DepthOrArraySize)
-                    };
-                    u32::from(d.MipLevels) * layers
-                };
-                let parts = count(&of_from);
-                if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
-                    return false;
-                }
-                let mut rows = [(); 2]
-                    .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
-                let mut bytes = [0u64; 2];
-                // SAFETY: plain queries; the out pointers are ours and
-                // hold `parts` layouts each.
-                unsafe {
-                    host.device.GetCopyableFootprints(
-                        &of_from,
-                        0,
-                        parts,
-                        0,
-                        Some(rows[0].as_mut_ptr()),
-                        None,
-                        None,
-                        Some(&mut bytes[0]),
-                    );
-                    host.device.GetCopyableFootprints(
-                        &of_to,
-                        0,
-                        parts,
-                        0,
-                        Some(rows[1].as_mut_ptr()),
-                        None,
-                        None,
-                        Some(&mut bytes[1]),
-                    );
-                }
-                let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
-                    let (fa, fb) = (a.Footprint, b.Footprint);
-                    a.Offset == b.Offset
-                        && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
-                            == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
-                });
-                if bytes[0] == 0 || bytes[0] == u64::MAX || bytes[0] != bytes[1] || !alike {
-                    return false;
-                }
-                let Some(buffer) = host.uav_buffer(bytes[0]) else {
-                    return false;
-                };
-                crate::host::name(&buffer, || {
-                    format!(
-                        "alias copy {}x{} f{} to f{}",
-                        of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-                    )
-                });
-                tracing::info!(
-                    view = ?placed,
-                    texture = ?source,
-                    width = of_from.Width,
-                    height = of_from.Height,
-                    parts,
-                    written_as = of_from.Format.0,
-                    read_as = of_to.Format.0,
-                    "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
-                );
-                let [of_written, of_read] = rows;
-                let through = Arc::new(Through {
-                    buffer,
-                    copies,
-                    bytes: bytes[0],
-                    used: AtomicU64::new(crate::host::moment()),
-                    parts: of_written.into_iter().zip(of_read).collect(),
-                });
-                let replaced = map.insert(placed as usize, through.clone());
-                (through, replaced)
-            }
+    let Some(through) = alias_buffer(placed as usize, copies, || {
+        // SAFETY: live textures.
+        let (of_from, of_to) = unsafe { (from.texture.GetDesc(), to.texture.GetDesc()) };
+        // Levels times layers (a volume's slices are one part).
+        let count = |d: &D3D12_RESOURCE_DESC| {
+            let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                1
+            } else {
+                u32::from(d.DepthOrArraySize)
+            };
+            u32::from(d.MipLevels) * layers
+        };
+        let parts = count(&of_from);
+        if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
+            return None;
         }
+        let mut rows = [(); 2]
+            .map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
+        let mut bytes = [0u64; 2];
+        // SAFETY: plain queries; the out pointers are ours and
+        // hold `parts` layouts each.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &of_from,
+                0,
+                parts,
+                0,
+                Some(rows[0].as_mut_ptr()),
+                None,
+                None,
+                Some(&mut bytes[0]),
+            );
+            host.device.GetCopyableFootprints(
+                &of_to,
+                0,
+                parts,
+                0,
+                Some(rows[1].as_mut_ptr()),
+                None,
+                None,
+                Some(&mut bytes[1]),
+            );
+        }
+        let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
+            let (fa, fb) = (a.Footprint, b.Footprint);
+            a.Offset == b.Offset
+                && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
+                    == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
+        });
+        if bytes[0] == 0 || bytes[0] == u64::MAX || bytes[0] != bytes[1] || !alike {
+            return None;
+        }
+        let buffer = host.uav_buffer(bytes[0])?;
+        crate::host::name(&buffer, || {
+            format!(
+                "alias copy {}x{} f{} to f{}",
+                of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+            )
+        });
+        tracing::info!(
+            view = ?placed,
+            texture = ?source,
+            width = of_from.Width,
+            height = of_from.Height,
+            parts,
+            written_as = of_from.Format.0,
+            read_as = of_to.Format.0,
+            "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
+        );
+        let [of_written, of_read] = rows;
+        Some(Through {
+            buffer,
+            copies,
+            bytes: bytes[0],
+            used: AtomicU64::new(crate::host::moment()),
+            parts: of_written.into_iter().zip(of_read).collect(),
+        })
+    }) else {
+        return false;
     };
-    drop(replaced);
     through.used.fetch_max(crate::host::moment(), Ordering::Relaxed);
     let changed = list.note_alias_copy(placed as usize, from.serial, to.serial);
     // The source's first use in the list records nothing (its prelude
