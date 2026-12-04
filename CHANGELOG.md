@@ -2,6 +2,14 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.23
+
+- Reclaim idle staging and exact-view buffers without adding temporary heap allocations to the normal reclaim batch (`0b4b65`, `bd083a`).
+- Name long D3D12 fence waits and descriptor sync rounds in Performance CSV session logs (`4a242f`, `b50b79`).
+- Skip periodic GPU texture-pool diagnostics when the allocation lock is busy (`0d0cc4`).
+- Pause speculative staging growth and reclaim eligible idle backing when a DXGI segment has no budget and still carries usage (`d02368`, `25d13b`).
+- Retire replaced texture copies in order without rebuilding temporary vectors under the queue lock (`756115`).
+
 ## v0.1.0-preview.22
 
 - Release idle texture and tile heaps outside their pool locks under memory pressure (`bf52d8`, `306c30`).
