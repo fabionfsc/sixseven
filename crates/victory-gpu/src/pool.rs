@@ -603,17 +603,21 @@ pub(crate) fn texture_space_sample() -> Option<[u64; 4]> {
 /// lies free in them ([`texture_block`], [`pack`]).
 pub(crate) fn log() {
     let (blocks, empty, resting, free, held, longest, thin) = {
-        let pool = lock(&TEXTURES);
+        let Ok(pool) = TEXTURES.try_lock() else { return };
         let size = pool.size();
-        let live: Vec<&Block<ID3D12Heap>> = pool.blocks.iter().flatten().collect();
-        let empty = live.iter().filter(|b| b.free.whole(size)).count();
-        let free: u64 = live.iter().map(|b| b.free.1).sum();
-        let longest = live.iter().map(|b| b.free.longest()).sum::<u64>() / live.len().max(1) as u64;
+        let (mut blocks, mut empty, mut free, mut longest, mut thin) = (0, 0, 0, 0, 0);
         // Blocks under a quarter used and not empty: what keeps a block from
         // going back.
-        let thin = live.iter().filter(|b| !b.free.whole(size) && b.free.1 > size / 4 * 3).count();
-        let held = pool.held_bytes(live.len(), free);
-        (live.len(), empty, pool.resting_bytes, free, held, longest, thin)
+        for block in pool.blocks.iter().flatten() {
+            let whole = block.free.whole(size);
+            blocks += 1;
+            empty += usize::from(whole);
+            free += block.free.1;
+            longest += block.free.longest();
+            thin += usize::from(!whole && block.free.1 > size / 4 * 3);
+        }
+        let held = pool.held_bytes(blocks, free);
+        (blocks, empty, pool.resting_bytes, free, held, longest / blocks.max(1) as u64, thin)
     };
     tracing::info!(
         "texture blocks: {blocks} of {} MB ({}), {} MB held by textures, {} MB free in them and {} MB resting before reuse; {empty} blocks \
