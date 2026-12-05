@@ -2,6 +2,12 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.27
+
+- Prioritize the facial compute pipeline during scene setup and correlate pipeline queue, build, and D3D12 timings in Performance CSV sessions (`e1af04`).
+- Record D3D12 fence wait time by operation and report the share of occluded presents (`76f6e9`).
+- Embed the SixSeven icon in both Windows executables and standardize the default AppData path as `%LOCALAPPDATA%\SixSeven` (`bddd87`).
+
 ## v0.1.0-preview.26
 
 - Scope the host pipeline library to the shader translator fingerprint while retaining pipeline history for warm-up (`97fb4a`).
