@@ -19,6 +19,8 @@ SixSeven is an experimental Windows x64 compatibility layer for an Xbox Series t
 
 `sixlauncher.exe` applies your settings and starts `sixseven.exe`, the compatibility layer. The first launch and some updates compile shaders and can take several minutes. Press **F1** in game for settings and controls.
 
+The launcher chooses defaults from your CPU, graphics adapter, RAM, VRAM, and display. Saved choices take precedence. Use **Automatic profile** to restore the defaults. Frame Generation starts off in automatic mode.
+
 ## Build from source
 
 Open PowerShell at the repository root on Windows x64 with the pinned Rust toolchain and MSVC build tools installed.

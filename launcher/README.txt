@@ -36,10 +36,11 @@ Start
      sixseven.exe bench-report baseline.csv candidate.csv --from 30 --to 180
    The report compares the elapsed time covered by both files. Memory data is
    read from the companion CSVs when available.
-   "Recommended settings" (top right) checks this PC: graphics card and
-   its memory, monitor resolution and refresh rate, RAM, processor threads
-   and Windows' GPU scheduling. It shows what it found and what it would
-   set, and applies the changes if you confirm.
+   "Automatic profile" (top right) shows the defaults selected from this
+   PC's GPU, dedicated VRAM, RAM, CPU and display. Saved choices take
+   precedence. Use this button to restore automatic settings.
+   Automatic mode leaves Frame Generation off. DLSS Frame Generation
+   options appear on supported GeForce RTX 40 and 50 series cards.
    - On the first launch and after some updates, shader translation can
      take several minutes.
    - The launcher warms pipelines that previous runs recorded. A new build

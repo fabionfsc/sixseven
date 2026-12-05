@@ -34,6 +34,7 @@ namespace SixSeven
             ManagedCommitWarning();
             AdapterSettings();
             RecommendedSettings();
+            FrameGenerationCapabilities();
             RunLogSettings();
             ShaderPreparationFollowsCache();
             PerformanceCaptureSettings();
@@ -83,12 +84,61 @@ namespace SixSeven
 
             picks = Recommended.For(store, new Card(), 3840, 2160, 60, 32, 12, out found, notes);
             Check(found.Contains("Graphics card: not found"), "An unknown adapter must be identified as such.");
-            Check(picks.Find(p => p.Key == "resolution").Value == "4k", "An unknown adapter must preserve the existing resolution.");
+            Recommended.ApplyDefaults(store, picks);
+            Check(store.Get("resolution", "") == "4k", "Automatic defaults must preserve an explicit resolution.");
+            store.UseDefault("resolution");
+            Check(store.Get("resolution", "") == "1080", "An unknown adapter uses the light profile in automatic mode.");
 
             var ampere = new Card { Name = "NVIDIA GeForce RTX 3070", VendorId = 0x10de, Gb = 8 };
             picks = Recommended.For(store, ampere, 3840, 2160, 60, 32, 12, out found, notes);
             Check(found.Contains("NVIDIA GeForce RTX 3070, 8 GB dedicated"), "Recommendations must identify the discrete adapter and its memory.");
             Check(picks.Find(p => p.Key == "resolution").Value == "1080", "The 8 GB profile must retain its existing resolution recommendation.");
+
+            var radeon = new Card { Name = "Radeon RX 7900 XTX", VendorId = 0x1002, Gb = 24 };
+            Check(Recommended.For(store, radeon, 3840, 2160, 60, 16, 16, out found, notes).Find(p => p.Key == "resolution").Value == "1080",
+                "Limited system RAM must take precedence over VRAM.");
+            Check(Recommended.For(store, radeon, 3840, 2160, 60, 32, 8, out found, notes).Find(p => p.Key == "resolution").Value == "1080",
+                "A lower CPU thread count must take precedence over VRAM.");
+            Check(Recommended.For(store, radeon, 3840, 2160, 60, 32, 16, out found, notes).Find(p => p.Key == "resolution").Value == "4k",
+                "A high-capacity PC and 4K display can use the higher profile.");
+        }
+
+        static void FrameGenerationCapabilities()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "sixseven-streamline-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                File.WriteAllText(Path.Combine(folder, "sl.interposer.dll"), "");
+                var store = new Store();
+                store.Set("streamline_dir", folder);
+                store.Set("dlss", "quality");
+                foreach (int model in new int[] { 2060, 3070, 4070, 5070 })
+                {
+                    var card = new Card { Name = "NVIDIA GeForce RTX " + model + " Ti", VendorId = 0x10de, Gb = 8 };
+                    var framegen = Array.Find(Settings.Options(card), o => o.Key == "framegen");
+                    Check((Array.IndexOf(framegen.Values, "1") >= 0) == (model >= 4000), "The launcher must show 2x only on supported families.");
+                    Check((Array.IndexOf(framegen.Values, "3") >= 0) == (model >= 5000), "The launcher must show 3x only on the 50-series.");
+                    store.Set("framegen", "1");
+                    var env = Settings.Environment_(store, card);
+                    Check(env.ContainsKey("SIXSEVEN_DLSS"), "All listed RTX families support DLSS upscaling.");
+                    Check(env.ContainsKey("SIXSEVEN_FRAMEGEN") == (model >= 4000), "A saved unsupported 2x mode must stay off.");
+                    store.Set("framegen", "4");
+                    env = Settings.Environment_(store, card);
+                    Check(env.ContainsKey("SIXSEVEN_FRAMEGEN_FRAMES") == (model >= 5000), "A saved unsupported 4x mode must stay off.");
+                }
+                var workstation = new Card { Name = "NVIDIA RTX 4000 Ada Generation", VendorId = 0x10de };
+                Check(!workstation.DlssFrameGeneration, "Workstation model numbers must not be mistaken for GeForce families.");
+                var gtx = new Card { Name = "NVIDIA GeForce GTX 1080", VendorId = 0x10de };
+                Check(!Settings.Environment_(store, gtx).ContainsKey("SIXSEVEN_DLSS"), "GTX must not request DLSS.");
+                var radeon = new Card { Name = "AMD Radeon RX 7800 XT", VendorId = 0x1002, Gb = 16 };
+                store.Set("framegen", "fsr");
+                store.Set("resolution", "1440");
+                Check(!Settings.Environment_(store, radeon).ContainsKey("SIXSEVEN_FSR_FRAMEGEN"), "Series X needs DLSS inputs for FSR generation.");
+                store.Set("resolution", "1080");
+                Check(Settings.Environment_(store, radeon).ContainsKey("SIXSEVEN_FSR_FRAMEGEN"), "Series S keeps the FSR opt-in available.");
+            }
+            finally { Directory.Delete(folder, true); }
         }
 
         static void RunLogSettings()

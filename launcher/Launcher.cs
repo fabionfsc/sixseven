@@ -114,6 +114,7 @@ namespace SixSeven
         public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SixSeven");
         public static readonly string LogDir = Path.Combine(Dir, "logs");
         readonly Dictionary<string, string> values = new Dictionary<string, string>();
+        readonly Dictionary<string, string> defaults = new Dictionary<string, string>();
         static string File_ { get { return Path.Combine(Dir, "launcher.ini"); } }
 
         public static Store Load()
@@ -147,10 +148,14 @@ namespace SixSeven
         public string Get(string key, string otherwise)
         {
             string v;
-            return values.TryGetValue(key, out v) ? v : otherwise;
+            return values.TryGetValue(key, out v) || defaults.TryGetValue(key, out v) ? v : otherwise;
         }
 
         public bool Has(string key) { return values.ContainsKey(key); }
+
+        public void SetDefault(string key, string value) { defaults[key] = value; }
+
+        public void UseDefault(string key) { values.Remove(key); }
 
         public void Set(string key, string value) { values[key] = value ?? ""; }
 
@@ -349,7 +354,18 @@ namespace SixSeven
         public bool Detected { get { return Name.Length > 0; } }
         public string Description { get { return Detected ? string.Format("{0}, {1:0.#} GB dedicated", Name, Gb) : "not found"; } }
         public bool Nvidia { get { return VendorId == 0x10de || VendorId == 0 && Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0; } }
-        public bool Rtx50 { get { return Nvidia && Regex.IsMatch(Name, @"RTX\s*50\d\d"); } }
+        public int GeForceRtxSeries
+        {
+            get
+            {
+                if (!Nvidia) return 0;
+                Match match = Regex.Match(Name, @"\bGeForce\s+RTX\s*(20|30|40|50)\d{2}\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+                return match.Success ? int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture) : 0;
+            }
+        }
+        public bool Rtx50 { get { return GeForceRtxSeries == 50; } }
+        public bool DlssFrameGeneration { get { return GeForceRtxSeries >= 40; } }
+        public bool Rtx { get { return Nvidia && Regex.IsMatch(Name, @"\bRTX\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant); } }
         public bool Amd { get { return VendorId == 0x1002 || VendorId == 0x1022 || VendorId == 0 &&
             (Name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 || Name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0); } }
 
@@ -454,10 +470,12 @@ namespace SixSeven
                     new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
                     "NVIDIA RTX cards, both profiles (on Series S it takes the place of the title's own upscaling to 1080p). Needs the folder of NVIDIA's Streamline SDK (set above; NVIDIA's licence does not let it be shipped here). A smaller scene is less work for the card; where the processor is the limit it changes nothing."),
                 new Opt("framegen", "Frame Generation", false, "0",
-                    card.Rtx50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" } : new string[] { "0", "1", "fsr", "lossless" },
+                    card.Rtx50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" }
+                        : card.DlssFrameGeneration ? new string[] { "0", "1", "fsr", "lossless" } : new string[] { "0", "fsr", "lossless" },
                     card.Rtx50
                         ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
-                        : new string[] { "Off", "On (RTX 40 or later, needs DLSS)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" },
+                        : card.DlssFrameGeneration ? new string[] { "Off", "2x (needs DLSS)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
+                        : new string[] { "Off", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" },
                     "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on, hardware-accelerated GPU scheduling in Windows, and full screen (in a window it shows no extra frames). 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation, not tested here. " +
                     "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside sixseven.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
                     "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
@@ -571,7 +589,7 @@ namespace SixSeven
 
         public static bool DlssUsable(Store s, Card card)
         {
-            return StreamlineDir(s).Length > 0 && (card.Nvidia || card.Name.Length == 0);
+            return card.Rtx && StreamlineDir(s).Length > 0;
         }
 
         public static Dictionary<string, string> Environment_(Store s, Card card)
@@ -587,7 +605,7 @@ namespace SixSeven
                 env["SIXSEVEN_DLSS_MODE"] = dlss;
                 env["SIXSEVEN_STREAMLINE_DIR"] = StreamlineDir(s);
                 string fg = s.Get("framegen", "0");
-                if (fg == "1" || (card.Rtx50 && (fg == "3" || fg == "4")))
+                if ((fg == "1" && card.DlssFrameGeneration) || (card.Rtx50 && (fg == "3" || fg == "4")))
                 {
                     env["SIXSEVEN_FRAMEGEN"] = "1";
                     // 3x and 4x: Multi Frame Generation, RTX 50 only (the layer asks no more than the card can).
@@ -608,7 +626,7 @@ namespace SixSeven
             // for 1, 3 and 4), borderless full screen, and frames shown at the next refresh, so its capture of the
             // window gets whole frames.
             // AMD FSR 3 frame generation (the layer checks AMD's signatures; without the files it stays off and says so).
-            if (s.Get("framegen", "0") == "fsr")
+            if (s.Get("framegen", "0") == "fsr" && (SeriesS(s) || env.ContainsKey("SIXSEVEN_DLSS")))
             {
                 env["SIXSEVEN_FSR_FRAMEGEN"] = "1";
                 // Generation kept inside the picture, the letterbox and binocular bars cleared (VIctory-NVIDIA 12e9a1c9).
@@ -770,14 +788,6 @@ namespace SixSeven
             catch (Exception) { }
         }
 
-        // 20, 30, 40, 50 for a GeForce RTX card of that series; 0: another card.
-        static int RtxSeries(Card card)
-        {
-            if (!card.Nvidia) return 0;
-            System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(card.Name, @"RTX\s*(\d\d)\d\d");
-            return m.Success ? int.Parse(m.Groups[1].Value) : 0;
-        }
-
         // What was found, the values to set (list key, value) in the lists' order, and what the user should know.
         public static List<KeyValuePair<string, string>> For(Store store, Card card, out string found, List<string> notes)
         {
@@ -789,27 +799,27 @@ namespace SixSeven
         internal static List<KeyValuePair<string, string>> For(Store store, Card card, int width, int height, int hz,
             double ram, int threads, out string found, List<string> notes)
         {
-            found = string.Format("Graphics card: {0}\nMonitor: {1}\nRAM: {2}\nProcessor: {3} threads",
+            found = string.Format("Graphics card: {0}\nMonitor: {1}\nRAM: {2}\nProcessor: {3}, {4} logical processors",
                 card.Description,
                 width > 0 ? string.Format("{0} x {1}{2}", width, height, hz > 1 ? ", " + hz + " Hz" : "") : "not found",
                 // (Windows reports a little less than is installed: 31.2 of 32 GB.)
                 ram > 0 ? string.Format("{0:0} GB", Math.Ceiling(ram)) : "not found",
-                threads);
+                MainForm.ProcessorName(), threads);
             List<KeyValuePair<string, string>> picks = new List<KeyValuePair<string, string>>();
             // Choose a starting profile from the memory capacity and display.
-            string res = store.Get("resolution", "1440");
-            if (!card.Detected) notes.Add("Resolution stays at its current setting because the graphics adapter could not be identified.");
-            else if (card.Amd && ram > 0 && ram < 17)
+            string res = "1080";
+            if (!card.Detected) notes.Add("Graphics adapter unavailable. Automatic mode uses the Series S profile.");
+            else if (ram > 0 && ram < 30)
             {
                 res = "1080";
-                notes.Add("Radeon with 16 GB of RAM or less: use the Series S profile to reduce memory pressure.");
+                notes.Add("The Series S profile reduces memory pressure on PCs with less than 30 GB of usable RAM.");
             }
-            else if (card.Gb < 10)
+            else if (card.Gb < 10 || threads <= 8 || (height > 0 && height < 1440))
             {
                 res = "1080";
-                notes.Add("The 1080p Series S profile reduces graphics memory demand.");
+                notes.Add("The Series S profile targets limited VRAM, lower CPU thread counts or a 1080p display.");
             }
-            else if (card.Gb >= 15.5 && height >= 2160)
+            else if (card.Gb >= 15.5 && ram >= 30 && threads >= 12 && height >= 2160)
             {
                 res = "4k";
                 notes.Add("4K output matches the monitor.");
@@ -817,23 +827,13 @@ namespace SixSeven
             else
             {
                 res = "1440";
-                if (height > 0 && height < 1440) notes.Add(string.Format("The monitor is {0} x {1}: the 1440p picture is scaled to it.", width, height));
-                else if (height >= 2160) notes.Add("4K monitor, but under 16 GB of card memory: 1440p, scaled to the monitor.");
+                if (height >= 2160) notes.Add("The 1440p profile leaves more headroom on this PC.");
             }
             picks.Add(new KeyValuePair<string, string>("resolution", res));
-            bool usable = Settings.DlssUsable(store, card);
-            int series = RtxSeries(card);
-            if (usable)
-            {
-                // Under 10 GB: Performance (memory); 10 to 19 GB: Balanced (4K: Performance); 20 GB and more: Quality (4K: Balanced).
-                string mode = card.Gb > 0 && card.Gb < 10 ? "performance"
-                    : card.Gb >= 19.5 ? (res == "4k" ? "balanced" : "quality")
-                    : res == "4k" ? "performance" : "balanced";
-                picks.Add(new KeyValuePair<string, string>("dlss", mode));
-                picks.Add(new KeyValuePair<string, string>("framegen", "0"));
-            }
-            else if (card.Nvidia && series >= 20 && Settings.StreamlineDir(store).Length == 0)
-                notes.Add("DLSS is not set up: choose the Streamline folder above, then press this button again.");
+            if (card.Rtx && !Settings.DlssUsable(store, card))
+                notes.Add("Choose a Streamline folder to make DLSS available.");
+            picks.Add(new KeyValuePair<string, string>("dlss", DlssDefault(store, card, res)));
+            picks.Add(new KeyValuePair<string, string>("framegen", "0"));
             picks.Add(new KeyValuePair<string, string>("fps", "title"));
             picks.Add(new KeyValuePair<string, string>("vram", "auto"));
             picks.Add(new KeyValuePair<string, string>("textures", "auto"));
@@ -844,9 +844,25 @@ namespace SixSeven
             return picks;
         }
 
-        // Shows what was found and what would change, and sets it if the user agrees. Whether anything was set.
-        // `quiet`: nothing is shown when the settings are the recommended ones already (the first start's look).
-        public static bool Ask(IWin32Window owner, Store store, Card card, bool quiet)
+        internal static string DlssDefault(Store store, Card card, string resolution)
+        {
+            if (!Settings.DlssUsable(store, card)) return "off";
+            return resolution == "4k" || (resolution == "1080" && card.Gb < 8) ? "balanced" : "quality";
+        }
+
+        internal static void ApplyDefaults(Store store, IEnumerable<KeyValuePair<string, string>> picks)
+        {
+            foreach (KeyValuePair<string, string> pick in picks) store.SetDefault(pick.Key, pick.Value);
+        }
+
+        public static void RefreshDefaults(Store store, Card card)
+        {
+            string found;
+            ApplyDefaults(store, For(store, card, out found, new List<string>()));
+            store.SetDefault("dlss", DlssDefault(store, card, store.Get("resolution", "1080")));
+        }
+
+        public static bool Ask(IWin32Window owner, Store store, Card card)
         {
             string found;
             List<string> notes = new List<string>();
@@ -854,7 +870,7 @@ namespace SixSeven
             Opt[] options = Settings.Options(card);
             StringBuilder text = new StringBuilder();
             text.Append("Found on this PC\n").Append(found).Append("\n\nRecommended\n");
-            int changes = 0;
+            int overrides = 0;
             foreach (KeyValuePair<string, string> pick in picks)
             {
                 Opt o = Array.Find(options, delegate(Opt x) { return x.Key == pick.Key; });
@@ -862,7 +878,8 @@ namespace SixSeven
                 int to = Array.IndexOf(o.Values, pick.Value), from = Array.IndexOf(o.Values, store.Get(o.Key, o.Otherwise));
                 if (to < 0) continue;
                 text.Append(o.Label).Append(": ").Append(o.Names[to]);
-                if (from != to) { changes++; text.Append("   (now: ").Append(from < 0 ? "?" : o.Names[from]).Append(")"); }
+                if (store.Has(o.Key)) overrides++;
+                if (from != to) text.Append("   (now: ").Append(from < 0 ? "?" : o.Names[from]).Append(")");
                 text.Append("\n");
             }
             if (notes.Count > 0)
@@ -870,16 +887,16 @@ namespace SixSeven
                 text.Append("\nNotes\n");
                 foreach (string note in notes) text.Append("- ").Append(note).Append("\n");
             }
-            if (changes == 0)
+            if (overrides == 0)
             {
-                if (quiet) return false;
-                MessageBox.Show(owner, text + "\n\nThe settings are these already.", "Recommended settings", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(owner, text + "\nAutomatic settings are active.", "Automatic profile", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return false;
             }
-            if (MessageBox.Show(owner, text + string.Format("\n\nSet {0}?", changes == 1 ? "this 1 setting" : "these " + changes + " settings"),
-                    "Recommended settings", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            if (MessageBox.Show(owner, text + "\nRestore automatic settings for these options?",
+                    "Automatic profile", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
                 return false;
-            foreach (KeyValuePair<string, string> pick in picks) store.Set(pick.Key, pick.Value);
+            foreach (KeyValuePair<string, string> pick in picks) store.UseDefault(pick.Key);
+            ApplyDefaults(store, picks);
             store.Save();
             return true;
         }
@@ -1090,8 +1107,7 @@ namespace SixSeven
         {
             string more = "";
             if (o.Key == "dlss" && !Settings.DlssUsable(store, card) || o.Key == "framegen" && !Settings.DlssUsable(store, card) && store.Get("framegen", "0") != "lossless")
-                more = Settings.SeriesS(store) ? " (Not with the Series S profile.)"
-                    : !card.Nvidia && card.Name.Length > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
+                more = !card.Rtx ? " (DLSS needs an NVIDIA RTX adapter.)" : " (Set the Streamline folder in the launcher window first.)";
             Hint.Text = o.Hint + more;
         }
 
@@ -1102,6 +1118,8 @@ namespace SixSeven
             Opt o = (Opt)c.Tag;
             if (c.SelectedIndex < 0) return;
             store.Set(o.Key, o.Values[c.SelectedIndex]);
+            if (o.Key == "resolution")
+                store.SetDefault("dlss", Recommended.DlssDefault(store, card, o.Values[c.SelectedIndex]));
             // Frame generation of AMD's or Lossless Scaling's with DLSS Quality froze the development PC; with Balanced not.
             string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "balanced");
             if (o.Key == "framegen" && (fgNow == "fsr" || fgNow == "lossless") && (dlssNow == "quality" || dlssNow == "dlaa")) store.Set("dlss", "balanced");
@@ -1585,8 +1603,8 @@ namespace SixSeven
             cacheBox = PathRow("Cache folder", x, y, w, PickCache);
             y += 42;
             card = Card.Detect(store);
-            if (!store.Has("resolution") && card.Detected && card.Gb < 11) store.Set("resolution", "1080");
-            if (!store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
+            if (Settings.StreamlineDir(store).Length == 0) FindStreamline();
+            Recommended.RefreshDefaults(store, card);
             panel = new OptionsPanel(store, card, false, w);
             panel.Location = new Point(x, y);
             y += panel.Height + 4;
@@ -1621,12 +1639,12 @@ namespace SixSeven
             quit.Location = new Point(x + 532, y + 3); quit.Width = 68;
             quit.Click += delegate { Close(); };
             // Looks at the card, the monitor, the RAM and the processor, and sets the lists (after asking).
-            Button recommend = Theme.Button("Recommended settings", false);
+            Button recommend = Theme.Button("Automatic profile", false);
             recommend.Location = new Point(x + w - 176, 22); recommend.Size = new Size(176, 30);
-            recommend.Enter += delegate { panel.Hint.Text = "Suggests a starting profile using the graphics adapter, memory and display."; };
+            recommend.Enter += delegate { panel.Hint.Text = "Uses the graphics adapter, CPU, memory and display to choose defaults. You can override each option."; };
             recommend.Click += delegate
             {
-                if (Recommended.Ask(this, store, card, false)) { panel.Fill(); status.Text = "The recommended settings are set."; }
+                if (Recommended.Ask(this, store, card)) { panel.Fill(); status.Text = "Automatic settings restored."; }
             };
             Controls.AddRange(new Control[] { head, sub, recommend, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
             ClientSize = new Size(w + 2 * x, y + 62);
@@ -1698,14 +1716,6 @@ namespace SixSeven
                 store.Set("shortcut_made", "1");
                 store.Save();
             }
-            // Once, at the first start that has a game folder: this PC is looked at and settings are proposed
-            // (not when a shortcut starts the game at once).
-            if (!playAtOnce && store.Get("recommended_asked", "0") != "1" && File.Exists(store.Get("game_exe", "")))
-            {
-                store.Set("recommended_asked", "1");
-                store.Save();
-                if (Recommended.Ask(this, store, card, true)) { panel.Fill(); status.Text = "The recommended settings are set."; }
-            }
             if (playAtOnce && File.Exists(store.Get("game_exe", ""))) Play();
         }
 
@@ -1770,7 +1780,6 @@ namespace SixSeven
                 string found = InterposerFolder(guess, 3);
                 if (found != null) { store.Set("streamline_dir", found); return; }
             }
-            if (!store.Has("dlss")) store.Set("dlss", "off");
         }
 
         // The folder of the translated shaders and pipelines (several GB): another drive when C: is full.
@@ -1804,7 +1813,7 @@ namespace SixSeven
                     return;
                 }
                 store.Set("streamline_dir", found);
-                if (store.Get("dlss", "off") == "off") store.Set("dlss", "balanced");
+                Recommended.RefreshDefaults(store, card);
                 store.Save();
                 ShowPaths();
                 panel.Fill();
@@ -1833,7 +1842,9 @@ namespace SixSeven
             store.Set("extra", extraBox.Text.Replace("\r", ""));
             store.Save();
             card = Card.Detect(store);
+            Recommended.RefreshDefaults(store, card);
             panel.RefreshCard(card);
+            panel.Fill();
         }
 
         void Play()
@@ -2035,7 +2046,7 @@ namespace SixSeven
             return i;
         }
 
-        static string ProcessorName()
+        internal static string ProcessorName()
         {
             try
             {
