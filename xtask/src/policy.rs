@@ -15,7 +15,7 @@ const MAX_FILE_SIZE: usize = 640 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py", "cs",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py", "cs", "rc",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -145,6 +145,13 @@ fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
 
 /// All problems with one file. Pure, for testing.
 pub fn check(path: &str, content: &[u8]) -> Vec<String> {
+    if path == "launcher/sixseven.ico" {
+        return if content.starts_with(b"\0\0\x01\0") && (6..=64 * 1024).contains(&content.len()) {
+            Vec::new()
+        } else {
+            vec!["application artwork must be a Windows icon of at most 64 KiB".to_owned()]
+        };
+    }
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());

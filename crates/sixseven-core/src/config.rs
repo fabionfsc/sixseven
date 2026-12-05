@@ -141,7 +141,7 @@ fn default_dir(name: &str) -> Result<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set SIXSEVEN_CACHE_DIR and SIXSEVEN_DATA_DIR")?;
-    Ok(base.join("sixseven").join(name))
+    Ok(base.join("SixSeven").join(name))
 }
 
 #[cfg(test)]
@@ -152,8 +152,8 @@ mod tests {
     #[test]
     fn default_cache_and_saves_use_sixseven() {
         let cfg = Config::resolve(FilePaths::default(), None, |_| None).unwrap();
-        assert!(cfg.cache_dir.ends_with(Path::new("sixseven").join("cache")));
-        assert!(cfg.data_dir.ends_with(Path::new("sixseven").join("data")));
+        assert!(cfg.cache_dir.ends_with(Path::new("SixSeven").join("cache")));
+        assert!(cfg.data_dir.ends_with(Path::new("SixSeven").join("data")));
     }
 
     #[test]

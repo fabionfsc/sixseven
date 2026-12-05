@@ -13,7 +13,8 @@ if (-not (Test-Path $csc)) { throw "No $csc (the .NET Framework 4 compiler)." }
 $out = Join-Path $repo 'target\launcher'
 New-Item -ItemType Directory -Force $out | Out-Null
 $exe = Join-Path $out 'sixlauncher.exe'
-& $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Xml.dll (Join-Path $repo 'launcher\Launcher.cs')
+$icon = Join-Path $repo 'launcher\sixseven.ico'
+& $csc -nologo "-win32icon:$icon" -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Xml.dll (Join-Path $repo 'launcher\Launcher.cs')
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"
 if ($Test) {
@@ -23,7 +24,7 @@ if ($Test) {
         throw 'the launcher did not open and close its window within 30 seconds'
     }
     if ($startup.ExitCode -ne 0) {
-        $startupLog = Join-Path $env:LOCALAPPDATA 'sixseven\logs\launcher-startup.log'
+        $startupLog = Join-Path $env:LOCALAPPDATA 'SixSeven\logs\launcher-startup.log'
         if (Test-Path $startupLog) { Get-Content $startupLog -Tail 30 }
         throw "the launcher startup check failed ($($startup.ExitCode))"
     }

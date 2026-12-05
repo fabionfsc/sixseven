@@ -16,7 +16,7 @@ if not exist "%runner%" (
   exit /b 2
 )
 if not defined SIXSEVEN_AMBIENT_AIR set "SIXSEVEN_AMBIENT_AIR=1.5"
-if not defined SIXSEVEN_CACHE_DIR set "SIXSEVEN_CACHE_DIR=%LOCALAPPDATA%\sixseven\cache-pareto"
+if not defined SIXSEVEN_CACHE_DIR set "SIXSEVEN_CACHE_DIR=%LOCALAPPDATA%\SixSeven\cache-pareto"
 if not defined SIXSEVEN_TEXTURE_NO_WAIT set "SIXSEVEN_TEXTURE_NO_WAIT=1"
 if not defined SIXSEVEN_RELAY set "SIXSEVEN_RELAY=2"
 if not defined SIXSEVEN_WIDE_BACK set "SIXSEVEN_WIDE_BACK=1"

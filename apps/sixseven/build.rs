@@ -6,6 +6,11 @@
 // before `agility::match_d3d12_core` has set it (Windows 11 without the
 // folder would then be asked for a runtime it does not have).
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_resource::compile_for("sixseven.rc", ["sixseven"], embed_resource::NONE)
+            .manifest_required()
+            .expect("embed the SixSeven application icon");
+    }
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
@@ -13,4 +18,6 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=sixseven.rc");
+    println!("cargo:rerun-if-changed=../../launcher/sixseven.ico");
 }

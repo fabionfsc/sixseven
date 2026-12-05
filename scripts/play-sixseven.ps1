@@ -16,7 +16,7 @@
 # by the run, which then translates and compiles while you play.
 #
 # Build first (README). Run from a normal window, not as administrator. Each run writes a log to
-# %LOCALAPPDATA%\sixseven\logs. Every SIXSEVEN_... switch is described in a comment where the code reads it.
+# %LOCALAPPDATA%\SixSeven\logs. Every SIXSEVEN_... switch is described in a comment where the code reads it.
 param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('diag', 'release')][string]$Build = 'release',
@@ -105,7 +105,7 @@ $paths = 'SIXSEVEN_CONFIG', 'SIXSEVEN_GAME_DIR', 'SIXSEVEN_CACHE_DIR', 'SIXSEVEN
 Get-ChildItem Env:SIXSEVEN_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
-$logs = Join-Path $env:LOCALAPPDATA 'sixseven\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
+$logs = Join-Path $env:LOCALAPPDATA 'SixSeven\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
 if (-not $NoPrepare) {
     # The tools cannot ask the card as a run does: NVIDIA and Intel cards run waves of 32 lanes, AMD cards the
     # console's 64 (no setting). With several cards the run uses the fast one, which an NVIDIA card is taken to be.
@@ -117,7 +117,7 @@ if (-not $NoPrepare) {
         # already is found again, so a needless pass costs half a minute).
         $exeInfo = Get-Item $sixseven
         $stamp = "$($exeInfo.Length) $($exeInfo.LastWriteTimeUtc.Ticks) $env:SIXSEVEN_HOST_WAVE " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')
-        $stampFile = Join-Path $env:LOCALAPPDATA "sixseven\prepared-$Build.txt"
+        $stampFile = Join-Path $env:LOCALAPPDATA "SixSeven\prepared-$Build.txt"
         if ((Get-Content $stampFile -Raw -ErrorAction SilentlyContinue) -ne $stamp) {
             Write-Host 'Translating the title''s shaders (once per build: a few minutes, up to 15 on a first install; it uses the processor, not the card)...'
             & $sixseven shaders (Split-Path -Parent $Exe) 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ shaders in the cache') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 3

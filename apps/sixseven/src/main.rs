@@ -341,7 +341,7 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     Ok(all)
 }
 
-/// Loads every DLL of `%LOCALAPPDATA%\sixseven\mods`, by name, before the title runs: a mod's own
+/// Loads every DLL of `%LOCALAPPDATA%\SixSeven\mods`, by name, before the title runs: a mod's own
 /// way in, with no system DLL impersonated and nothing injected from outside. Each is named
 /// whether it loaded or not, and one that does not load costs the run nothing.
 #[cfg(windows)]
@@ -351,7 +351,7 @@ fn load_mods() {
         fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
     }
     let Some(dir) = std::env::var_os("LOCALAPPDATA")
-        .map(|d| std::path::PathBuf::from(d).join("sixseven").join("mods"))
+        .map(|d| std::path::PathBuf::from(d).join("SixSeven").join("mods"))
     else {
         return;
     };

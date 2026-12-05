@@ -78,11 +78,11 @@ Further switches One NAME=value a line; see the repository's README.
 
 Where things are
 ----------------
-Settings   %LOCALAPPDATA%\sixseven\launcher.ini
-Logs       %LOCALAPPDATA%\sixseven\logs   (attach the newest to a bug report)
-Caches     %LOCALAPPDATA%\sixseven\cache  (shaders and pipelines; safe to delete)
-Saves      %LOCALAPPDATA%\sixseven\data
-Controls   %LOCALAPPDATA%\sixseven\controls.txt
+Settings   %LOCALAPPDATA%\SixSeven\launcher.ini
+Logs       %LOCALAPPDATA%\SixSeven\logs   (attach the newest to a bug report)
+Caches     %LOCALAPPDATA%\SixSeven\cache  (shaders and pipelines; safe to delete)
+Saves      %LOCALAPPDATA%\SixSeven\data
+Controls   %LOCALAPPDATA%\SixSeven\controls.txt
 
 Report a problem
 ----------------

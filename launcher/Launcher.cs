@@ -13,7 +13,7 @@
 //  - makes a desktop shortcut on the first start.
 //
 // It only starts sixseven.exe (beside it) with environment switches; nothing of the title is in
-// it. Settings: %LOCALAPPDATA%\sixseven\launcher.ini. Logs: %LOCALAPPDATA%\sixseven\logs.
+// it. Settings: %LOCALAPPDATA%\SixSeven\launcher.ini. Logs: %LOCALAPPDATA%\SixSeven\logs.
 //
 // Built by scripts\build-launcher.ps1 with the C# compiler of the .NET Framework that every
 // Windows 10/11 has (C# 5: no newer syntax here).
@@ -110,7 +110,7 @@ namespace SixSeven
     // launcher.ini: key=value lines; in a value a line break is written as \n, a backslash as two.
     class Store
     {
-        public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "sixseven");
+        public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SixSeven");
         public static readonly string LogDir = Path.Combine(Dir, "logs");
         readonly Dictionary<string, string> values = new Dictionary<string, string>();
         static string File_ { get { return Path.Combine(Dir, "launcher.ini"); } }
@@ -488,7 +488,7 @@ namespace SixSeven
                 new Opt("profile", "Profile", false, "1",
                     new string[] { "1", "2", "3", "4" },
                     new string[] { "Profile 1 (the saves so far)", "Profile 2", "Profile 3", "Profile 4" },
-                    "Separate players on one PC: each profile has its own saves and game settings (a data folder of its own under %LOCALAPPDATA%\\sixseven), and its own name in the game (Player, Player 2, ...). Profile 1 uses the default save folder."),
+                    "Separate players on one PC: each profile has its own saves and game settings (a data folder of its own under %LOCALAPPDATA%\\SixSeven), and its own name in the game (Player, Player 2, ...). Profile 1 uses the default save folder."),
                 new Opt("priority", "Process priority", true, "normal",
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
@@ -496,7 +496,7 @@ namespace SixSeven
                 new Opt("build", "Layer build", false, "release",
                     new string[] { "release", "diag" },
                     new string[] { "Release", "Diagnostics (slower; F2 saves the frame)" },
-                    "Diagnostics: for finding faults. Needs sixseven-diag.exe beside the launcher (built from the source with the diagnostics feature; not in the release). While playing, F2 saves the frame being drawn, with everything needed to look at it later, under %LOCALAPPDATA%\\sixseven\\captures (several GB each)."),
+                    "Diagnostics: for finding faults. Needs sixseven-diag.exe beside the launcher (built from the source with the diagnostics feature; not in the release). While playing, F2 saves the frame being drawn, with everything needed to look at it later, under %LOCALAPPDATA%\\SixSeven\\captures (several GB each)."),
                 new Opt("frame_csv", "Performance CSV", false, FrameCsvDefault,
                     new string[] { "off", "on" },
                     new string[] { "Off", "Record to Logs" },
@@ -635,7 +635,7 @@ namespace SixSeven
             string profile = s.Get("profile", "1");
             if (profile == "2" || profile == "3" || profile == "4")
             {
-                env["SIXSEVEN_DATA_DIR"] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "sixseven", "data-profile" + profile);
+                env["SIXSEVEN_DATA_DIR"] = Path.Combine(Store.Dir, "data-profile" + profile);
                 env["SIXSEVEN_GAMERTAG"] = "Player " + profile;
             }
             if (s.Get("log", "full") == "warn") env["SIXSEVEN_LOG"] = "warn";
@@ -936,10 +936,19 @@ namespace SixSeven
 
     class ScaledForm : Form
     {
+        static readonly Icon AppIcon = LoadAppIcon();
         bool fitted;
+
+        static Icon LoadAppIcon()
+        {
+            // The Framework rejects UNC paths. Keep the window usable from a share.
+            try { return Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch (ArgumentException) { return null; }
+        }
 
         protected override void OnLoad(EventArgs e)
         {
+            if (AppIcon != null) Icon = AppIcon;
             if (!fitted) { fitted = true; Scaling.Fit(this); }
             base.OnLoad(e);
         }
@@ -1156,7 +1165,7 @@ namespace SixSeven
     }
 
     // The settings while playing (F1).
-    // The keyboard and mouse controls: %LOCALAPPDATA%\sixseven\controls.txt. The game reads it
+    // The keyboard and mouse controls: %LOCALAPPDATA%\SixSeven\controls.txt. The game reads it
     // (SIXSEVEN_CONTROLS_FILE) when it starts and again within half a second of every change.
     // Lines "<function> <key> <key>" (virtual keys in hex, 0 for none), "mouse 0|1",
     // "sensitivity <x>", "invert_y 0|1", "deadzone <x>". A gamepad works beside them.
