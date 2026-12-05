@@ -430,10 +430,14 @@ impl From<windows::core::Error> for BuildError {
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
-    pub(super) fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Result<Self, BuildError> {
+    pub(super) fn build(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        title_key: Option<&str>,
+    ) -> Result<Self, BuildError> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
-        super::library::label(format!("{shaders:?}"));
+        super::library::label(format!("{shaders:?}"), title_key);
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),

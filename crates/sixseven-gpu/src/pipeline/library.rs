@@ -247,6 +247,7 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static TITLE_KEY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// Whether the pipeline this thread makes has static samplers
     /// ([`with_static_samplers`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -299,8 +300,9 @@ fn static_samplers_kept() -> bool {
 }
 
 /// Names the pipeline this thread makes next.
-pub(crate) fn label(text: String) {
+pub(crate) fn label(text: String, title_key: Option<&str>) {
     LABEL.with(|l| *l.borrow_mut() = text);
+    TITLE_KEY.with(|key| *key.borrow_mut() = title_key.map(str::to_owned));
 }
 
 /// A library call of this thread, listed in [`CALLS`] until dropped.
@@ -615,16 +617,17 @@ fn timed_pipeline_call<T, Guard>(
     if let Some(call_us) = call_us
         && lock_us.saturating_add(call_us) >= 250_000
     {
-        LABEL.with(|label| tracing::warn!(
+        LABEL.with(|label| TITLE_KEY.with(|key| tracing::warn!(
             operation,
             frame = crate::frame::current(),
             pipeline = name,
+            title_pipeline = key.borrow().as_deref(),
             shaders = %label.borrow(),
             lock_us,
             call_us,
             success = result.is_ok(),
             "long D3D12 pipeline operation"
-        ));
+        )));
     }
     result
 }

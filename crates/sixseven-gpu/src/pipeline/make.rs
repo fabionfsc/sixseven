@@ -34,6 +34,8 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    /// Enqueue timestamp plus one, or zero when performance capture is off.
+    queued_at_us: AtomicU64,
     was_early: AtomicBool,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
@@ -110,8 +112,12 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     None
 }
 
-/// Confirmed first-scene producers. Prepare these at creation even on a cold
-/// launch so cutscene lighting, tiling, and bakes never miss their first frame.
+/// The head blend-shape map is dispatched once during scene setup. A cold
+/// build may miss that dispatch if its pipeline waits in the ordinary queue.
+/// See Darner's first-scene producer classification.
+const HEAD_BLEND_SHAPE_MAP: &str = "61e54e90adccaf6a";
+
+/// Confirmed first-scene producers. Prepare these when the title creates them.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
         matches!(
@@ -122,7 +128,8 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "ebe4e53f031f5249"
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
-        ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+        ) || (s.stage == "compute" && s.hash == HEAD_BLEND_SHAPE_MAP)
+            || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
     })
 }
 
@@ -152,6 +159,7 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            queued_at_us: AtomicU64::new(0),
             was_early: AtomicBool::new(false),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
@@ -174,9 +182,34 @@ impl Pending {
     fn make(&self) {
         let _build = self.build_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.made.get().is_none() && !self.retry_delayed() {
+            let capture = crate::host::frame_csv_timing_start().is_some();
+            let queue_us = if capture {
+                self.queued_at_us.swap(0, Ordering::Relaxed)
+                    .checked_sub(1)
+                    .map(|queued| crate::host::now_us().saturating_sub(queued))
+            } else {
+                None
+            };
             let began = Instant::now();
-            let made = HostPipeline::build(&self.shaders, self.graphics.as_deref());
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            let made = HostPipeline::build(&self.shaders, self.graphics.as_deref(), capture.then_some(self.key()));
+            let elapsed = began.elapsed();
+            super::library::note_time(&self.key, elapsed.as_millis() as u64);
+            let build_us = elapsed.as_micros() as u64;
+            if capture && build_us.saturating_add(queue_us.unwrap_or(0)) >= 250_000 {
+                let result = match &made {
+                    Ok(_) => "ready",
+                    Err(BuildError::OutOfMemory) => "out of memory",
+                    Err(BuildError::Refused) => "refused",
+                };
+                tracing::info!(
+                    frame = crate::frame::current(),
+                    title_pipeline = self.key(),
+                    queue_us,
+                    build_us,
+                    result,
+                    "pipeline build timing"
+                );
+            }
             self.complete_attempt(made, crate::host::coarse_ms());
         }
         let (lock, done) = &DONE;
@@ -487,6 +520,9 @@ impl Queue {
                 list.remove(index)
             }).expect("a queued early pipeline belongs to one list")
         } else {
+            if crate::host::frame_csv_timing_start().is_some() {
+                p.queued_at_us.store(crate::host::now_us().saturating_add(1), Ordering::Relaxed);
+            }
             p.clone()
         };
         p.queue_state.store(priority, Ordering::Relaxed);
@@ -690,11 +726,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn head_blend_shape_pipeline_gets_first_scene_priority() {
+        let shader = |stage, hash: &str| Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container: Vec::new(),
+            ambient: None,
+            translated: OnceLock::new(),
+        });
+        let head = Pending::new(vec![shader("compute", HEAD_BLEND_SHAPE_MAP)], None);
+        assert!(head.scene_input);
+        assert!(head.screen);
+        let unrelated = Pending::new(vec![shader("compute", "1234567890abcdef")], None);
+        assert!(!unrelated.scene_input);
+        assert!(!unrelated.screen);
+    }
+
+    #[test]
     fn out_of_memory_reopens_the_pipeline_for_one_demand_retry() {
         let p = Arc::new(Pending::new(Vec::new(), None));
         let mut queue = Queue::new();
         assert_eq!(queue.push_as(&p, EARLY, true), Some(true));
+        if crate::host::frame_csv_timing_start().is_some() {
+            assert_ne!(p.queued_at_us.load(Ordering::Relaxed), 0);
+        }
+        p.queued_at_us.store(123, Ordering::Relaxed);
         assert_eq!(queue.push_as(&p, REQUESTED, true), Some(false));
+        assert_eq!(p.queued_at_us.load(Ordering::Relaxed), 123);
         assert!(Arc::ptr_eq(&queue.pop(false, 1, usize::MAX).unwrap(), &p));
 
         p.complete_attempt(Err(BuildError::OutOfMemory), 100);
