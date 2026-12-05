@@ -80,7 +80,7 @@ impl Worker {
     }
 
     pub(super) fn wait(&mut self, value: u64) -> Result<()> {
-        crate::host::wait_for_fence(&self.device, &self.fence, value, HANDLE(self.event.as_raw_handle()), "replay submission")?;
+        crate::host::wait_for_fence(&self.device, &self.fence, value, HANDLE(self.event.as_raw_handle()), crate::host::FenceOperation::Replay)?;
         // SAFETY: a plain query of our live device.
         unsafe { self.device.GetDeviceRemovedReason() }
     }

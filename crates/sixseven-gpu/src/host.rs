@@ -19,7 +19,7 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, Interface, PCWSTR, w};
 
-pub(crate) use fence::{completed_fence, wait_for_fence};
+pub(crate) use fence::{FenceOperation, completed_fence, wait_for_fence};
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -280,7 +280,7 @@ impl Aside {
         if completed_fence(device, &self.fence)? < self.value {
             // SAFETY: the queue and fence belong to this serialized mapping queue.
             unsafe { self.queue.Signal(&self.fence, self.value)? };
-            wait_for_fence(device, &self.fence, self.value, self.event, "mapping queue")?;
+            wait_for_fence(device, &self.fence, self.value, self.event, FenceOperation::Mapping)?;
         }
         self.pending = false;
         Ok(())
@@ -1188,7 +1188,7 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
         sweep_us: SWEEP_US.load(Ordering::Relaxed),
         sweep_settle_us: SWEEP_SETTLE_US.load(Ordering::Relaxed),
         allocation_reclaim_us: ALLOCATION_RECLAIM_US.load(Ordering::Relaxed),
-        fence_wait_us: fence::FENCE_WAIT_US.load(Ordering::Relaxed),
+        fence_wait_us: fence::FENCE_WAIT_US.each_ref().map(|counter| counter.load(Ordering::Relaxed)),
         allocation_oom: ALLOCATION_OOM.each_ref().map(|count| count.load(Ordering::Relaxed)),
         sweep_idle_pool_bytes: SWEEP_IDLE_POOL_BYTES.load(Ordering::Relaxed),
         oom_idle_pool_bytes: OOM_IDLE_POOL_BYTES.load(Ordering::Relaxed),
@@ -5129,7 +5129,7 @@ fn relay_worker() {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
-                if let Err(e) = wait_for_fence(&host.device, &host.fence, target, event, "relay landing") {
+                if let Err(e) = wait_for_fence(&host.device, &host.fence, target, event, FenceOperation::RelayLanding) {
                     fail_with_code(format_args!("relay could not wait for GPU fence {target} ({e})"), e.code());
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -6683,7 +6683,7 @@ impl Host {
                     meanwhile();
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    wait_for_fence(&self.device, &fence, sent, event, "relay copy-queue readback")?;
+                    wait_for_fence(&self.device, &fence, sent, event, FenceOperation::RelayCopyReadback)?;
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -6697,7 +6697,7 @@ impl Host {
                 meanwhile();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                wait_for_fence(&self.device, &fence, sent, event, "relay direct-queue readback")?;
+                wait_for_fence(&self.device, &fence, sent, event, FenceOperation::RelayDirectReadback)?;
                 Ok(after)
             })()
         };
@@ -7003,7 +7003,7 @@ impl Host {
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
                     let was_working = working(false);
-                    let waited = wait_for_fence(&self.device, &self.fence, *submitted, self.event, "shader-write readback");
+                    let waited = wait_for_fence(&self.device, &self.fence, *submitted, self.event, FenceOperation::ShaderReadback);
                     stood(waiting);
                     working(was_working);
                     waited
@@ -7381,7 +7381,7 @@ impl Host {
                     working(false);
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(*submitted));
-                    let waited = wait_for_fence(&self.device, &self.fence, *submitted, self.event, "settling in-flight submissions");
+                    let waited = wait_for_fence(&self.device, &self.fence, *submitted, self.event, FenceOperation::SettleSubmissions);
                     stood(waiting);
                     working(true);
                     waited
@@ -7982,7 +7982,7 @@ impl Host {
                 working(false);
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(*submitted));
-                let waited = signalled.and_then(|()| wait_for_fence(&self.device, &self.fence, *submitted, self.event, "synchronous submission"));
+                let waited = signalled.and_then(|()| wait_for_fence(&self.device, &self.fence, *submitted, self.event, FenceOperation::SynchronousSubmission));
                 stood(started);
                 working(true);
                 if let Err(e) = waited {

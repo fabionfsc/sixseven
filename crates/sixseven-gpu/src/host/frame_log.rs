@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::PresentResult;
+use super::fence::WAIT_COLUMNS;
 
 #[derive(Default)]
 pub(super) struct MemorySample {
@@ -124,7 +125,7 @@ pub(super) struct ReclaimSample {
     pub(super) sweep_us: u64,
     pub(super) sweep_settle_us: u64,
     pub(super) allocation_reclaim_us: u64,
-    pub(super) fence_wait_us: u64,
+    pub(super) fence_wait_us: [u64; WAIT_COLUMNS.len()],
     // No retry, local success/failure, then concurrent success/failure.
     pub(super) allocation_oom: [u64; 5],
     pub(super) sweep_idle_pool_bytes: u64,
@@ -179,10 +180,14 @@ impl FrameLog {
         hardware: [&str; 5],
     ) -> io::Result<Self> {
         let mut file = BufWriter::new(File::create_new(path)?);
-        writeln!(
+        write!(
             file,
             "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes,present_outcome,present_hresult,present_retried,texture_staging_hits,texture_staging_misses,texture_staging_pooled,texture_staging_dedicated,texture_staging_wait_ns,texture_staging_hit_hold_ns,texture_staging_pooled_hold_ns,texture_staging_dedicated_hold_ns,texture_staging_unbacked_hold_ns,cpu_model,gpu_model,gpu_dedicated_mib,ram_gib,windows_build,allocation_reclaim_us"
         )?;
+        for column in WAIT_COLUMNS {
+            write!(file, ",{column}")?;
+        }
+        writeln!(file)?;
         let memory = MemoryLog::create(path, now)
             .inspect_err(
                 |error| tracing::warn!(%error, "cannot create memory CSV next to frame CSV"),
@@ -226,9 +231,10 @@ impl FrameLog {
         let allocation_reclaim_us = reclaim
             .allocation_reclaim_us
             .saturating_sub(self.reclaim.allocation_reclaim_us);
-        let fence_wait_us = reclaim
-            .fence_wait_us
-            .saturating_sub(self.reclaim.fence_wait_us);
+        let fence_waits: [u64; WAIT_COLUMNS.len()] = std::array::from_fn(|i| {
+            reclaim.fence_wait_us[i].saturating_sub(self.reclaim.fence_wait_us[i])
+        });
+        let fence_wait_us = fence_waits.iter().sum::<u64>();
         let [no_retry, local_recovered, local_failed, concurrent_recovered, concurrent_failed] = std::array::from_fn(|i| {
             reclaim.allocation_oom[i].saturating_sub(self.reclaim.allocation_oom[i])
         });
@@ -279,7 +285,11 @@ impl FrameLog {
         } else {
             [""; 5]
         };
-        writeln!(self.file, ",{hits},{misses},{pooled},{dedicated},{wait_ns},{hit_hold_ns},{pooled_hold_ns},{dedicated_hold_ns},{unbacked_hold_ns},{cpu},{gpu},{dedicated_mib},{ram},{windows_build},{allocation_reclaim_us}")?;
+        write!(self.file, ",{hits},{misses},{pooled},{dedicated},{wait_ns},{hit_hold_ns},{pooled_hold_ns},{dedicated_hold_ns},{unbacked_hold_ns},{cpu},{gpu},{dedicated_mib},{ram},{windows_build},{allocation_reclaim_us}")?;
+        for waited in fence_waits {
+            write!(self.file, ",{waited}")?;
+        }
+        writeln!(self.file)?;
         let sample_due = self
             .memory
             .as_ref()
@@ -333,7 +343,7 @@ mod tests {
                 urgent_sweeps: 4,
                 shared_texture_bytes: 10,
                 sweep_us: 1000,
-                fence_wait_us: 1000,
+                fence_wait_us: [1000, 0, 0, 0, 0, 0, 0, 0, 0],
                 sweep_settle_us: 100,
                 allocation_reclaim_us: 50,
                 allocation_oom: [1, 1, 1, 5, 7],
@@ -363,7 +373,7 @@ mod tests {
                 urgent_sweeps: 4,
                 shared_texture_bytes: 10,
                 sweep_us: 1000,
-                fence_wait_us: 1100,
+                fence_wait_us: [1060, 40, 0, 0, 0, 0, 0, 0, 0],
                 sweep_settle_us: 100,
                 allocation_reclaim_us: 50,
                 allocation_oom: [1, 1, 1, 5, 7],
@@ -393,7 +403,7 @@ mod tests {
                 urgent_sweeps: 6,
                 shared_texture_bytes: 10,
                 sweep_us: 1320,
-                fence_wait_us: 1600,
+                fence_wait_us: [1060, 540, 0, 0, 0, 0, 0, 0, 0],
                 sweep_settle_us: 180,
                 allocation_reclaim_us: 175,
                 allocation_oom: [1, 2, 1, 6, 7],
@@ -428,7 +438,7 @@ mod tests {
                 urgent_sweeps: 6,
                 shared_texture_bytes: 73,
                 sweep_us: 1320,
-                fence_wait_us: 1600,
+                fence_wait_us: [1060, 540, 0, 0, 0, 0, 0, 0, 0],
                 sweep_settle_us: 180,
                 allocation_reclaim_us: 175,
                 allocation_oom: [3, 2, 2, 6, 8],
@@ -461,10 +471,10 @@ mod tests {
         assert_eq!(
             csv,
             concat!(
-                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes,present_outcome,present_hresult,present_retried,texture_staging_hits,texture_staging_misses,texture_staging_pooled,texture_staging_dedicated,texture_staging_wait_ns,texture_staging_hit_hold_ns,texture_staging_pooled_hold_ns,texture_staging_dedicated_hold_ns,texture_staging_unbacked_hold_ns,cpu_model,gpu_model,gpu_dedicated_mib,ram_gib,windows_build,allocation_reclaim_us\n",
-                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,accepted,0x00000000,1,0,0,0,0,0,0,0,0,0,Core i7-9700K,RTX 3070 Ti  Example,8192,31.92,26100,0\n",
-                "2,27.000,15.000,5,2,0,320,500,0,2,0,1000,10,50,0,1,0,80,3,0,3,2,4,2,0,17,4,3,1024,700,512,0,held,,0,8,5,2,1,600,400,700,200,100,,,,,,125\n",
-                "3,30.000,3.000,0,0,63,0,0,2,0,2,0,500,0,210,0,1,0,0,2,4,0,1,0,4,0,0,1,0,0,256,63,occluded,0x087a0001,0,1,2,0,1,800,80,0,2600,400,,,,,,0\n"
+                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes,present_outcome,present_hresult,present_retried,texture_staging_hits,texture_staging_misses,texture_staging_pooled,texture_staging_dedicated,texture_staging_wait_ns,texture_staging_hit_hold_ns,texture_staging_pooled_hold_ns,texture_staging_dedicated_hold_ns,texture_staging_unbacked_hold_ns,cpu_model,gpu_model,gpu_dedicated_mib,ram_gib,windows_build,allocation_reclaim_us,fence_mapping_us,fence_relay_landing_us,fence_relay_copy_readback_us,fence_relay_direct_readback_us,fence_shader_readback_us,fence_settle_submissions_us,fence_synchronous_submission_us,fence_texture_upload_us,fence_replay_us\n",
+                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,accepted,0x00000000,1,0,0,0,0,0,0,0,0,0,Core i7-9700K,RTX 3070 Ti  Example,8192,31.92,26100,0,60,40,0,0,0,0,0,0,0\n",
+                "2,27.000,15.000,5,2,0,320,500,0,2,0,1000,10,50,0,1,0,80,3,0,3,2,4,2,0,17,4,3,1024,700,512,0,held,,0,8,5,2,1,600,400,700,200,100,,,,,,125,0,500,0,0,0,0,0,0,0\n",
+                "3,30.000,3.000,0,0,63,0,0,2,0,2,0,500,0,210,0,1,0,0,2,4,0,1,0,4,0,0,1,0,0,256,63,occluded,0x087a0001,0,1,2,0,1,800,80,0,2600,400,,,,,,0,0,0,0,0,0,0,0,0,0\n"
             )
         );
     }

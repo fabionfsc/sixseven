@@ -63,6 +63,7 @@ struct Frame {
     sweep_settle_us: Option<u64>,
     allocation_reclaim_us: Option<u64>,
     fence_wait_us: Option<u64>,
+    fence_wait_by_operation: [Option<u64>; FENCE_WAIT_COLUMNS.len()],
     allocation_oom: [Option<u64>; ALLOCATION_OOM_COLUMNS.len()],
     reclaimed_bytes: [Option<u64>; RECLAIM_BYTES_COLUMNS.len()],
     texture_activity: [Option<u64>; TEXTURE_ACTIVITY_COLUMNS.len()],
@@ -97,6 +98,18 @@ impl PresentOutcome {
         }
     }
 }
+
+const FENCE_WAIT_COLUMNS: [(&str, &str); 9] = [
+    ("fence_mapping_us", "Fence wait: mapping queue (ms)"),
+    ("fence_relay_landing_us", "Fence wait: relay landing (ms)"),
+    ("fence_relay_copy_readback_us", "Fence wait: relay copy readback (ms)"),
+    ("fence_relay_direct_readback_us", "Fence wait: relay direct readback (ms)"),
+    ("fence_shader_readback_us", "Fence wait: shader readback (ms)"),
+    ("fence_settle_submissions_us", "Fence wait: settle submissions (ms)"),
+    ("fence_synchronous_submission_us", "Fence wait: synchronous submission (ms)"),
+    ("fence_texture_upload_us", "Fence wait: texture upload (ms)"),
+    ("fence_replay_us", "Fence wait: replay (ms)"),
+];
 
 const RECLAIM_BYTES_COLUMNS: [(&str, &str); 8] = [
     ("sweep_idle_pool_bytes", "Idle pool released by sweeps (MiB)"),
@@ -187,12 +200,17 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
     let sweep_settle = csv.column("memory_sweep_settle_us").ok();
     let allocation_reclaim = csv.column("allocation_reclaim_us").ok();
     let fence_wait = csv.column("checked_fence_wait_us").ok();
+    let fence_columns = FENCE_WAIT_COLUMNS.map(|(name, _)| csv.column(name).ok());
     let allocation_oom_columns = ALLOCATION_OOM_COLUMNS.map(|(name, _)| csv.column(name).ok());
     let reclaim_bytes_columns = RECLAIM_BYTES_COLUMNS.map(|(name, _)| csv.column(name).ok());
     let texture_columns = TEXTURE_ACTIVITY_COLUMNS.map(|(name, _)| csv.column(name).ok());
     let mut frames = Vec::new();
     for (index, row) in csv.rows.iter().enumerate() {
         let parse = || -> Result<_> {
+            let mut fence_wait_by_operation = [None; FENCE_WAIT_COLUMNS.len()];
+            for (value, column) in fence_wait_by_operation.iter_mut().zip(fence_columns) {
+                *value = column.map(|column| row[column].parse()).transpose()?;
+            }
             let mut allocation_oom = [None; ALLOCATION_OOM_COLUMNS.len()];
             for (value, column) in allocation_oom.iter_mut().zip(allocation_oom_columns) {
                 *value = column.map(|column| row[column].parse()).transpose()?;
@@ -225,6 +243,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
                 sweep_settle_us: sweep_settle.map(|column| row[column].parse()).transpose()?,
                 allocation_reclaim_us: allocation_reclaim.map(|column| row[column].parse()).transpose()?,
                 fence_wait_us: fence_wait.map(|column| row[column].parse()).transpose()?,
+                fence_wait_by_operation,
                 allocation_oom,
                 reclaimed_bytes,
                 texture_activity,
@@ -523,6 +542,7 @@ struct Timing {
     sweep_settle: Option<TimeSamples>,
     allocation_reclaim: Option<TimeSamples>,
     fence_wait: Option<TimeSamples>,
+    fence_wait_by_operation: [Option<u64>; FENCE_WAIT_COLUMNS.len()],
     allocation_oom: [Option<u64>; ALLOCATION_OOM_COLUMNS.len()],
     reclaimed_bytes: [Option<u64>; RECLAIM_BYTES_COLUMNS.len()],
     texture_activity: [Option<u64>; TEXTURE_ACTIVITY_COLUMNS.len()],
@@ -533,6 +553,13 @@ struct PresentTiming {
     counts: [u64; PRESENT_OUTCOME_LABELS.len()],
     accepted_per_second: Option<f64>,
     longest_gap_ms: Option<f64>,
+}
+
+impl PresentTiming {
+    fn occluded_pct(&self) -> Option<f64> {
+        let attempts = self.counts.iter().sum::<u64>() - self.counts[PresentOutcome::Held as usize];
+        (attempts != 0).then(|| self.counts[PresentOutcome::Occluded as usize] as f64 * 100.0 / attempts as f64)
+    }
 }
 
 struct FpsLow {
@@ -564,6 +591,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let mut max_frame_with_sweep_ms = None;
     let mut shared_texture_retired_bytes: Option<u64> = None;
     let (mut sweep, mut sweep_settle, mut allocation_reclaim, mut fence_wait) = (None, None, None, None);
+    let mut fence_wait_by_operation = [None::<u64>; FENCE_WAIT_COLUMNS.len()];
     let mut allocation_oom = [None::<u64>; ALLOCATION_OOM_COLUMNS.len()];
     let mut reclaimed_bytes = [None::<u64>; RECLAIM_BYTES_COLUMNS.len()];
     let mut texture_activity = [None::<u64>; TEXTURE_ACTIVITY_COLUMNS.len()];
@@ -594,12 +622,14 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
             .iter_mut()
             .chain(&mut reclaimed_bytes)
             .chain(&mut texture_activity)
+            .chain(&mut fence_wait_by_operation)
             .chain(&mut skipped_work);
         let values = frame
             .allocation_oom
             .into_iter()
             .chain(frame.reclaimed_bytes)
             .chain(frame.texture_activity)
+            .chain(frame.fence_wait_by_operation)
             .chain(frame.skipped_work);
         for (total, value) in totals.zip(values) {
             if let Some(value) = value {
@@ -655,6 +685,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
         sweep_settle,
         allocation_reclaim,
         fence_wait,
+        fence_wait_by_operation,
         allocation_oom,
         reclaimed_bytes,
         texture_activity,
@@ -726,6 +757,10 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         for (i, label) in PRESENT_OUTCOME_LABELS.into_iter().enumerate() {
             row(label, optional_count(a_present.map(|p| p.counts[i])), optional_count(b_present.map(|p| p.counts[i])));
         }
+        let occluded = |present: Option<&PresentTiming>| {
+            present.and_then(PresentTiming::occluded_pct).map_or_else(|| "—".into(), |pct| format!("{pct:.1}%"))
+        };
+        row("Occluded share of DXGI presents", occluded(a_present), occluded(b_present));
         row(
             "Accepted DXGI presents/s",
             fps(a_present.and_then(|p| p.accepted_per_second)),
@@ -870,6 +905,13 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
             time(b, |s| s.total_us),
         );
         row(peak_label, time(a, |s| s.peak_us), time(b, |s| s.peak_us));
+    }
+    for (i, (_, label)) in FENCE_WAIT_COLUMNS.iter().enumerate() {
+        let [a, b] = [&a_timing, &b_timing].map(|timing| timing.fence_wait_by_operation[i]);
+        if a.is_some() || b.is_some() {
+            let ms = |value: Option<u64>| value.map_or_else(|| "—".into(), |us| format!("{:.3}", us as f64 / 1000.0));
+            row(label, ms(a), ms(b));
+        }
     }
     let a = a_memory.as_ref();
     let b = b_memory.as_ref();
@@ -1199,6 +1241,7 @@ mod tests {
             sweep_settle_us: None,
             allocation_reclaim_us: None,
             fence_wait_us: None,
+            fence_wait_by_operation: [None; FENCE_WAIT_COLUMNS.len()],
             allocation_oom: [None; ALLOCATION_OOM_COLUMNS.len()],
             reclaimed_bytes: [None; RECLAIM_BYTES_COLUMNS.len()],
             texture_activity: [None; TEXTURE_ACTIVITY_COLUMNS.len()],
@@ -1259,11 +1302,13 @@ mod tests {
         assert_eq!(measured.average_fps, Some(100.0));
         let present = measured.present.unwrap();
         assert_eq!(present.counts, [2, 2, 1, 1, 1]);
+        assert_eq!(present.occluded_pct(), Some(20.0));
         assert_eq!(present.accepted_per_second, Some(2000.0 / 70.0));
         assert_eq!(present.longest_gap_ms, Some(50.0));
 
         let held = timing(&frames, 70.0, 80.0).unwrap().present.unwrap();
         assert_eq!(held.accepted_per_second, Some(0.0));
+        assert_eq!(held.occluded_pct(), None);
         assert_eq!(held.longest_gap_ms, None);
 
         let legacy = parse_frames("elapsed_ms,frame_ms\n10,10\n", path).unwrap();
@@ -1290,6 +1335,7 @@ mod tests {
                     sweep_settle_us: None,
                     allocation_reclaim_us: None,
                     fence_wait_us: None,
+                    fence_wait_by_operation: [None; FENCE_WAIT_COLUMNS.len()],
                     allocation_oom: [None; ALLOCATION_OOM_COLUMNS.len()],
                     reclaimed_bytes: [None; RECLAIM_BYTES_COLUMNS.len()],
                     texture_activity: [None; TEXTURE_ACTIVITY_COLUMNS.len()],
@@ -1365,13 +1411,14 @@ mod tests {
         let path = Path::new("frames.csv");
         let frames = parse_frames(
             concat!(
-                "elapsed_ms,frame_ms,memory_sweep_us,checked_fence_wait_us,memory_sweep_settle_us,allocation_reclaim_us\n",
-                "100,100,9999,9999,9999,9999\n200,100,0,1200,300,400\n300,100,700,800,500,900\n400,100,9999,9999,9999,9999\n"
+                "elapsed_ms,frame_ms,memory_sweep_us,checked_fence_wait_us,memory_sweep_settle_us,allocation_reclaim_us,fence_mapping_us,fence_relay_landing_us\n",
+                "100,100,9999,9999,9999,9999,9999,0\n200,100,0,1200,300,400,100,1100\n300,100,700,800,500,900,800,0\n400,100,9999,9999,9999,9999,0,9999\n"
             ),
             path,
         )
         .unwrap();
         let out = timing(&frames, 100.0, 300.0).unwrap();
+        assert_eq!(out.fence_wait_by_operation[..3], [Some(900), Some(1100), None]);
         assert_eq!(
             out.sweep,
             Some(TimeSamples {
