@@ -473,6 +473,14 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+#[cfg(windows)]
+pub(crate) fn watch_head_dispatch<'a>(this: This, indirect: bool) -> Option<make::HeadDispatch<'a>> {
+    if this.is_null() {
+        return None;
+    }
+    pipeline(this).host.watch_dispatch(indirect, crate::host::frame_csv_timing_start)
+}
+
 /// Whether one of the containers of the title pipeline `this` is one `f`
 /// picks (false for none bound). Known at the call, before any host
 /// pipeline is made.

@@ -52,6 +52,8 @@ pub(crate) struct Pending {
     screen: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
+    /// The head blend-shape pipeline's first dispatch has yet to be traced.
+    watch_head_dispatch: AtomicBool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
 }
@@ -128,8 +130,7 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "ebe4e53f031f5249"
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
-        ) || (s.stage == "compute" && s.hash == HEAD_BLEND_SHAPE_MAP)
-            || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+        ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
     })
 }
 
@@ -147,7 +148,8 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
-        let scene_input = scene_input(&shaders);
+        let head_blend_shape = shaders.iter().any(|s| s.stage == "compute" && s.hash == HEAD_BLEND_SHAPE_MAP);
+        let scene_input = head_blend_shape || scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
@@ -155,6 +157,7 @@ impl Pending {
         Pending {
             screen,
             scene_input,
+            watch_head_dispatch: AtomicBool::new(head_blend_shape),
             left_out,
             shaders,
             graphics,
@@ -172,6 +175,29 @@ impl Pending {
 
     pub(super) fn key(&self) -> &str {
         &self.key
+    }
+
+    pub(super) fn watch_dispatch(
+        &self,
+        indirect: bool,
+        capture_start: impl FnOnce() -> Option<Instant>,
+    ) -> Option<HeadDispatch<'_>> {
+        if !self.watch_head_dispatch.load(Ordering::Relaxed) {
+            return None;
+        }
+        let began = capture_start()?;
+        if !self.watch_head_dispatch.swap(false, Ordering::Relaxed) {
+            return None;
+        }
+        Some(HeadDispatch {
+            title_pipeline: self.key(),
+            began,
+            frame: crate::frame::current(),
+            indirect,
+            ready_at_entry: self.made.get().is_some_and(Option::is_some),
+            host_pipeline_available: None,
+            accepted: false,
+        })
     }
 
     fn retry_delayed(&self) -> bool {
@@ -229,6 +255,31 @@ impl Pending {
         if self.retry_at.load(Ordering::Acquire) != 0 && self.made.get().is_none() {
             self.queue_state.store(NOT_QUEUED, Ordering::Release);
         }
+    }
+}
+
+pub(crate) struct HeadDispatch<'a> {
+    title_pipeline: &'a str,
+    began: Instant,
+    frame: u64,
+    indirect: bool,
+    ready_at_entry: bool,
+    pub(crate) host_pipeline_available: Option<bool>,
+    pub(crate) accepted: bool,
+}
+
+impl Drop for HeadDispatch<'_> {
+    fn drop(&mut self) {
+        tracing::info!(
+            title_pipeline = self.title_pipeline,
+            frame = self.frame,
+            indirect = self.indirect,
+            ready_at_entry = self.ready_at_entry,
+            host_pipeline_available = self.host_pipeline_available,
+            accepted = self.accepted,
+            elapsed_us = self.began.elapsed().as_micros() as u64,
+            "first facial blend-shape dispatch"
+        );
     }
 }
 
@@ -740,6 +791,14 @@ mod tests {
         let unrelated = Pending::new(vec![shader("compute", "1234567890abcdef")], None);
         assert!(!unrelated.scene_input);
         assert!(!unrelated.screen);
+        assert!(unrelated.watch_dispatch(false, || panic!("unrelated pipeline")).is_none());
+        assert!(head.watch_dispatch(false, || None).is_none());
+        let first = head.watch_dispatch(true, || Some(Instant::now())).unwrap();
+        assert!(first.indirect);
+        assert!(!first.ready_at_entry);
+        assert_eq!(first.host_pipeline_available, None);
+        assert!(!first.accepted);
+        assert!(head.watch_dispatch(false, || panic!("already observed")).is_none());
     }
 
     #[test]
