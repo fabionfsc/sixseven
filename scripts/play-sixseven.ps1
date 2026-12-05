@@ -115,13 +115,20 @@ if (-not $NoPrepare) {
     try {
         # Shaders: once per build and per set of switches (some change a translation; what is translated
         # already is found again, so a needless pass costs half a minute).
-        $exeInfo = Get-Item $sixseven
-        $stamp = "$($exeInfo.Length) $($exeInfo.LastWriteTimeUtc.Ticks) $env:SIXSEVEN_HOST_WAVE " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')
-        $stampFile = Join-Path $env:LOCALAPPDATA "SixSeven\prepared-$Build.txt"
-        if ((Get-Content $stampFile -Raw -ErrorAction SilentlyContinue) -ne $stamp) {
+        $runtimeHash = (Get-FileHash -LiteralPath $sixseven -Algorithm SHA256).Hash
+        $gameDir = Split-Path -Parent $Exe
+        $stamp = "$runtimeHash $gameDir $env:SIXSEVEN_HOST_WAVE " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')
+        $cachePrefix = 'cache_dir   : '
+        $configLines = & $sixseven config
+        $cacheLine = $configLines | Where-Object { $_.StartsWith($cachePrefix, [StringComparison]::Ordinal) } | Select-Object -First 1
+        $stampFile = if ($LASTEXITCODE -eq 0 -and $cacheLine -and $cacheLine.Length -gt $cachePrefix.Length) {
+            $cacheDir = [IO.Path]::GetFullPath([IO.Path]::Combine($repo, $cacheLine.Substring($cachePrefix.Length)))
+            Join-Path $cacheDir 'shaders\script-prepared.txt'
+        }
+        if (-not $stampFile -or (Get-Content -LiteralPath $stampFile -Raw -ErrorAction SilentlyContinue) -ne $stamp) {
             Write-Host 'Translating the title''s shaders (once per build: a few minutes, up to 15 on a first install; it uses the processor, not the card)...'
-            & $sixseven shaders (Split-Path -Parent $Exe) 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ shaders in the cache') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 3
-            if ($LASTEXITCODE -eq 0) { [IO.File]::WriteAllText($stampFile, $stamp) }
+            & $sixseven shaders $gameDir 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ shaders in the cache') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 3
+            if ($LASTEXITCODE -eq 0 -and $stampFile) { [IO.File]::WriteAllText($stampFile, $stamp) }
         }
         Write-Host 'Compiling the pipelines earlier runs asked for (seconds, or minutes after a new build or driver)...'
         & $sixseven warm 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ of \d+') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 2

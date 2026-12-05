@@ -25,6 +25,7 @@ using System.IO;
 using System.Globalization;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -1910,18 +1911,24 @@ namespace SixSeven
                 // The tools cannot ask the card as a run does: NVIDIA and Intel cards run waves of
                 // 32 lanes, AMD cards the console's 64.
                 if (!card.Amd && !toolEnv.ContainsKey("SIXSEVEN_HOST_WAVE")) toolEnv["SIXSEVEN_HOST_WAVE"] = "32";
-                FileInfo layer = new FileInfo(RuntimeExecutable);
+                string runtimeHash = RuntimeHash(RuntimeExecutable);
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in toolEnv)
                     if (Array.IndexOf(Settings.NotOfShaders, p.Key.ToUpperInvariant()) < 0) parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
-                string stamp = layer.Length + " " + layer.LastWriteTimeUtc.Ticks + " " + Path.GetDirectoryName(exe) + " " + string.Join(" ", parts.ToArray());
-                string stampFile = Path.Combine(Store.Dir, "prepared.txt");
-                string before = File.Exists(stampFile) ? File.ReadAllText(stampFile) : "";
+                string stamp = runtimeHash + " " + Path.GetDirectoryName(exe) + " " + string.Join(" ", parts.ToArray());
                 string prepLog = Path.Combine(Store.LogDir, "prepare.log");
                 File.WriteAllText(prepLog, "");
+                string cacheLine = "";
+                int config = RunTool("config", toolEnv, prepLog, delegate(string line)
+                {
+                    if (line.StartsWith("cache_dir   : ", StringComparison.Ordinal)) cacheLine = line;
+                });
+                if (preparation.Cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
+                string stampFile = config == 0 ? ShaderPreparationStamp(here, cacheLine) : "";
+                bool shadersPrepared = HasShaderPreparation(stampFile, stamp);
                 DateTime began = DateTime.Now;
-                if (before != stamp)
+                if (!shadersPrepared)
                 {
                     int total = 0;
                     int.TryParse(store.Get("shader_total", "0"), out total);
@@ -1938,7 +1945,12 @@ namespace SixSeven
                     });
                     if (preparation.Cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
                     if (code != 0) { Ui(delegate { BackToLauncher("The shaders could not be translated (see prepare.log under Logs). Is the game folder right?"); }); return; }
-                    File.WriteAllText(stampFile, stamp);
+                    if (stampFile.Length > 0)
+                    {
+                        try { File.WriteAllText(stampFile, stamp); }
+                        catch (IOException e) { File.AppendAllText(prepLog, "# " + e.Message + Environment.NewLine); }
+                        catch (UnauthorizedAccessException e) { File.AppendAllText(prepLog, "# " + e.Message + Environment.NewLine); }
+                    }
                     if (last > 0) { int t = last; Ui(delegate { store.Set("shader_total", t.ToString()); store.Save(); }); }
                 }
                 began = DateTime.Now;
@@ -1968,7 +1980,7 @@ namespace SixSeven
                 Stage("Starting the title", known == 0
                     ? "First run on this PC: every scene compiles its pipelines the first time it is shown. The first scene keeps the loading picture while they are made (up to two minutes); later ones can be slow and miss objects for about a minute. This is remembered; the next start compiles them here, ahead. F1 while playing: settings."
                     : "The window appears in about half a minute. F1 while playing: settings, restart, quit.", -1, 0);
-                Ui(delegate { Start(exe, console, env); });
+                Ui(delegate { Start(exe, console, env, runtimeHash, shadersPrepared); });
             }
             catch (Exception e)
             {
@@ -1982,6 +1994,29 @@ namespace SixSeven
             // A trailing backslash must be escaped so it cannot escape the closing quote.
             int trailing = path.Length - path.TrimEnd(new[] { '\\' }).Length;
             return "\"" + path + new string('\\', trailing) + "\"";
+        }
+
+        internal static string RuntimeHash(string path)
+        {
+            using (FileStream runtime = File.OpenRead(path))
+            using (SHA256 sha = new SHA256CryptoServiceProvider())
+                return BitConverter.ToString(sha.ComputeHash(runtime)).Replace("-", "").ToLowerInvariant();
+        }
+
+        internal static string ShaderPreparationStamp(string folder, string line)
+        {
+            const string prefix = "cache_dir   : ";
+            if (!line.StartsWith(prefix, StringComparison.Ordinal) || line.Length == prefix.Length) return "";
+            string cache = Path.GetFullPath(Path.Combine(folder, line.Substring(prefix.Length)));
+            return Path.Combine(cache, "shaders", "launcher-prepared.txt");
+        }
+
+        internal static bool HasShaderPreparation(string file, string stamp)
+        {
+            if (file.Length == 0) return false;
+            try { return File.ReadAllText(file) == stamp; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
         }
 
         static ProcessStartInfo Info(string exe, string arguments, string folder, Dictionary<string, string> env)
@@ -2081,7 +2116,7 @@ namespace SixSeven
             if (windowsBuild > 0) env["SIXSEVEN_BENCH_WINDOWS_BUILD"] = windowsBuild.ToString(CultureInfo.InvariantCulture);
         }
 
-        void Start(string exe, string console, Dictionary<string, string> env)
+        void Start(string exe, string console, Dictionary<string, string> env, string runtimeHash, bool shadersPrepared)
         {
             if (preparation.Cancelled) { BackToLauncher("Cancelled."); return; }
             try
@@ -2109,6 +2144,7 @@ namespace SixSeven
                 parts.Sort(StringComparer.Ordinal);
                 log.WriteLine("# launcher {0}; card: {1}; adapter_vendor=0x{2:X4}; runtime={3}",
                     Application.ProductVersion, card.Description, card.VendorId, Path.GetFileName(RuntimeExecutable));
+                log.WriteLine("# runtime_sha256={0}; shader_preparation={1}", runtimeHash, shadersPrepared ? "reused" : "ran");
                 log.WriteLine("# system windows_build={0}; cpu={1}; logical_processors={2}; ram_gib={3}",
                     windowsBuild > 0 ? windowsBuild.ToString(CultureInfo.InvariantCulture) : "unknown",
                     cpu.Length > 0 ? cpu : "unknown", Environment.ProcessorCount,

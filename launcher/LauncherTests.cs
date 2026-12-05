@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Reflection;
 using System.Threading;
 
@@ -34,6 +35,7 @@ namespace SixSeven
             AdapterSettings();
             RecommendedSettings();
             RunLogSettings();
+            ShaderPreparationFollowsCache();
             PerformanceCaptureSettings();
             Check(MainForm.GameKeyFromLog("sixseven-key F1") == "F1", "The launcher reads the runtime's menu key.");
             Check(MainForm.GameKeyFromLog("sixseven-key F2") == "F2", "The launcher reads the runtime's capture key.");
@@ -124,6 +126,37 @@ namespace SixSeven
             env["SIXSEVEN_BENCH_CSV"] = "custom.csv";
             MainForm.SetFrameCapture(store, env, "test", "", 0, 0);
             Check(env["SIXSEVEN_BENCH_CSV"] == "custom.csv", "A custom capture path must be preserved.");
+        }
+
+        static void ShaderPreparationFollowsCache()
+        {
+            string root = Path.Combine(Path.GetTempPath(), "sixseven-preparation-" + Guid.NewGuid().ToString("N"));
+            string first = MainForm.ShaderPreparationStamp(root, "cache_dir   : first cache");
+            string second = MainForm.ShaderPreparationStamp(root, "cache_dir   : " + Path.Combine(root, "second") + Path.DirectorySeparatorChar);
+            Check(first == Path.Combine(root, "first cache", "shaders", "launcher-prepared.txt")
+                && second == Path.Combine(root, "second", "shaders", "launcher-prepared.txt"),
+                "The stamp must follow both relative and absolute runtime cache paths.");
+            Check(MainForm.ShaderPreparationStamp(root, "data_dir    : saves") == "",
+                "The save path must not be used as a preparation cache.");
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(first));
+                File.WriteAllText(first, "same build");
+                Check(MainForm.HasShaderPreparation(first, "same build")
+                    && !MainForm.HasShaderPreparation(first, "new build")
+                    && !MainForm.HasShaderPreparation(second, "same build"),
+                    "A cache is reusable only with its own matching stamp.");
+                string runtime = Path.Combine(root, "runtime.bin");
+                File.WriteAllBytes(runtime, new byte[] { 97, 98, 99 });
+                Check(MainForm.RuntimeHash(runtime) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    "The log must identify the runtime bytes by SHA-256.");
+                Directory.Delete(Path.GetDirectoryName(first), true);
+                Check(!MainForm.HasShaderPreparation(first, "same build"), "Clearing the shader cache must require preparation.");
+            }
+            finally
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+            }
         }
 
         static void BeforeStart()
