@@ -2,6 +2,14 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.28
+
+- Select launcher defaults from CPU, GPU, memory and display, and gate DLSS Frame Generation by GeForce RTX family (`b19896`).
+- Share the wait window across opening-scene pipelines and trace the first facial dispatch with Performance CSV enabled (`c37026`, `707a97`).
+- Check fence completion in background GPU workers (`17ce2d`).
+- Keep shader preparation state with the resolved cache and record the runtime hash in session logs (`3abf93`).
+- Report time spent on occluded frames and align benchmark windows across captures (`496f7f`, `bb3c9e`).
+
 ## v0.1.0-preview.27
 
 - Prioritize the facial compute pipeline during scene setup and correlate pipeline queue, build, and D3D12 timings in Performance CSV sessions (`e1af04`).
