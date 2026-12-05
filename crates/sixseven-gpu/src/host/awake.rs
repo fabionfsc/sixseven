@@ -12,13 +12,14 @@
 //! a quarter of a second (a title that stands still; not a menu, which goes on
 //! drawing: the system's counter shows the compute queue at 100 % there too).
 
+use std::os::windows::io::AsRawHandle;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{HANDLE, WAIT_FAILED};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
 
 /// About 2 ms at full clocks: 500 sends a second.
@@ -175,7 +176,8 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
             lists.push(Some(list.cast::<ID3D12CommandList>()?));
         }
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let event = CreateEventW(None, false, false, None)?;
+        let event = super::fence::new_event()?;
+        let event_handle = HANDLE(event.as_raw_handle());
         let mut value = 0u64;
         let mut result = Ok(());
         while !stop.load(Ordering::Relaxed) && result.is_ok() {
@@ -184,11 +186,14 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
                 continue;
             }
             // Never more than two on the way.
-            if value >= 2 && fence.GetCompletedValue() + 2 <= value {
-                result = fence.SetEventOnCompletion(value - 1, event);
+            if value >= 2 && super::completed_fence(device, &fence)? <= value - 2 {
+                result = fence.SetEventOnCompletion(value - 1, event_handle);
                 if result.is_ok() {
-                    WaitForSingleObject(event, 1000);
-                    result = device.GetDeviceRemovedReason();
+                    result = if WaitForSingleObject(event_handle, 1000) == WAIT_FAILED {
+                        Err(windows::core::Error::from_thread())
+                    } else {
+                        device.GetDeviceRemovedReason()
+                    };
                 }
                 continue;
             }
@@ -196,11 +201,8 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
             value += 1;
             result = queue.Signal(&fence, value);
         }
-        if result.is_ok() && fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
-            WaitForSingleObject(event, INFINITE);
-        }
-        let _ = CloseHandle(event);
-        result
+        result?;
+        super::fence::observe_fence(device, &fence, value, event_handle)
     }
 }
 

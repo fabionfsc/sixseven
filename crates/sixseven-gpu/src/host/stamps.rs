@@ -175,8 +175,7 @@ mod tests {
             unsafe {
                 host.queue.ExecuteCommandLists(&[Some(ahead), Some(behind)]);
                 host.queue.Signal(&host.fence, *submitted).unwrap();
-                host.fence.SetEventOnCompletion(*submitted, host.event).unwrap();
-                WaitForSingleObject(host.event, INFINITE);
+                fence::observe_fence(&host.device, &host.fence, *submitted, host.event).unwrap();
             }
         }
         let done = crate::timeline::ticks();

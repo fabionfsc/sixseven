@@ -23,8 +23,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use windows::Win32::Foundation::CloseHandle;
-
 use super::*;
 use crate::shadow::Shadow;
 
@@ -497,15 +495,16 @@ fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
         list.Reset(&allocator, None).ok()?;
         f(&list);
         list.Close().ok()?;
-        let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-        let event = CreateEventW(None, false, false, None).ok()?;
+        let copy_fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        let event = fence::new_event().ok()?;
         host.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
-        let done = host.queue.Signal(&fence, 1).and_then(|()| fence.SetEventOnCompletion(1, event));
-        if done.is_ok() {
-            WaitForSingleObject(event, INFINITE);
+        let done = host.queue.Signal(&copy_fence, 1).and_then(|()| {
+            fence::observe_fence(&host.device, &copy_fence, 1, HANDLE(event.as_raw_handle()))
+        });
+        if let Err(e) = done {
+            fail_with_code(format_args!("up-copy check could not wait for its GPU fence ({e})"), e.code());
         }
-        let _ = CloseHandle(event);
-        done.ok()
+        Some(())
     }
 }
 

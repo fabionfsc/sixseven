@@ -6,7 +6,8 @@
 //! overlap them with per-submission fences once more than clears run.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::os::windows::io::AsRawHandle;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HANDLE, HWND, LPARAM, LRESULT, LUID, RECT, S_OK, WPARAM};
@@ -15,7 +16,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::CreateEventW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, Interface, PCWSTR, w};
 
@@ -972,6 +973,7 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// the newest signal and notes the moment the card reached it with nothing
 /// newer sent; the next send ends that idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static CARD_CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -1005,6 +1007,7 @@ fn stood(since: std::time::Instant) {
 /// What [`CARD_CLOCK_US`] is measured with.
 struct CardClock {
     fence: ID3D12Fence,
+    active: AtomicBool,
     /// Signals sent so far; and, while the card has reached the last of
     /// them, since when and what [`worked`] said then.
     state: Mutex<(u64, Option<(std::time::Instant, u64)>)>,
@@ -1018,29 +1021,32 @@ unsafe impl Sync for CardClock {}
 
 /// The clock's thread: waits for the newest signal sent and notes when the
 /// card got there with nothing newer behind it.
-fn card_clock_watch(clock: &'static CardClock) {
-    // SAFETY: a plain event of our own.
-    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+fn card_clock_watch(device: &ID3D12Device, clock: &'static CardClock) {
+    let Ok(event) = fence::new_event() else {
+        clock.active.store(false, Ordering::Relaxed);
+        tracing::warn!("no event for the card's clock");
         return;
     };
     let mut seen = 0;
     loop {
         let target = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            while state.0 == seen {
+            while clock.active.load(Ordering::Relaxed) && state.0 == seen {
                 state = clock.sent.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if !clock.active.load(Ordering::Relaxed) {
+                return;
             }
             state.0
         };
-        // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fence.SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
+        if let Err(error) = fence::observe_fence(device, &clock.fence, target, HANDLE(event.as_raw_handle())) {
+            clock.active.store(false, Ordering::Relaxed);
+            tracing::warn!(%error, target, "the card's clock stopped waiting for its fence");
+            return;
         }
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.0 == target && state.1.is_none() {
+        if clock.active.load(Ordering::Relaxed) && state.0 == target && state.1.is_none() {
             state.1 = Some((std::time::Instant::now(), worked()));
         }
     }
@@ -1049,6 +1055,9 @@ fn card_clock_watch(clock: &'static CardClock) {
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
+    if CARD_CLOCK.get().and_then(Option::as_ref).is_none_or(|clock| !clock.active.load(Ordering::Relaxed)) {
+        return;
+    }
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -4912,8 +4921,7 @@ fn late_helper() {
     let Some(host) = host() else {
         return;
     };
-    // SAFETY: a plain event of our own.
-    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+    let Ok(event) = fence::new_event() else {
         tracing::warn!("no event for the thread that settles submissions sent ahead");
         return;
     };
@@ -4941,12 +4949,11 @@ fn late_helper() {
         };
         // The card first, without the submission lock: the submitting
         // thread prepares and sends meanwhile.
-        // SAFETY: our fence and event.
-        unsafe {
-            if host.fence.SetEventOnCompletion(target, event).is_ok() {
-                #[cfg(feature = "diagnostics")]
-                let _card = crate::timeline::card_wait(Some(target));
-                WaitForSingleObject(event, INFINITE);
+        {
+            #[cfg(feature = "diagnostics")]
+            let _card = crate::timeline::card_wait(Some(target));
+            if let Err(e) = fence::observe_fence(&host.device, &host.fence, target, HANDLE(event.as_raw_handle())) {
+                fail_with_code(format_args!("late helper could not wait for GPU fence {target} ({e})"), e.code());
             }
         }
         {
@@ -5819,22 +5826,24 @@ impl Host {
 
     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
     fn card_clock(&self) -> Option<&'static CardClock> {
-        static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
-        let clock = CLOCK
+        let clock = CARD_CLOCK
             .get_or_init(|| {
                 // SAFETY: a plain fence on our device.
                 let fence = unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
                 Some(CardClock {
                     fence,
+                    active: AtomicBool::new(true),
                     state: Mutex::new((0, None)),
                     sent: std::sync::Condvar::new(),
                 })
             })
             .as_ref()?;
         WATCH.call_once(|| {
-            if let Err(e) = std::thread::Builder::new().name("sixseven-card-clock".into()).spawn(move || card_clock_watch(clock)) {
-                tracing::warn!(error = %e, "no thread for the card's clock: the frame line's idle times stay 0");
+            let device = self.device.clone();
+            if let Err(e) = std::thread::Builder::new().name("sixseven-card-clock".into()).spawn(move || card_clock_watch(&device, clock)) {
+                clock.active.store(false, Ordering::Relaxed);
+                tracing::warn!(error = %e, "no thread for the card's clock");
             }
         });
         Some(clock)
@@ -5848,9 +5857,19 @@ impl Host {
             return;
         };
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 += 1;
+        if !clock.active.load(Ordering::Relaxed) {
+            return;
+        }
+        let target = state.0 + 1;
         // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
+        if let Err(error) = unsafe { self.queue.Signal(&clock.fence, target) } {
+            clock.active.store(false, Ordering::Relaxed);
+            drop(state);
+            clock.sent.notify_one();
+            tracing::warn!(%error, target, "the card's clock could not signal its fence");
+            return;
+        }
+        state.0 = target;
         if let Some((since, worked_then)) = state.1.take() {
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
