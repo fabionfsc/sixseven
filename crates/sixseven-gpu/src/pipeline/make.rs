@@ -407,17 +407,69 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
-/// Whether the frame's budget is one for all threads together: a thread
-/// that waits takes what is left of it and gives back what it did not
-/// use. Counted only when a wait had ended, the budget was one per thread:
-/// each of the title's five recording threads began its first wait of a
-/// frame with nothing counted yet and waited the whole half second, 2.5 s
-/// of waiting in every frame in which pipelines were being made (runs
-/// 34-49: "2504 ms waiting for pipelines" in each such frame).
-/// On by default; `SIXSEVEN_PIPELINE_WAIT_SHARED=0` counts as before.
+/// Whether threads share a budget before they start to wait. With
+/// `SIXSEVEN_PIPELINE_WAIT_SHARED=0`, each thread charges its wait on return.
 fn shared_budget() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SIXSEVEN_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
+}
+
+#[derive(Clone, Copy)]
+enum WaitSharing {
+    ChargeOnReturn,
+    Reserve,
+    ScreenWindow,
+}
+
+struct FrameWait {
+    frame: Option<u64>,
+    spent: Duration,
+    opened: Option<Instant>,
+    waiting: usize,
+}
+
+impl FrameWait {
+    const fn new() -> Self {
+        Self { frame: None, spent: Duration::ZERO, opened: None, waiting: 0 }
+    }
+
+    fn begin(&mut self, frame: u64, budget: Duration, sharing: WaitSharing, now: Instant) -> Duration {
+        if self.frame.is_some_and(|current| frame < current) {
+            return Duration::ZERO;
+        }
+        if self.frame != Some(frame) {
+            *self = Self { frame: Some(frame), ..Self::new() };
+        }
+        let open = self.opened.map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        let left = budget.saturating_sub(self.spent.saturating_add(open));
+        if !left.is_zero() {
+            match sharing {
+                WaitSharing::ScreenWindow => {
+                    self.opened.get_or_insert(now);
+                    self.waiting += 1;
+                }
+                WaitSharing::Reserve => self.spent += left,
+                WaitSharing::ChargeOnReturn => {}
+            }
+        }
+        left
+    }
+
+    fn end(&mut self, frame: u64, sharing: WaitSharing, left: Duration, waited: Duration, now: Instant) {
+        if self.frame != Some(frame) {
+            return;
+        }
+        match sharing {
+            WaitSharing::ScreenWindow => {
+                self.waiting -= 1;
+                if self.waiting == 0 && let Some(opened) = self.opened.take() {
+                    self.spent += now.saturating_duration_since(opened);
+                }
+            }
+            WaitSharing::Reserve => self.spent = self.spent.saturating_sub(left - waited),
+            WaitSharing::ChargeOnReturn => self.spent += waited,
+        }
+    }
 }
 
 /// Waits for `p` while frame `frame` has budget left.
@@ -427,26 +479,26 @@ fn wait(p: &Pending, frame: u64) {
     if budget.is_zero() {
         return;
     }
-    // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
+    // Overlapping screen waits spend the same wall-clock time. This keeps a
+    // recording thread from consuming the entire allowance before another
+    // opening-scene dispatch can wait.
+    static SPENT: [Mutex<FrameWait>; 2] = [const { Mutex::new(FrameWait::new()) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
-    let shared = shared_budget();
-    let left = {
+    let sharing = if !shared_budget() {
+        WaitSharing::ChargeOnReturn
+    } else if screen {
+        WaitSharing::ScreenWindow
+    } else {
+        WaitSharing::Reserve
+    };
+    let (started, left) = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = budget.saturating_sub(spent.1);
-        if shared {
-            spent.1 += left;
-        }
-        left
+        let started = Instant::now();
+        (started, spent.begin(frame, budget, sharing, started))
     };
     if left.is_zero() {
         return;
     }
-    let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() && !p.retry_delayed() {
@@ -461,14 +513,7 @@ fn wait(p: &Pending, frame: u64) {
     let waited = elapsed.min(left);
     {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
-        // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
-            if shared {
-                spent.1 = spent.1.saturating_sub(left - waited);
-            } else {
-                spent.1 += waited;
-            }
-        }
+        spent.end(frame, sharing, left, waited, Instant::now());
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
@@ -775,6 +820,45 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_dispatches_can_share_the_same_wait_window() {
+        let mut window = FrameWait::new();
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let sharing = WaitSharing::ScreenWindow;
+
+        let first = window.begin(1, ms(10), sharing, start);
+        let second = window.begin(1, ms(10), sharing, start + ms(2));
+        assert_eq!((first, second), (ms(10), ms(8)));
+        window.end(1, sharing, first, ms(4), start + ms(4));
+        window.end(1, sharing, second, ms(4), start + ms(6));
+        assert_eq!(window.spent, ms(6));
+
+        let third = window.begin(1, ms(10), sharing, start + ms(9));
+        assert_eq!(third, ms(4), "idle time between waits leaves the budget alone");
+        assert_eq!(window.begin(1, ms(10), sharing, start + ms(13)), Duration::ZERO);
+        let next_frame = window.begin(2, ms(10), sharing, start + ms(13));
+        assert_eq!(next_frame, ms(10));
+        assert_eq!(window.begin(1, ms(10), sharing, start + ms(13)), Duration::ZERO);
+        window.end(1, sharing, third, ms(4), start + ms(13));
+        window.end(2, sharing, next_frame, ms(1), start + ms(14));
+        assert_eq!(window.spent, ms(1), "an earlier frame's completion cannot charge the new frame");
+    }
+
+    #[test]
+    fn ordinary_waits_keep_the_reservation_and_return_unused_budget() {
+        let mut window = FrameWait::new();
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let sharing = WaitSharing::Reserve;
+
+        let first = window.begin(1, ms(10), sharing, start);
+        assert_eq!(first, ms(10));
+        assert_eq!(window.begin(1, ms(10), sharing, start + ms(1)), Duration::ZERO);
+        window.end(1, sharing, first, ms(4), start + ms(4));
+        assert_eq!(window.begin(1, ms(10), sharing, start + ms(5)), ms(6));
+    }
 
     #[test]
     fn head_blend_shape_pipeline_gets_first_scene_priority() {
