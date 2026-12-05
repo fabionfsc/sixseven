@@ -38,12 +38,15 @@ enum Command {
     BenchReport {
         baseline: PathBuf,
         candidate: PathBuf,
-        /// Start of the comparison window, in seconds from capture start.
+        /// Start of the comparison window, in seconds from baseline capture start.
         #[arg(long, default_value_t = 0.0)]
         from: f64,
-        /// End of the comparison window, in seconds from capture start.
+        /// End of the comparison window, in seconds from baseline capture start.
         #[arg(long)]
         to: Option<f64>,
+        /// Candidate scene time minus baseline scene time, in seconds.
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        candidate_offset: f64,
     },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
@@ -219,8 +222,8 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     match cli.command {
-        Command::BenchReport { baseline, candidate, from, to } => {
-            bench_report::run(&baseline, &candidate, from, to)
+        Command::BenchReport { baseline, candidate, from, to, candidate_offset } => {
+            bench_report::run(&baseline, &candidate, from, to, candidate_offset)
         }
         Command::Inspect {
             file,

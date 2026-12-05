@@ -76,6 +76,8 @@ Compare captures of the same route and settings.
 .\sixseven.exe bench-report baseline.csv candidate.csv --from 30 --to 180
 ```
 
+If the same scene starts 12 seconds later in the candidate capture, add `--candidate-offset 12`. The baseline window stays at 30–180 seconds and the candidate uses 42–192 seconds, subject to capture coverage. Use a negative offset when the scene starts earlier in the candidate.
+
 The report uses complete frame intervals and reads any matching memory CSVs. Average FPS uses the total duration of those intervals. The 1% and 0.1% lows use the mean duration of the slowest frames, with the sample count shown in parentheses. The report also shows frame-time percentiles through P99.9, sampled working-set and DXGI usage peaks, and the lowest sampled DXGI and effective local budgets. See the [architecture notes](docs/architecture.md) for the compatibility layer's layout.
 
 Recorded draws and skipped work help identify differences in rendering workload between captures. The report shows dropped commands, dropped indirect executions, and requests to intentionally omitted pipelines. These counters can overlap. Check the scene output as well.

@@ -715,7 +715,13 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     })
 }
 
-pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>) -> Result<()> {
+fn comparison_windows(
+    a: &[Frame],
+    b: &[Frame],
+    from: f64,
+    to: Option<f64>,
+    candidate_offset: f64,
+) -> Result<[[f64; 2]; 2]> {
     ensure!(
         from.is_finite() && from >= 0.0,
         "--from must be a nonnegative number of seconds"
@@ -724,30 +730,49 @@ pub(crate) fn run(baseline: &Path, candidate: &Path, from: f64, to: Option<f64>)
         to.is_none_or(|seconds| seconds.is_finite() && seconds > from),
         "--to must be greater than --from"
     );
-    let a = read_frames(baseline)?;
-    let b = read_frames(candidate)?;
-    let start = (from * 1000.0).max(a[0].start_ms()).max(b[0].start_ms());
+    let offset_ms = candidate_offset * 1000.0;
+    ensure!(offset_ms.is_finite(), "--candidate-offset must be a finite number of seconds");
+    let start = (from * 1000.0).max(a[0].start_ms()).max(b[0].start_ms() - offset_ms);
     let shared_end = a
         .last()
         .unwrap()
         .elapsed_ms
-        .min(b.last().unwrap().elapsed_ms);
+        .min(b.last().unwrap().elapsed_ms - offset_ms);
     let end = to.map_or(shared_end, |seconds| (seconds * 1000.0).min(shared_end));
     ensure!(
         start < end,
-        "captures do not overlap in the selected interval"
+        "captures do not overlap in the selected interval after applying the candidate offset"
     );
+    Ok([[start, end], [start + offset_ms, end + offset_ms]])
+}
+
+pub(crate) fn run(
+    baseline: &Path,
+    candidate: &Path,
+    from: f64,
+    to: Option<f64>,
+    candidate_offset: f64,
+) -> Result<()> {
+    let a = read_frames(baseline)?;
+    let b = read_frames(candidate)?;
+    let [[start, end], [candidate_start, candidate_end]] =
+        comparison_windows(&a, &b, from, to, candidate_offset)?;
     let a_timing = timing(&a, start, end).context("baseline timing")?;
-    let b_timing = timing(&b, start, end).context("candidate timing")?;
+    let b_timing = timing(&b, candidate_start, candidate_end).context("candidate timing")?;
     let a_memory = read_memory(baseline, start, end)?;
-    let b_memory = read_memory(candidate, start, end)?;
+    let b_memory = read_memory(candidate, candidate_start, candidate_end)?;
     println!("Baseline   {}", baseline.display());
     println!("Candidate  {}", candidate.display());
-    println!(
-        "Shared interval {:.3}–{:.3} s\n",
-        start / 1000.0,
-        end / 1000.0
-    );
+    if candidate_offset == 0.0 {
+        println!("Shared interval {:.3}–{:.3} s\n", start / 1000.0, end / 1000.0);
+    } else {
+        println!("Baseline interval {:.3}–{:.3} s", start / 1000.0, end / 1000.0);
+        println!(
+            "Candidate interval {:.3}–{:.3} s\n",
+            candidate_start / 1000.0,
+            candidate_end / 1000.0
+        );
+    }
     println!("{:<32} {:>12} {:>12}", "Metric", "Baseline", "Candidate");
     row("Runtime frame samples", a_timing.count, b_timing.count);
     let optional_count = |value: Option<u64>| value.map_or_else(|| "—".into(), |n| n.to_string());
@@ -1343,6 +1368,24 @@ mod tests {
 
         let legacy = parse_frames("elapsed_ms,frame_ms\n10,10\n", path).unwrap();
         assert!(timing(&legacy, 0.0, 10.0).unwrap().present.is_none());
+    }
+
+    #[test]
+    fn comparison_windows_align_scenes_and_clip_both_capture_ranges() {
+        let path = Path::new("frames.csv");
+        let baseline = parse_frames("elapsed_ms,frame_ms\n1100,100\n1200,100\n1300,100\n", path).unwrap();
+        let candidate = parse_frames("elapsed_ms,frame_ms\n3100,100\n3200,100\n", path).unwrap();
+        assert!(comparison_windows(&baseline, &candidate, 0.0, None, 0.0).is_err());
+        assert!(comparison_windows(&baseline, &candidate, 0.0, None, f64::INFINITY).is_err());
+        assert_eq!(
+            comparison_windows(&baseline, &candidate, 0.0, None, 2.0).unwrap(),
+            [[1000.0, 1200.0], [3000.0, 3200.0]]
+        );
+        let [[a_from, a_to], [b_from, b_to]] =
+            comparison_windows(&candidate, &baseline, 3.1, Some(3.2), -2.0).unwrap();
+        assert_eq!([[a_from, a_to], [b_from, b_to]], [[3100.0, 3200.0], [1100.0, 1200.0]]);
+        assert_eq!(timing(&candidate, a_from, a_to).unwrap().count, 1);
+        assert_eq!(timing(&baseline, b_from, b_to).unwrap().count, 1);
     }
 
     #[test]
