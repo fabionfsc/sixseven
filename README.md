@@ -2,7 +2,7 @@
 
 SixSeven is an experimental Windows x64 compatibility layer for an Xbox Series title. It is a fork of VIctory focused on memory management and stability.
 
-[Latest release](https://github.com/fabionfsc/sixseven/releases/tag/v0.1.0-preview.28) · [All releases](https://github.com/fabionfsc/sixseven/releases) · [Changelog](CHANGELOG.md) · [Launcher guide](launcher/README.txt)
+[Latest release](https://github.com/fabionfsc/sixseven/releases/tag/v0.1.0-preview.29) · [All releases](https://github.com/fabionfsc/sixseven/releases) · [Changelog](CHANGELOG.md) · [Launcher guide](launcher/README.txt)
 
 ## Requirements
 
@@ -44,6 +44,8 @@ The full log records the requested buffer width and D3D12 heap type when availab
 The memory CSV records CPU snapshot capacity attached to live buffer copies separately from idle snapshot capacity. Attached capacity includes snapshots retained between submissions. Both values are sampled.
 
 The memory CSV also samples local texture heap backing, quarantined bytes, total free space and the largest contiguous free range. The report pairs the largest range with the same sample as peak free space. A busy pool can leave these fields blank.
+
+The memory CSV samples the number of texture slots due and the age of the oldest pending upload. DXGI admission denials and attempts to reuse space within allocated texture heaps are cumulative for the session.
 
 The frame CSV counts new local texture pool heaps, including spare refill, and committed sampled textures across both memory segments.
 

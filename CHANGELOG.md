@@ -2,6 +2,12 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.29
+
+- Show the same file and product versions in Windows Properties for both executables (`639f19`).
+- Prioritize one-shot lighting and hair lookup table pipelines and bound the texture-copy diagnostic map (`6c1075`).
+- Record the texture backlog, DXGI admission denials, and pool reuse hits and misses in the memory CSV (`90dfba`).
+
 ## v0.1.0-preview.28
 
 - Select launcher defaults from CPU, GPU, memory and display, and gate DLSS Frame Generation by GeForce RTX family (`b19896`).
