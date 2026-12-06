@@ -2113,7 +2113,7 @@ pub(crate) static SAMPLED_TEXTURE_COMMITS: std::sync::atomic::AtomicU64 =
 
 /// Counts texture admission refusals caused by the DXGI headroom guard.
 #[cfg(windows)]
-static ROOM_REAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static ROOM_REAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(any(windows, test))]
 #[path = "resource/vram_guards.rs"]

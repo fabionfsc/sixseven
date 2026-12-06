@@ -23,6 +23,8 @@ pub(super) struct MemorySample {
     pub(super) tile_heap_bytes: u64,
     pub(super) mapped_tile_bytes: u64,
     pub(super) texture_pool: Option<[u64; 4]>,
+    /// Due slots, age of the oldest upload, and cumulative DXGI denials and pool reuse hits/misses.
+    pub(super) texture_admission: [u64; 5],
     pub(super) cached_alias_buffer_bytes: Option<u64>,
     pub(super) pressured: bool,
     pub(super) critical: bool,
@@ -42,7 +44,10 @@ impl MemoryLog {
         let mut file = BufWriter::new(File::create_new(path)?);
         writeln!(
             file,
-            "frame,elapsed_ms,physical_available_bytes,commit_available_bytes,process_working_set_bytes,process_private_commit_bytes,dxgi_local_budget_bytes,dxgi_local_used_bytes,dxgi_shared_budget_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,texture_staging_bytes,idle_snapshots_bytes,idle_list_uploads_bytes,idle_scratch_bytes,pressure,critical,idle_ahead_shared_bytes,idle_ahead_card_bytes,system_commit_used_bytes,system_commit_limit_bytes,tile_heap_bytes,mapped_tile_bytes,attached_snapshot_bytes,texture_pool_backing_bytes,texture_pool_resting_bytes,texture_pool_free_bytes,texture_pool_largest_free_bytes,cached_alias_buffer_bytes,process_cpu_pct,process_cpu_interval_ms"
+            concat!(
+                "frame,elapsed_ms,physical_available_bytes,commit_available_bytes,process_working_set_bytes,process_private_commit_bytes,dxgi_local_budget_bytes,dxgi_local_used_bytes,dxgi_shared_budget_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,texture_staging_bytes,idle_snapshots_bytes,idle_list_uploads_bytes,idle_scratch_bytes,pressure,critical,idle_ahead_shared_bytes,idle_ahead_card_bytes,system_commit_used_bytes,system_commit_limit_bytes,tile_heap_bytes,mapped_tile_bytes,attached_snapshot_bytes,texture_pool_backing_bytes,texture_pool_resting_bytes,texture_pool_free_bytes,texture_pool_largest_free_bytes,cached_alias_buffer_bytes,process_cpu_pct,process_cpu_interval_ms,",
+                "texture_slots_due,texture_oldest_unuploaded_frames,texture_dxgi_denials_total,texture_pool_reuse_hits_total,texture_pool_reuse_misses_total"
+            )
         )?;
         Ok(Self {
             file,
@@ -98,10 +103,12 @@ impl MemoryLog {
         {
             let interval = elapsed - before_ms;
             let percent = (delta as f64 / (interval * 100.0 * f64::from(processors))).min(100.0);
-            writeln!(self.file, "{percent:.2},{interval:.3}")?;
+            write!(self.file, "{percent:.2},{interval:.3}")?;
         } else {
-            writeln!(self.file, ",")?;
+            write!(self.file, ",")?;
         }
+        let [due, oldest, denials, hits, misses] = memory.texture_admission;
+        writeln!(self.file, ",{due},{oldest},{denials},{hits},{misses}")?;
         self.file.flush()
     }
 }
@@ -493,6 +500,7 @@ mod tests {
             tile_heap_bytes: 67_108_864,
             mapped_tile_bytes: 65_536,
             texture_pool: Some([1024, 0, 512, 256]),
+            texture_admission: [21, 42, 9, 4, 3],
             cached_alias_buffer_bytes: Some(4096),
             idle_snapshots: 128,
             attached_snapshots: 256,
@@ -528,15 +536,15 @@ mod tests {
         let text = std::fs::read_to_string(dir.path().join("frames-memory.csv")).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].split(',').count(), 31);
-        assert!(lines[0].ends_with(",attached_snapshot_bytes,texture_pool_backing_bytes,texture_pool_resting_bytes,texture_pool_free_bytes,texture_pool_largest_free_bytes,cached_alias_buffer_bytes,process_cpu_pct,process_cpu_interval_ms"));
+        assert_eq!(lines[0].split(',').count(), 36);
+        assert!(lines[0].ends_with(",texture_slots_due,texture_oldest_unuploaded_frames,texture_dxgi_denials_total,texture_pool_reuse_hits_total,texture_pool_reuse_misses_total"));
         assert_eq!(
             lines[1],
-            "1,0.000,10,20,5,,100,0,,,90,0,128,0,0,1,0,131072,65536,50,200,67108864,65536,256,1024,0,512,256,4096,,"
+            "1,0.000,10,20,5,,100,0,,,90,0,128,0,0,1,0,131072,65536,50,200,67108864,65536,256,1024,0,512,256,4096,,,21,42,9,4,3"
         );
-        assert_eq!(lines[2].split(',').count(), 31);
+        assert_eq!(lines[2].split(',').count(), 36);
         assert!(lines[2].starts_with("3,1000.000,"));
-        assert!(lines[2].ends_with(",,,0,0,0,,,,,,50.00,1000.000"));
+        assert!(lines[2].ends_with(",,,0,0,0,,,,,,50.00,1000.000,0,0,0,0,0"));
     }
 
     #[test]

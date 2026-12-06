@@ -1184,6 +1184,13 @@ fn sample_frame_memory() -> frame_log::MemorySample {
         tile_heap_bytes: crate::tiles::heap_bytes(),
         mapped_tile_bytes: crate::tiles::given_total(),
         texture_pool: crate::pool::texture_space_sample(),
+        texture_admission: [
+            crate::draw::HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed),
+            crate::draw::HEAP_TEXTURES_QUEUE[4].load(Ordering::Relaxed),
+            crate::resource::ROOM_REAL.load(Ordering::Relaxed),
+            crate::pool::HOLES_USED[0].load(Ordering::Relaxed),
+            crate::pool::HOLES_USED[1].load(Ordering::Relaxed),
+        ],
         cached_alias_buffer_bytes: crate::texture::cached_alias_buffer_bytes(),
         pressured: crate::residency::pressured(),
         critical: crate::residency::critical_headroom(),
