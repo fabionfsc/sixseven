@@ -130,6 +130,13 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "ebe4e53f031f5249"
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
+                // One-shot lighting and hair lookup tables identified in larp c048b3a.
+                | "a467d848ace5810d"
+                | "8992ac65c3b6b5eb"
+                | "f9b6e2728e0628b0"
+                | "1b86ffadd1d70850"
+                | "8919e24c5ce2816a"
+                | "2a0d503ba0532798"
         ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
     })
 }

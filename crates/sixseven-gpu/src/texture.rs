@@ -18,7 +18,7 @@
 pub(crate) mod ahead;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -933,24 +933,35 @@ pub(crate) fn host_written(resource: This) {
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
-    if new && let Some((at, desc)) = crate::resource::texture_memory(resource) {
+    if new && HOST_WRITE_LEADS_OPEN.load(Ordering::Acquire)
+        && let Some((at, desc)) = crate::resource::texture_memory(resource)
+    {
         // SAFETY: 56 bytes in the description's layout.
         let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
         if !at.is_null() && bytes > 0 {
-            HOST_WRITTEN_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+            let mut leads = HOST_WRITE_LEADS.lock().unwrap_or_else(|e| e.into_inner());
+            if HOST_WRITE_LEADS_OPEN.load(Ordering::Relaxed)
+                && (leads.by_address.len() < 4096 || leads.by_address.contains_key(&(at as u64)))
+            {
+                leads.by_address.insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
+            }
         }
     }
 }
 
-/// The title memory of textures the host copied into, by address: bytes
-/// and description words 4, 6, 7 and 8 (width, height, layers and levels,
-/// format).
-static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>> =
-    Mutex::new(std::collections::BTreeMap::new());
+/// Diagnostic tracking only. The actual GPU-write book is `HOST_WRITTEN`.
+/// Inspired by ReVictory-RDNA3 #71 (Kal0s-design).
+struct HostWriteLeads {
+    by_address: std::collections::BTreeMap<u64, (u64, u32, u32, u32, u32, usize)>,
+    remaining: u16,
+}
+
+static HOST_WRITE_LEADS_OPEN: AtomicBool = AtomicBool::new(true);
+static HOST_WRITE_LEADS: Mutex<HostWriteLeads> = Mutex::new(HostWriteLeads {
+    by_address: std::collections::BTreeMap::new(),
+    remaining: 200,
+});
 
 /// A texture the title placed at `address` (description words `desc`) was
 /// made: says so once if it lies in the memory of a texture the host
@@ -959,17 +970,26 @@ static HOST_WRITTEN_AT: Mutex<std::collections::BTreeMap<u64, (u64, u32, u32, u3
 /// card in the other texture, where no shader that reads this view finds
 /// them.
 pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
+    if !HOST_WRITE_LEADS_OPEN.load(Ordering::Acquire) {
+        return;
+    }
     let hit = {
-        let map = HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner());
-        map.range(..=address)
+        let mut leads = HOST_WRITE_LEADS.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = leads.by_address.range(..=address)
             .next_back()
-            .filter(|(at, d)| address < **at + d.0)
-            .map(|(at, d)| (*at, *d))
+            .filter(|(at, d)| address - **at < d.0)
+            .map(|(at, d)| (*at, *d));
+        if hit.is_some() {
+            leads.remaining -= 1;
+            if leads.remaining == 0 {
+                leads.by_address.clear();
+                HOST_WRITE_LEADS_OPEN.store(false, Ordering::Release);
+            }
+        }
+        hit
     };
     if let Some((at, (bytes, width, height, layers_levels, format, _))) = hit {
-        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-            tracing::warn!(
+        tracing::warn!(
                 view_address = format_args!("{address:#x}"),
                 view_offset = address - at,
                 view_width = desc[4],
@@ -983,8 +1003,7 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
                 copied_layers_levels = format_args!("{layers_levels:#x}"),
                 copied_format = format,
                 "HERO LEAD: a placed texture view lies in the memory of a texture the host copied into: it is filled from title memory, which the copy never reached"
-            );
-        }
+        );
     }
 }
 
@@ -1009,7 +1028,9 @@ pub(crate) fn forget(resource: usize) {
     drop(set);
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
-    HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, d| d.5 != resource);
+    if HOST_WRITE_LEADS_OPEN.load(Ordering::Acquire) {
+        HOST_WRITE_LEADS.lock().unwrap_or_else(|e| e.into_inner()).by_address.retain(|_, d| d.5 != resource);
+    }
     let removed = THROUGH.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|map| map.remove(&resource));
     drop(removed);
 }
