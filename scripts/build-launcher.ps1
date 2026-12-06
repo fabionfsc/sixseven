@@ -46,6 +46,11 @@ if ($Package) {
     finally { Pop-Location; Remove-Item Env:RUSTFLAGS; $ErrorActionPreference = 'Stop' }
     if ($built -ne 0) { throw 'the layer did not build' }
     $sixseven = Join-Path $repo 'target\dist\dist\sixseven.exe'
+    $launcherVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+    $runtimeVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($sixseven)
+    if ($launcherVersion.ProductVersion -ne $runtimeVersion.ProductVersion -or $launcherVersion.FileVersion -ne $runtimeVersion.FileVersion) {
+        throw "Executable version mismatch (launcher $($launcherVersion.ProductVersion) / $($launcherVersion.FileVersion), runtime $($runtimeVersion.ProductVersion) / $($runtimeVersion.FileVersion))."
+    }
     $dir = Join-Path $repo 'target\sixseven-windows-x64'
     Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force $dir | Out-Null
