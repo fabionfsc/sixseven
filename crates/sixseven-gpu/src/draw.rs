@@ -3243,6 +3243,8 @@ impl State {
         // Without room on the card: made in the PC's memory while it has room
         // (`resource::textures_in_pc`).
         let mut pc_room = crate::resource::pc_room(room, gpu);
+        let mut can_reuse = None;
+        let mut reuse_attempts = 0;
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -3542,11 +3544,17 @@ impl State {
             // under the line. `SIXSEVEN_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
             let mut in_pc = false;
+            let mut reuse_only = false;
+            let speculative = !required && !baking && sync.is_none();
             if !room {
                 let has_its_texture = reupload_when_full()
                     && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 in_pc = !has_its_texture && pc_room;
-                if !has_its_texture && !in_pc {
+                reuse_only = !has_its_texture && !in_pc && speculative && memory.is_some()
+                    && reuse_attempts < 64
+                    && *can_reuse.get_or_insert_with(crate::resource::reuse_room);
+                reuse_attempts += usize::from(reuse_only);
+                if !has_its_texture && !in_pc && !reuse_only {
                     refused += 1;
                     outcome(slot_outcome::HELD);
                     if full_card_pass() {
@@ -3562,7 +3570,7 @@ impl State {
                     }
                     continue;
                 }
-                let n = if in_pc { 0 } else { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 };
+                let n = if has_its_texture { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
                 if n == 1 || n != 0 && n.is_multiple_of(500) {
                     tracing::info!(
                         so_far = n,
@@ -3575,7 +3583,8 @@ impl State {
             // from here on (the mirror, or the upload after it): to the end of
             // the slot's turn.
             let _in_pc = in_pc.then(crate::resource::InPc::new);
-            let _speculative = (!required && !baking && sync.is_none()).then(crate::resource::SpeculativeTexture::new);
+            let _reuse_only = reuse_only.then(crate::resource::ReuseOnly::new);
+            let _speculative = speculative.then(crate::resource::SpeculativeTexture::new);
             // Gate new host texture creation / staging on commit reserve after
             // `mapped == 0` reclamation (`texture_slot_gone`) has run, and
             // before mirroring a slot to an unuploaded texture.

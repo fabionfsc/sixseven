@@ -1169,6 +1169,9 @@ fn private_bytes() -> u64 {
 fn sample_frame_memory() -> frame_log::MemorySample {
     let groups = host_made().map_or([None; 2], Host::video_memory_groups);
     let [idle_snapshots, attached_snapshots] = crate::shadow::snapshot_bytes();
+    let flights = LINE.try_lock().ok().map(|line| {
+        [line.lists, line.landed.iter().map(|(lists, _)| lists.len()).sum()]
+    });
     frame_log::MemorySample {
         ram_and_commit: crate::residency::available_memory(),
         process_memory: process_memory(),
@@ -1184,6 +1187,14 @@ fn sample_frame_memory() -> frame_log::MemorySample {
         tile_heap_bytes: crate::tiles::heap_bytes(),
         mapped_tile_bytes: crate::tiles::given_total(),
         texture_pool: crate::pool::texture_space_sample(),
+        shared_texture_pool: crate::pool::shared_texture_space_sample(),
+        shared_texture_payload: [
+            crate::resource::LIVE_PC_TEXTURE_BYTES.load(Ordering::Relaxed),
+            crate::resource::IN_PC_MADE[1].load(Ordering::Relaxed),
+        ],
+        list_memory: [0, 2, 7].map(|index| ALIVE[index].load(Ordering::Relaxed)),
+        flight_lists: flights,
+        idle_lists: crate::list::idle_list_count(),
         texture_admission: [
             crate::draw::HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed),
             crate::draw::HEAP_TEXTURES_QUEUE[4].load(Ordering::Relaxed),
@@ -3461,121 +3472,7 @@ fn retry_allocation<T>(
 }
 
 #[cfg(test)]
-mod allocation_tests {
-    use super::{AllocationOom, retry_allocation};
-    use std::cell::Cell;
-    use std::sync::{atomic::AtomicU64, mpsc::channel};
-    use std::time::Duration;
-    use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
-
-    #[test]
-    fn only_memory_failures_with_reclaim_get_one_retry() {
-        for (error, freed, expected_calls, outcome) in [
-            (E_OUTOFMEMORY, true, 2, Some(AllocationOom::RetryFailed)),
-            (E_OUTOFMEMORY, false, 1, Some(AllocationOom::NoRetry)),
-            (E_INVALIDARG, true, 1, None),
-        ] {
-            let calls = Cell::new(0);
-            let reclaim_calls = Cell::new(0);
-            let signals = Cell::new(0);
-            let (made, got) = retry_allocation::<()>(
-                &AtomicU64::new(10),
-                || { calls.set(calls.get() + 1); Err(error.into()) },
-                || {
-                    assert_eq!(signals.get(), 1, "pressure must be signaled before reclaim");
-                    reclaim_calls.set(reclaim_calls.get() + 1);
-                    freed
-                },
-                || signals.set(signals.get() + 1),
-            );
-            assert_eq!(calls.get(), expected_calls);
-            assert_eq!(reclaim_calls.get(), u32::from(error == E_OUTOFMEMORY));
-            assert_eq!(signals.get(), expected_calls * u32::from(error == E_OUTOFMEMORY));
-            assert_eq!(made.unwrap_err().code(), error);
-            assert_eq!(got, outcome);
-        }
-    }
-
-    #[test]
-    fn creation_can_succeed_after_reclaim() {
-        let reclaimed = Cell::new(false);
-        let signals = Cell::new(0);
-        let (made, outcome) = retry_allocation(
-            &AtomicU64::new(0),
-            || reclaimed.get().then_some(42).ok_or_else(|| E_OUTOFMEMORY.into()),
-            || { reclaimed.set(true); true },
-            || signals.set(signals.get() + 1),
-        );
-        assert_eq!(made.unwrap(), 42);
-        assert_eq!(outcome, Some(AllocationOom::Recovered));
-        assert_eq!(signals.get(), 1);
-    }
-
-    #[test]
-    fn allocation_can_retry_after_another_thread_drains_the_pools() {
-        let generation = AtomicU64::new(0);
-        let (started, first_attempt) = channel();
-        let (finished, reclaim_finished) = channel();
-        let timeout = Duration::from_secs(5);
-        std::thread::scope(|scope| {
-            let generation = &generation;
-            let other = scope.spawn(move || {
-                let calls = Cell::new(0);
-                let result = retry_allocation(
-                    generation,
-                    || {
-                        let call = calls.get();
-                        calls.set(call + 1);
-                        if call == 0 {
-                            started.send(()).unwrap();
-                            reclaim_finished.recv_timeout(timeout).unwrap();
-                            Err(E_OUTOFMEMORY.into())
-                        } else {
-                            Ok(42)
-                        }
-                    },
-                    || false,
-                    || {},
-                );
-                assert_eq!(calls.get(), 2);
-                result
-            });
-            first_attempt.recv_timeout(timeout).unwrap();
-            let (_, outcome) = retry_allocation::<()>(generation, || Err(E_OUTOFMEMORY.into()), || true, || {});
-            assert_eq!(outcome, Some(AllocationOom::RetryFailed));
-            finished.send(()).unwrap();
-
-            let (result, outcome) = other.join().unwrap();
-            assert_eq!(result.unwrap(), 42);
-            assert_eq!(outcome, Some(AllocationOom::ConcurrentRecovered));
-        });
-    }
-
-    #[test]
-    fn concurrent_reclaim_retry_failure_keeps_the_final_error() {
-        use std::sync::atomic::Ordering;
-
-        let generation = AtomicU64::new(0);
-        let signals = Cell::new(0);
-        let (result, outcome) = retry_allocation::<()>(
-            &generation,
-            || {
-                if generation.load(Ordering::Relaxed) == 0 {
-                    // Model a second caller completing reclaim during the initial allocation.
-                    generation.fetch_add(1, Ordering::Release);
-                    Err(E_OUTOFMEMORY.into())
-                } else {
-                    Err(E_INVALIDARG.into())
-                }
-            },
-            || false,
-            || signals.set(signals.get() + 1),
-        );
-        assert_eq!(result.unwrap_err().code(), E_INVALIDARG);
-        assert_eq!(outcome, Some(AllocationOom::ConcurrentRetryFailed));
-        assert_eq!(signals.get(), 1);
-    }
-}
+mod allocation_tests;
 
 fn give_list_uploads(uploads: Vec<ListUpload>) {
     if uploads.is_empty() {
@@ -4907,15 +4804,35 @@ pub(crate) fn settle_for_fence() {
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
-fn land() {
+fn land(backlog_only: bool) {
     let landed: Vec<_> = {
         let mut line = line();
-        let n = line.landed.len().saturating_sub(bury_lag() as usize);
+        let n = landed_to_recycle(line.landed.len(), bury_lag() as usize, backlog_only, crate::residency::critical_headroom());
+        if n == 0 {
+            return;
+        }
         line.landed.drain(..n).collect()
     };
     for (lists, order) in landed {
         crate::list::recycle(lists, &order);
     }
+}
+
+fn landed_to_recycle(batches: usize, lag: usize, backlog_only: bool, critical: bool) -> usize {
+    if backlog_only && !critical && batches <= lag.saturating_mul(4).max(64) {
+        return 0;
+    }
+    batches.saturating_sub(lag)
+}
+
+#[test]
+fn landed_backlog_leaves_the_retirement_lag_intact() {
+    assert_eq!(landed_to_recycle(16, 16, true, true), 0);
+    assert_eq!(landed_to_recycle(17, 16, true, true), 1);
+    assert_eq!(landed_to_recycle(64, 16, true, false), 0);
+    assert_eq!(landed_to_recycle(65, 16, true, false), 49);
+    assert_eq!(landed_to_recycle(1, 0, true, true), 1);
+    assert_eq!(landed_to_recycle(17, 16, false, false), 1);
 }
 
 /// The thread that settles the flights once the card has run them all
@@ -4949,7 +4866,7 @@ fn late_helper() {
         };
         let Some(target) = target else {
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
-            land();
+            land(false);
             helping.next("helper: looking at what queues hold");
             crate::queue::release_held(false);
             continue;
@@ -4972,7 +4889,7 @@ fn late_helper() {
             }
             host.settle(&mut submitted, WHY_CARD_DONE);
         }
-        land();
+        land(false);
         crate::queue::release_held(false);
     }
 }
@@ -5730,6 +5647,16 @@ impl Host {
 
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
+        match self.try_make_prelude() {
+            Ok(prelude) => Some(prelude),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host list for a prelude");
+                None
+            }
+        }
+    }
+
+    fn try_make_prelude(&self) -> windows::core::Result<Prelude> {
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = allocate_with_reclaim(
             "prelude command list",
@@ -5745,16 +5672,10 @@ impl Host {
             },
         );
         LISTS[1].fetch_add(1, Ordering::Relaxed);
-        match made {
-            Ok(prelude) => {
-                PRELUDES_ALIVE.fetch_add(1, Ordering::Relaxed);
-                Some(prelude)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "no host list for a prelude");
-                None
-            }
+        if made.is_ok() {
+            PRELUDES_ALIVE.fetch_add(1, Ordering::Relaxed);
         }
+        made
     }
 
     fn make_list(&self) -> windows::core::Result<HostList> {
@@ -7209,10 +7130,10 @@ impl Host {
         drop(submitted);
         // Published: the helper thread does it, poked by every landing
         // ([`late_helper`]), and this one goes on to the next submission.
-        if !apart {
-            let _landing = crate::timeline::span("landed lists reset and given back");
-            land();
-        }
+        // A settle above can add to the backlog. Check it now, outside the
+        // submission lock, and leave the existing retirement lag in place.
+        let _landing = crate::timeline::span("landed lists reset and given back");
+        land(apart);
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
@@ -9137,11 +9058,15 @@ impl HostList {
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_none() {
             let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
-            *held = kept.or_else(|| host().and_then(|h| h.make_prelude()));
+            *held = Some(match kept {
+                Some(prelude) => prelude,
+                None => host()
+                    .unwrap_or_else(|| fail(format_args!("no host for a state prelude")))
+                    .try_make_prelude()
+                    .unwrap_or_else(|e| fail_with_code(format_args!("no host list for a state prelude ({e})"), e.code())),
+            });
         }
-        let Some((allocator, list)) = held.as_ref() else {
-            fail(format_args!("no host list for a state prelude"));
-        };
+        let (allocator, list) = held.as_ref().expect("state prelude was acquired");
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {

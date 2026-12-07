@@ -297,16 +297,22 @@ impl<W: Work> Lane<W> {
         while self.step(limit) {}
     }
 
-    /// The parts of `entry`, which stands for them, in place `at`.
-    fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
+    /// Replace a folded entry with its parts. Only the consumer removes
+    /// entries, so concurrent producers can append without moving `at`.
+    fn unfold(&self, at: usize, entry: Entry<W>, finish_entry: bool) {
         let began = Instant::now();
         let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
         let parts = entry.what.unfold();
         STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        let unfolded_runs = parts.iter().filter(|p| p.runs()).count();
+        let mut state = self.lock();
         state.runs -= runs;
-        state.runs += parts.iter().filter(|p| p.runs()).count();
+        state.runs += unfolded_runs;
         for (i, what) in parts.into_iter().enumerate() {
             state.items.insert(at + i, Entry { number, queue, what, mark });
+        }
+        if finish_entry {
+            state.running = None;
         }
     }
 
@@ -375,11 +381,11 @@ impl<W: Work> Lane<W> {
             // Its parts take its place: behind everything before it, before
             // everything after it (they share its number; the first of them
             // is found first).
-            let mut state = self.lock();
-            state.running = None;
-            let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
-            Self::unfold(&mut state, at, entry);
-            drop(state);
+            let at = {
+                let state = self.lock();
+                state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len())
+            };
+            self.unfold(at, entry, true);
             self.moved.notify_all();
             return true;
         }
@@ -397,12 +403,11 @@ impl<W: Work> Lane<W> {
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
                 let free = next.what.ask().is_none_or(|ask| W::met(&ask));
-                let mut state = self.lock();
                 if free {
-                    Self::unfold(&mut state, at, next);
+                    self.unfold(at, next, false);
                     continue;
                 }
-                state.items.insert(at, next);
+                self.lock().items.insert(at, next);
                 break;
             }
             let Entry { number, queue, what, mark: theirs } = next;
@@ -720,7 +725,7 @@ const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
 /// Microseconds of [`Lane::unfold`] (the lists detached, new host lists
-/// given to the title's lists), under the line's lock and not in [`BUSY`].
+/// given to the title's lists), measured separately from [`BUSY`].
 const UNFOLDING: usize = 11;
 
 /// How many submissions may be in the line when a submit call returns
@@ -948,7 +953,7 @@ pub(super) fn line(frames: f64) {
     tracing::info!(
         "submissions prepared by a thread of ours, per frame (SIXSEVEN_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
          when one was added (at most {:.0}); that thread worked {:.1} ms, and {:.2} ms more taking translated lists out of the \
-         line (under its lock); threads of the title waited {:.1} ms for room in the \
+         line; threads of the title waited {:.1} ms for room in the \
          line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
          submissions were prepared together with the one before them (SIXSEVEN_JOIN_PARTS)",
         s[RUNS] / frames,
@@ -980,6 +985,7 @@ mod tests {
         Run(&'static str, Log),
         /// Runs once the gate is open: a submission that takes long.
         Slow(&'static str, Log, Arc<(Mutex<bool>, Condvar)>),
+        Folded(Log, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>),
         Signal(usize, u64, Log),
         Present(&'static str, Log),
         /// Takes others of its kind, waits that are met, and signals along.
@@ -1001,7 +1007,16 @@ mod tests {
             matches!(self, T::Present(..))
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..))
+            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Folded(..))
+        }
+        fn folded(&self) -> bool {
+            matches!(self, T::Folded(..))
+        }
+        fn unfold(self) -> Vec<Self> {
+            let T::Folded(log, entered, proceed) = self else { return vec![self] };
+            entered.send(()).unwrap();
+            proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+            vec![T::Run("part 1", log.clone()), T::Run("part 2", log)]
         }
         fn take_along(&mut self, next: T) -> Result<bool, T> {
             let T::Group(names, _, signals) = self else {
@@ -1022,6 +1037,7 @@ mod tests {
         }
         fn go(self, forced: bool) {
             match self {
+                T::Folded(..) => panic!("folded work must be expanded"),
                 T::Wait(..) => {
                     if forced {
                         FORCED_HERE.with(|f| f.set(f.get() + 1));
@@ -1129,6 +1145,28 @@ mod tests {
     fn look(lane: &Lane<T>) {
         let limit = lane.lock().next;
         lane.look(limit);
+    }
+
+    #[test]
+    fn expanding_lists_allows_producers_to_append_without_overtaking() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (resume, proceed) = std::sync::mpsc::channel();
+        lane.push(1, [T::Folded(log.clone(), entered, proceed)]);
+        std::thread::scope(|scope| {
+            scope.spawn(|| look(&lane));
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            let available = lane.state.try_lock().ok().is_some_and(|state| state.running == Some(1));
+            if available {
+                lane.push_behind(1, false, T::Run("later", log.clone()), || panic!("queue still has work"));
+            }
+            resume.send(()).unwrap();
+            assert!(available, "unfolding must leave the queue available to producers");
+        });
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["part 1", "part 2", "later"]);
+        assert_eq!(lane.lock().runs, 0);
     }
 
     /// A queue's order is kept, a wait for another queue's signal holds only

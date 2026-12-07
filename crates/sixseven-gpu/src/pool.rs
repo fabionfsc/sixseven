@@ -600,6 +600,11 @@ pub(crate) fn texture_space_sample() -> Option<[u64; 4]> {
     TEXTURES.try_lock().ok().map(|pool| pool.space_sample())
 }
 
+/// Sample shared texture backing without blocking a frame on the pool lock.
+pub(crate) fn shared_texture_space_sample() -> Option<[u64; 4]> {
+    PC_TEXTURES.try_lock().ok().map(|pool| pool.space_sample())
+}
+
 /// For the frame-rate line: the texture blocks in the card's memory and what
 /// lies free in them ([`texture_block`], [`pack`]).
 pub(crate) fn log() {
