@@ -120,6 +120,12 @@ pub(crate) fn translation() -> [u8; 32] {
     build()
 }
 
+/// The same key used when the offline shader scan populates the cache.
+pub fn preparation_translation() -> Option<[u8; 32]> {
+    crate::host::host()?;
+    Some(build())
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`sixseven shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card

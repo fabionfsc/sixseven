@@ -35,7 +35,20 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
         // Names and line endings as they are in every checkout.
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let bytes: Vec<u8> = std::fs::read(path).unwrap_or_default().into_iter().filter(|&b| b != 13).collect();
+        let mut bytes: Vec<u8> = std::fs::read(path).unwrap_or_default().into_iter().filter(|&b| b != 13).collect();
+        if name == "Cargo.lock" {
+            // Version metadata for the application does not affect shader translation.
+            let lock = String::from_utf8(bytes).expect("Cargo.lock is UTF-8");
+            let mut application = false;
+            bytes = lock.split_inclusive('\n').filter(|line| {
+                if line.starts_with("[[package]]") {
+                    application = false;
+                } else if line.trim_end() == "name = \"sixseven\"" {
+                    application = true;
+                }
+                !(application && line.starts_with("version = "))
+            }).collect::<String>().into_bytes();
+        }
         hash.update(name.as_bytes());
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(&bytes);

@@ -554,15 +554,6 @@ namespace SixSeven
             "SIXSEVEN_PIPELINE_BOOK=1",
         };
 
-        // Switches that do not change a shader's translation: left out of the stamp that decides
-        // whether the shaders are gone through again.
-        public static readonly string[] NotOfShaders = {
-            "SIXSEVEN_DLSS", "SIXSEVEN_DLSS_MODE", "SIXSEVEN_FRAMEGEN", "SIXSEVEN_STREAMLINE_DIR", "SIXSEVEN_VRAM_BUDGET_MB",
-            "SIXSEVEN_FRAME_INTERVAL_MS", "SIXSEVEN_RECORD", "SIXSEVEN_LOG", "SIXSEVEN_GAME_DIR", "SIXSEVEN_LEVELS_ON_DEMAND", "SIXSEVEN_RIPE_BLOCKS",
-            "SIXSEVEN_AMBIENT", "SIXSEVEN_AMBIENT_AIR", "SIXSEVEN_AMBIENT_SPECULAR", "SIXSEVEN_DISPLAY", "SIXSEVEN_LAUNCHER_KEYS", "SIXSEVEN_CONTROLS_FILE",
-            "SIXSEVEN_PLACED_ORDER", "SIXSEVEN_FRAMEGEN_FRAMES", "SIXSEVEN_DATA_DIR", "SIXSEVEN_GAMERTAG", "SIXSEVEN_TEARING", "SIXSEVEN_FSR_FRAMEGEN", "SIXSEVEN_LEAVE_OUT", "SIXSEVEN_HELPER_PRIORITY", "SIXSEVEN_FG_RECT", "SIXSEVEN_FG_BARS_CLEAR",
-        };
-
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
 
         public static readonly string CaptureDir = Path.Combine(Store.Dir, "captures");
@@ -1923,20 +1914,19 @@ namespace SixSeven
                 // 32 lanes, AMD cards the console's 64.
                 if (!card.Amd && !toolEnv.ContainsKey("SIXSEVEN_HOST_WAVE")) toolEnv["SIXSEVEN_HOST_WAVE"] = "32";
                 string runtimeHash = RuntimeHash(RuntimeExecutable);
-                List<string> parts = new List<string>();
-                foreach (KeyValuePair<string, string> p in toolEnv)
-                    if (Array.IndexOf(Settings.NotOfShaders, p.Key.ToUpperInvariant()) < 0) parts.Add(p.Key + "=" + p.Value);
-                parts.Sort(StringComparer.Ordinal);
-                string stamp = runtimeHash + " " + Path.GetDirectoryName(exe) + " " + string.Join(" ", parts.ToArray());
+                string titleFolder = QuotePath(Path.GetDirectoryName(exe));
+                string stamp = "";
                 string prepLog = Path.Combine(Store.LogDir, "prepare.log");
                 File.WriteAllText(prepLog, "");
                 string cacheLine = "";
-                int config = RunTool("config", toolEnv, prepLog, delegate(string line)
+                int config = RunTool("config --shader-inputs " + titleFolder, toolEnv, prepLog, delegate(string line)
                 {
                     if (line.StartsWith("cache_dir   : ", StringComparison.Ordinal)) cacheLine = line;
+                    const string key = "shader_preparation_key: ";
+                    if (line.StartsWith(key, StringComparison.Ordinal)) stamp = line.Substring(key.Length);
                 });
                 if (preparation.Cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
-                string stampFile = config == 0 ? ShaderPreparationStamp(here, cacheLine) : "";
+                string stampFile = config == 0 && stamp.Length > 0 ? ShaderPreparationStamp(here, cacheLine) : "";
                 bool shadersPrepared = HasShaderPreparation(stampFile, stamp);
                 DateTime began = DateTime.Now;
                 if (!shadersPrepared)
@@ -1946,13 +1936,13 @@ namespace SixSeven
                     // The title 1.0.2.1 has 25,758 (before a first pass has counted them here).
                     if (total == 0) total = 25758;
                     int last = 0;
-                    Stage("Translating the title's shaders", "Once per version of SixSeven and set of switches: a few minutes.", -1, 0);
-                    int code = RunTool("shaders " + QuotePath(Path.GetDirectoryName(exe)), toolEnv, prepLog, delegate(string line)
+                    Stage("Translating the title's shaders", "Preparing shaders for the title and graphics settings.", -1, 0);
+                    int code = RunTool("shaders " + titleFolder, toolEnv, prepLog, delegate(string line)
                     {
                         Match m = Regex.Match(line, @"^(\d+) shaders in the cache");
                         if (!m.Success) return;
                         last = int.Parse(m.Groups[1].Value);
-                        Stage("Translating the title's shaders", string.Format("{0:N0} shaders done, {1:0} s. Once per version of SixSeven and set of switches.", last, (DateTime.Now - began).TotalSeconds), last, total);
+                        Stage("Translating the title's shaders", string.Format("{0:N0} shaders done, {1:0} s.", last, (DateTime.Now - began).TotalSeconds), last, total);
                     });
                     if (preparation.Cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
                     if (code != 0) { Ui(delegate { BackToLauncher("The shaders could not be translated (see prepare.log under Logs). Is the game folder right?"); }); return; }
@@ -1965,10 +1955,10 @@ namespace SixSeven
                     if (last > 0) { int t = last; Ui(delegate { store.Set("shader_total", t.ToString()); store.Save(); }); }
                 }
                 began = DateTime.Now;
-                Stage("Compiling pipelines", "Those earlier runs asked for. Seconds; much longer after an update of SixSeven or of the graphics driver.", -1, 0);
+                Stage("Compiling pipelines", prepareOnly ? "Preparing all known pipelines." : "Preparing pipelines used in earlier sessions.", -1, 0);
                 int known = -1;
                 Ui(delegate { if (loading != null) loading.CanSkip(true); });
-                RunTool("warm", toolEnv, prepLog, delegate(string line)
+                RunTool(prepareOnly ? "warm" : "warm --used", toolEnv, prepLog, delegate(string line)
                 {
                     Match k = Regex.Match(line, @"^(\d+) pipelines known");
                     if (k.Success) known = int.Parse(k.Groups[1].Value);

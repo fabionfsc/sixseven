@@ -295,7 +295,20 @@ struct Memory {
     peak_texture_backing: Option<u64>,
     peak_texture_resting: Option<u64>,
     peak_texture_free: Option<(u64, u64)>,
+    streaming_peaks: [Option<u64>; STREAMING_PEAKS.len()],
 }
+
+const STREAMING_PEAKS: [(&str, &str, bool); 9] = [
+    ("shared_texture_pool_backing_bytes", "Peak shared texture heap backing (MiB)", true),
+    ("shared_texture_live_payload_bytes", "Peak live shared texture payload (MiB)", true),
+    ("live_list_scratch_bytes", "Peak live list scratch (MiB)", true),
+    ("live_list_upload_bytes", "Peak live list uploads (MiB)", true),
+    ("live_host_command_lists", "Peak live host lists", false),
+    ("in_flight_host_list_references", "Peak in-flight host list references", false),
+    ("landed_host_lists", "Peak completed host lists awaiting recycling", false),
+    ("idle_host_lists", "Peak idle host lists", false),
+    ("texture_slots_due", "Peak texture slots due", false),
+];
 
 #[derive(Default)]
 struct CpuSamples {
@@ -395,6 +408,7 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
     let texture_resting = csv.column("texture_pool_resting_bytes").ok();
     let texture_free = csv.column("texture_pool_free_bytes").ok();
     let texture_largest = csv.column("texture_pool_largest_free_bytes").ok();
+    let streaming = STREAMING_PEAKS.map(|(name, _, _)| csv.column(name).ok());
     let pools = [
         "texture_staging_bytes",
         "idle_snapshots_bytes",
@@ -488,6 +502,11 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
             out.peak_texture_free = Some((free, largest));
         }
         for (peak, column) in out.peak_pools.iter_mut().zip(pools) {
+            if let Some(column) = column {
+                *peak = max(*peak, bytes(column)?);
+            }
+        }
+        for (peak, column) in out.streaming_peaks.iter_mut().zip(streaming) {
             if let Some(column) = column {
                 *peak = max(*peak, bytes(column)?);
             }
@@ -1102,6 +1121,17 @@ pub(crate) fn run(
         mib(a, |m| m.peak_texture_free.map(|(_, largest)| largest)),
         mib(b, |m| m.peak_texture_free.map(|(_, largest)| largest)),
     );
+    for (index, (_, label, bytes)) in STREAMING_PEAKS.iter().enumerate() {
+        let [a, b] = [a, b].map(|memory| memory.and_then(|memory| memory.streaming_peaks[index]));
+        if a.is_some() || b.is_some() {
+            let format = |value: Option<u64>| match value {
+                Some(value) if *bytes => format!("{:.1}", value as f64 / MIB),
+                Some(value) => value.to_string(),
+                None => "—".into(),
+            };
+            row(label, format(a), format(b));
+        }
+    }
     row(
         "Peak tile heap backing (MiB)",
         mib(a, |m| m.peak_tile_heap),
@@ -1205,6 +1235,16 @@ mod tests {
         assert_eq!(out.peak_texture_resting, Some(128));
         assert_eq!(out.peak_texture_free, Some((384, 64)));
         assert_eq!(parse_memory(csv, 400.0, 400.0).unwrap().peak_texture_free, None);
+    }
+
+    #[test]
+    fn streaming_peaks_clip_to_the_comparison_window_and_accept_older_captures() {
+        let headers = "elapsed_ms,physical_available_bytes,commit_available_bytes,process_private_commit_bytes,dxgi_local_used_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,pressure,critical";
+        let csv = format!("{headers},landed_host_lists,live_list_scratch_bytes,texture_slots_due\n0,,,,,,,0,0,99,999,999\n100,,,,,,,0,0,4,32,0\n200,,,,,,,0,0,6,,3\n");
+        let out = parse_memory(&csv, 100.0, 200.0).unwrap();
+        assert_eq!(out.streaming_peaks, [None, None, Some(32), None, None, None, Some(6), None, Some(3)]);
+        let old = format!("{headers}\n100,,,,,,,0,0\n");
+        assert_eq!(parse_memory(&old, 0.0, 200.0).unwrap().streaming_peaks, [None; STREAMING_PEAKS.len()]);
     }
 
     #[test]

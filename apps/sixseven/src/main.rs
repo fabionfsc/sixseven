@@ -169,7 +169,12 @@ enum Command {
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(Box<replay::Replay>),
     /// Show the resolved configuration and check it.
-    Config,
+    Config {
+        /// Also identify the input files and host translation settings for a shader scan.
+        #[cfg(windows)]
+        #[arg(long)]
+        shader_inputs: Option<PathBuf>,
+    },
     /// Fetch Microsoft's D3D12 Agility SDK runtime (`D3D12Core.dll`, from
     /// nuget.org, kept only when Microsoft signed it) into `D3D12` beside
     /// this program: Windows 10 needs it (see agility.rs).
@@ -279,7 +284,15 @@ fn main() -> Result<()> {
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(*options),
-        Command::Config => show_config(),
+        Command::Config { #[cfg(windows)] shader_inputs } => {
+            show_config()?;
+            #[cfg(windows)]
+            if let Some(path) = shader_inputs {
+                let key = translate::preparation_key(&path)?;
+                println!("shader_preparation_key: {key}");
+            }
+            Ok(())
+        }
         #[cfg(windows)]
         Command::GetD3d12 => agility::get_d3d12(),
         #[cfg(windows)]

@@ -36,8 +36,10 @@ fn host_gpu_failed(what: &str, code: u32) -> ! {
     unreachable!("the process has ended")
 }
 
-/// Translates `container` into the cache ([`use_shader_cache`]) ahead of
-/// any run: whether it was there already, or why it does not translate.
+#[cfg(windows)]
+pub use sixseven_gpu::shader_cache::preparation_translation;
+
+/// Translates `container` ahead of a title run, reporting a cache hit or the translation error.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     #[cfg(windows)]
     {

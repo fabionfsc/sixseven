@@ -393,6 +393,51 @@ pub fn run(
     Ok(())
 }
 
+fn shader_input(entry: &walkdir::DirEntry) -> bool {
+    entry.file_type().is_file()
+        && !(entry.depth() == 1
+            && ["sixlauncher.exe", "sixseven.exe", "sixseven-diag.exe"].iter()
+                .any(|name| entry.file_name().eq_ignore_ascii_case(name)))
+}
+
+/// Hash paths and metadata for the same file inventory the shader scan walks.
+#[cfg(any(windows, test))]
+fn preparation_inventory(root: &Path, hash: &mut blake3::Hasher) -> Result<()> {
+    let root = root.canonicalize()?;
+    for entry in walkdir::WalkDir::new(&root).sort_by_file_name() {
+        let entry = entry?;
+        if !shader_input(&entry) {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        if metadata.len() > MAX_FILE {
+            continue;
+        }
+        let path = entry.path().strip_prefix(&root)?.as_os_str().as_encoded_bytes();
+        let modified = metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?;
+        hash.update(&(path.len() as u64).to_le_bytes());
+        hash.update(path);
+        hash.update(&metadata.len().to_le_bytes());
+        hash.update(&modified.as_nanos().to_le_bytes());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn preparation_key(root: &Path) -> Result<blake3::Hash> {
+    let translation = sixseven_hle::modules::d3d12x::preparation_translation()
+        .ok_or_else(|| anyhow::anyhow!("no D3D12 device for shader preparation"))?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(&translation);
+    // Scan changes can uncover shaders that an earlier build did not find.
+    for source in [include_bytes!("translate.rs").as_slice(), include_bytes!("shader.rs").as_slice()] {
+        let source: Vec<u8> = source.iter().copied().filter(|&byte| byte != b'\r').collect();
+        hash.update(blake3::hash(&source).as_bytes());
+    }
+    preparation_inventory(root, &mut hash)?;
+    Ok(hash.finalize())
+}
+
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = sixseven_core::Config::load()?;
@@ -406,7 +451,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            if !shader_input(&entry) || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -943,6 +988,28 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preparation_inventory_ignores_runtime_updates_and_tracks_title_changes() {
+        let root = std::env::temp_dir().join(format!("sixseven-inventory-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let inventory = || {
+            let mut hash = blake3::Hasher::new();
+            super::preparation_inventory(&root, &mut hash).unwrap();
+            hash.finalize()
+        };
+        let title = root.join("title.bin");
+        std::fs::write(&title, b"title").unwrap();
+        let before = inventory();
+        std::fs::write(root.join("SixSeven.exe"), b"new runtime").unwrap();
+        std::fs::write(root.join("sixlauncher.exe"), b"new launcher").unwrap();
+        let after_runtime = inventory();
+        std::fs::write(&title, b"different title").unwrap();
+        let after_title = inventory();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(before, after_runtime);
+        assert_ne!(before, after_title);
+    }
+
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {
