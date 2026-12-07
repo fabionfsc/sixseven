@@ -2,6 +2,14 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.30
+
+- Reduce CPU work under the submission lock and recycle completed command lists once they pass the existing retirement delay (`2a3840`).
+- Let eligible texture uploads reuse local heap space under budget pressure and reduce temporary allocations during texture sweeps (`2a3840`).
+- Preserve the D3D12 error code when state-prelude allocation fails (`2a3840`).
+- Reuse compatible shader preparation across launcher updates and warm previously used pipelines on Play (`dd6647`).
+- Report command-list retention, scratch use, and shared texture memory in Performance CSV and `bench-report` (`2a3840`, `dd6647`).
+
 ## v0.1.0-preview.29
 
 - Show the same file and product versions in Windows Properties for both executables (`639f19`).
