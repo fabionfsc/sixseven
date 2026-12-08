@@ -120,6 +120,7 @@ fn lowered_counted(
     let io = io::raise(p, native).expect("io::raise");
     let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
     let lowered = lower::lower_counted(&lower::Parts {
+        shadow_classifier: false,
         native,
         p,
         st: &st,
@@ -257,6 +258,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     let io = io::raise(p, native).expect("io::raise");
     let was = lower::TEST_HOST_WAVE.replace(Some(64));
     let lowered = lower::lower(&lower::Parts {
+        shadow_classifier: false,
         native,
         p,
         st: &st,
@@ -740,6 +742,7 @@ fn lowered_with_wave(
     let io = io::raise(p, native).expect("io::raise");
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let lowered = lower::lower(&lower::Parts {
+        shadow_classifier: false,
         native,
         p,
         st: &st,

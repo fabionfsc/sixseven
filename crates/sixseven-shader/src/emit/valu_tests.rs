@@ -159,6 +159,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
+        shadow_classifier: false,
         native: &native,
         p: &p,
         st: &st,
@@ -1888,6 +1889,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
+        shadow_classifier: false,
         native: &native,
         p: &p,
         st: &st,
@@ -2173,6 +2175,7 @@ fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
+        shadow_classifier: false,
         native: &native,
         p: &p,
         st: &st,
