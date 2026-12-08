@@ -2881,7 +2881,7 @@ impl State {
         n[0] = 1;
         for index in self.bake_sources(p, heap) {
             let Some(handle) = heap.handle(index) else { continue };
-            let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
+            let Some((view, key)) = host.texture_record(index, handle) else { continue };
             n[1] += 1;
             let placed = crate::descriptor::host::placed_texture(&view);
             let resource = match placed.as_ref().or(Some(&view)) {
@@ -3488,7 +3488,8 @@ impl State {
             let mut partly = None;
             let mut there = None;
             // The view the slot holds now, read once for the looks below.
-            let held = rest(1, || heap.handle(index).and_then(crate::descriptor::view));
+            let handle = heap.handle(index);
+            let (held, key) = rest(1, || handle.map(crate::descriptor::host::texture_record).unwrap_or_default());
             if let Some(View::Placed(false, resource, desc)) = &held {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
@@ -3498,11 +3499,13 @@ impl State {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::AWAY);
                     // Streamed out: what the slot showed is let go.
-                    rest(0, || host.texture_slot_gone(index));
+                    if let Some(handle) = handle {
+                        rest(0, || host.texture_slot_gone(index, handle, key));
+                    }
                     tells.tell(index, write, Told::Later(frame, most));
                     continue;
                 }
-                rest(0, || host.texture_slot_here(index));
+                rest(0, || host.texture_slot_here(index, key));
                 there = Some(mapped);
                 if mapped < len {
                     if mapped <= rest(0, || host.texture_slot_mapped(index)) {
@@ -3548,7 +3551,7 @@ impl State {
             let speculative = !required && !baking && sync.is_none();
             if !room {
                 let has_its_texture = reupload_when_full()
-                    && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
+                    && rest(1, || handle.is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 in_pc = !has_its_texture && pc_room;
                 reuse_only = !has_its_texture && !in_pc && speculative && memory.is_some()
                     && reuse_attempts < 64
@@ -3599,26 +3602,23 @@ impl State {
             let shows_other = !baking
                 && !sync_bake
                 && crate::resource::held_only()
-                && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
+                && rest(1, || handle.is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
             let late = !shows_other
                 && !baking
                 && !sync_bake
                 && crate::descriptor::host::show_after()
-                && rest(1, || heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
+                && rest(1, || handle.is_some_and(|handle| !host.texture_slot_made_from(index, handle)));
             let (view, bake_key) = timed(6, || {
                 if sync_bake {
-                    match heap.handle(index).and_then(|handle| host.prepare_bake_slot(index, handle)) {
-                        Some((view, key)) => (Some(view), Some(key)),
-                        None => (None, None),
-                    }
+                    (held.clone(), held.as_ref().map(|_| key))
                 } else if shows_other || late {
                     // The view read at the start of this slot's turn (read
                     // again, the views' table was asked twice a slot).
                     (held.clone(), None)
                 } else {
-                    (heap.handle(index).and_then(|handle| host.mirror(index, handle, true)), None)
+                    (handle.and_then(|handle| host.mirror_texture_record(index, handle, key)), None)
                 }
             });
             if crate::resource::speculative_texture_deferred() {
@@ -3628,10 +3628,10 @@ impl State {
             }
             // (`nothing`: the slot has nothing to bring up to date.)
             let at_once = |nothing: bool| {
-                if (late || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
+                if (late || bake_key.is_some()) && let Some(handle) = handle {
                     HEAP_TEXTURE_NOTHING[3].fetch_add(u64::from(nothing), Ordering::Relaxed);
                     shown(0, || {
-                        let _ = host.mirror(index, handle, true);
+                        let _ = host.mirror_texture_record(index, handle, key);
                     });
                 }
             };
@@ -3682,21 +3682,21 @@ impl State {
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
-                if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
+                if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, handle) {
                     if let Some(copy) = crate::resource::host_copy(resource) {
                         sync.keep.push(copy);
                     }
                     sync.publish.push((index, handle, key));
                 } else {
-                    if shows_other && let Some(handle) = heap.handle(index) {
+                    if shows_other && let Some(handle) = handle {
                         shown(2, || {
-                            let _ = host.mirror(index, handle, true);
+                            let _ = host.mirror_texture_record(index, handle, key);
                         });
                     }
                     // Its bytes are in, or on the way there in a list before.
                     if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
-                        if let Some(handle) = heap.handle(index) {
-                            shown(1, || host.texture_slot_show_after(list, index, handle));
+                        if let Some(handle) = handle {
+                            shown(1, || host.texture_slot_show_after(list, index, handle, key));
                         }
                     } else {
                         at_once(false);
@@ -3727,8 +3727,8 @@ impl State {
             let mut upload = if let Some(ahead) = &ahead {
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 rest(3, || {
-                    if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_ahead(job, index, handle);
+                    if let Some(handle) = handle {
+                        host.texture_slot_show_ahead(job, index, handle, key);
                     }
                     if let Taken::New(job) = ahead {
                         crate::texture::ahead::send(job);
@@ -3780,17 +3780,17 @@ impl State {
                     continue;
                 }
             }
-            if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, heap.handle(index)) {
+            if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, handle) {
                 if let Some(copy) = crate::resource::host_copy(resource) {
                     sync.keep.push(copy);
                 }
                 sync.publish.push((index, handle, key));
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
-                shown(2, || host.texture_slot_flip(list, index, handle));
+            if shows_other && let Some(handle) = handle {
+                shown(2, || host.texture_slot_flip(list, index, handle, key));
             }
-            if late && let Some(handle) = heap.handle(index) {
-                shown(1, || host.texture_slot_show_after(list, index, handle));
+            if late && let Some(handle) = handle {
+                shown(1, || host.texture_slot_show_after(list, index, handle, key));
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()

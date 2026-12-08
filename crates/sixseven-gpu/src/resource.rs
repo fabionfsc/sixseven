@@ -6307,7 +6307,16 @@ float4 lit() : SV_Target { return 1.0; }
         crate::descriptor::create_srv(std::ptr::null(), texture, std::ptr::null(), handle);
         let origin = host.new_list().unwrap();
         let bake = host.new_list().unwrap();
-        heap.texture_slot_flip(&origin, 0, handle);
+        let (_, key) = heap.texture_record(0, handle).unwrap();
+        // Replace the live record between the upload snapshot and registration.
+        crate::descriptor::create_cbv(std::ptr::null(), &[0x1000, 0, 256, 0], handle);
+        assert_ne!(heap.texture_record(0, handle).unwrap().1, key);
+        heap.texture_slot_show_after(&origin, 0, handle, key);
+        assert!(heap.take_pending_list_flips().is_empty());
+        assert!(heap.mirror_texture_record(0, handle, key).is_none());
+        crate::descriptor::create_srv(std::ptr::null(), texture, std::ptr::null(), handle);
+        assert!(heap.slot_still_at(handle, key));
+        heap.texture_slot_flip(&origin, 0, handle, key);
         {
             let _speculative = SpeculativeTexture::new();
             DEFER_NEXT_SPECULATIVE_TEXTURE.set(true);
