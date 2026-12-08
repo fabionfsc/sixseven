@@ -3070,6 +3070,19 @@ mod barycentric_tests {
         validate(&shader);
     }
 
+    #[test]
+    fn a_pixel_reciprocal_followed_by_ceil_emits_valid_dxil() {
+        let [e0, e1] = exp_mrt0(0);
+        let words = [
+            0xC80E_0202, // v_interp_mov_f32 v3, p0, attr0.z
+            0x7E08_5503, // v_rcp_f32 v4, v3
+            0x7E00_4504, // v_ceil_f32 v0, v4
+            e0, e1, 0xBF81_0000,
+        ];
+        let shader = pixel(&words, PERSP_CENTER).unwrap();
+        validate(&shader);
+    }
+
     /// A pixel program's first-lane loop (no table entry in it, so not a waterfall the tracker
     /// knows) asks for helper lanes, which is valid DXIL (upstream #946's program).
     #[test]
