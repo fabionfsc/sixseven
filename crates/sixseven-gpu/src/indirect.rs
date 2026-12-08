@@ -78,6 +78,7 @@ static const uint GROUPS = 1u << 20;
 // crosses the bus on a card of its own.
 groupshared uint costs[64];
 groupshared uint fits[64];
+groupshared uint group_fits;
 groupshared uint largest_asked;
 groupshared uint all_asked;
 [RootSignature(RS)]
@@ -159,40 +160,55 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
-        // What the records charge, from `before` on, in lane order: a
-        // record that does not fit whole runs empty and takes the rest
-        // (`rest`).
-        // Only the group's own records are walked (one, clamped alone).
-        uint before;
-        budget.InterlockedOr(0, 0, before);
-        [allow_uav_condition]
-        while (before < BUDGET) {
-            uint next = before;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
-                }
-            }
-            if (next == before) break;
-            uint prev;
-            budget.InterlockedCompareExchange(0, before, next, prev);
-            if (prev == before) break;
-            before = prev;
-        }
-        uint at = before;
-        uint refused = 0;
+        // Saturate above the cap, even if all lanes contain large costs.
+        // A group that fits charges once and skips the lane-order fit walk.
+        uint total = 0;
         uint biggest = 0;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
-                refused += 1 - fit;
-                biggest = max(biggest, c);
+        for (uint j = 0; j < n; j++) {
+            uint c = costs[j];
+            total += min(c, BUDGET + 1u - total);
+            biggest = max(biggest, c);
+        }
+        uint before = 0;
+        group_fits = total == 0;
+        if (total != 0) {
+            budget.InterlockedOr(0, 0, before);
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                bool whole = total <= BUDGET - before;
+                uint next = whole ? before + total : before;
+                if (!whole) {
+                    // Preserve the existing refusal policy for partial groups.
+                    for (uint j = 0; j < n; j++) {
+                        uint c = costs[j];
+                        if (c > 0 && next < BUDGET) {
+                            next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                        }
+                    }
+                }
+                if (next == before) break;
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) {
+                    group_fits = whole;
+                    break;
+                }
+                before = prev;
             }
-            fits[k] = fit;
+        }
+        uint refused = 0;
+        if (group_fits == 0) {
+            uint at = before;
+            for (uint k = 0; k < n; k++) {
+                uint c = costs[k];
+                uint fit = 1;
+                if (c > 0) {
+                    fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                    at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                    refused += 1 - fit;
+                }
+                fits[k] = fit;
+            }
         }
         // Diagnostics: the records that run empty for want of budget, and
         // the largest cost there was (small ones are not told).
@@ -213,7 +229,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
-    bool over = fits[gi] == 0;
+    bool over = group_fits == 0 && fits[gi] == 0;
     if (kind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -379,8 +395,7 @@ fn rest() -> u32 {
 
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
-fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+fn compile_clamp_source(source: &str) -> windows::core::Result<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -412,7 +427,12 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         }
         return Err(e);
     }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
+    code.ok_or_else(windows::core::Error::empty)
+}
+
+fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let source = format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let code = compile_clamp_source(&source)?;
     // SAFETY: the blob's own bytes; the root signature is inside the shader.
     unsafe {
         let bytes =
@@ -2276,6 +2296,14 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_eq!(validate_layout((0, 16, 1), 0, Some(6)), None);
         // Total byte size exceeding 32-bit ByteAddressBuffer indexing.
         assert_eq!(validate_layout((1, 20, u32::MAX), 0, None), None);
+    }
+
+    #[test]
+    fn indirect_clamp_compiles_for_both_budget_policies() {
+        for rest in [0, 1] {
+            let source = format!("#define WIDEST 65535u\n#define REST {rest}\n{SOURCE}");
+            compile_clamp_source(&source).unwrap();
+        }
     }
 
     /// WARP D3D12 execution test proving:
