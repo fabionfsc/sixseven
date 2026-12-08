@@ -30,6 +30,7 @@ pub(super) struct MemorySample {
     pub(super) list_memory: [u64; 3],
     pub(super) flight_lists: Option<[usize; 2]>,
     pub(super) idle_lists: Option<usize>,
+    pub(super) list_creations: [u64; 2],
     pub(super) cached_alias_buffer_bytes: Option<u64>,
     pub(super) pressured: bool,
     pub(super) critical: bool,
@@ -55,7 +56,7 @@ impl MemoryLog {
                 "shared_texture_pool_backing_bytes,shared_texture_pool_resting_bytes,shared_texture_pool_free_bytes,shared_texture_pool_largest_free_bytes,",
                 "shared_texture_live_payload_bytes,shared_texture_created_payload_bytes_total,",
                 "live_host_command_lists,live_list_scratch_bytes,live_list_upload_bytes,",
-                "in_flight_host_list_references,landed_host_lists,idle_host_lists"
+                "in_flight_host_list_references,landed_host_lists,idle_host_lists,host_list_creations_total,prelude_creations_total"
             )
         )?;
         Ok(Self {
@@ -134,7 +135,8 @@ impl MemoryLog {
                 write!(self.file, "{value}")?;
             }
         }
-        writeln!(self.file)?;
+        let [lists, preludes] = memory.list_creations;
+        writeln!(self.file, ",{lists},{preludes}")?;
         self.file.flush()
     }
 }
@@ -532,6 +534,7 @@ mod tests {
             list_memory: [32, 2048, 4096],
             flight_lists: Some([15, 8]),
             idle_lists: Some(4),
+            list_creations: [91, 17],
             cached_alias_buffer_bytes: Some(4096),
             idle_snapshots: 128,
             attached_snapshots: 256,
@@ -567,15 +570,15 @@ mod tests {
         let text = std::fs::read_to_string(dir.path().join("frames-memory.csv")).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].split(',').count(), 48);
-        assert!(lines[0].ends_with(",in_flight_host_list_references,landed_host_lists,idle_host_lists"));
+        assert_eq!(lines[0].split(',').count(), 50);
+        assert!(lines[0].ends_with(",in_flight_host_list_references,landed_host_lists,idle_host_lists,host_list_creations_total,prelude_creations_total"));
         assert_eq!(
             lines[1],
-            "1,0.000,10,20,5,,100,0,,,90,0,128,0,0,1,0,131072,65536,50,200,67108864,65536,256,1024,0,512,256,4096,,,21,42,9,4,3,2048,64,512,128,1024,4096,32,2048,4096,15,8,4"
+            "1,0.000,10,20,5,,100,0,,,90,0,128,0,0,1,0,131072,65536,50,200,67108864,65536,256,1024,0,512,256,4096,,,21,42,9,4,3,2048,64,512,128,1024,4096,32,2048,4096,15,8,4,91,17"
         );
-        assert_eq!(lines[2].split(',').count(), 48);
+        assert_eq!(lines[2].split(',').count(), 50);
         assert!(lines[2].starts_with("3,1000.000,"));
-        assert!(lines[2].ends_with(",,,0,0,0,,,,,,50.00,1000.000,0,0,0,0,0,,,,,0,0,0,0,0,,,"));
+        assert!(lines[2].ends_with(",,,0,0,0,,,,,,50.00,1000.000,0,0,0,0,0,,,,,0,0,0,0,0,,,,0,0"));
     }
 
     #[test]

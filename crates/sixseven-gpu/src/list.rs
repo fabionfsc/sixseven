@@ -120,6 +120,9 @@ struct List {
     uploads: std::sync::Mutex<Vec<Upload>>,
     #[cfg(windows)]
     host: Option<crate::host::HostList>,
+    /// Private translation backings always begin their next recording with Reset.
+    #[cfg(windows)]
+    translation_back: bool,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -313,9 +316,13 @@ pub(crate) fn idle_list_count() -> Option<usize> {
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
 #[cfg(windows)]
-fn idle_limit(pressured: bool, critical: bool) -> (usize, u64) {
+fn idle_limit(pressured: bool, critical: bool, spare_headroom: u64) -> (usize, u64) {
     if critical {
-        (0, 0)
+        // Keep a short handoff between the landing and recording threads. Leave
+        // the first GiB untouched and bound the driver allocation count as well
+        // as the known buffer bytes. A failed allocation always flushes both.
+        let slots = (spare_headroom.saturating_sub(1 << 30) / (16 << 20)).min(16);
+        (slots as usize, slots * (256 << 10))
     } else if pressured {
         (IDLE_MOST.0 / 8, IDLE_MOST.1 / 8)
     } else {
@@ -325,7 +332,10 @@ fn idle_limit(pressured: bool, critical: bool) -> (usize, u64) {
 
 #[cfg(windows)]
 fn idle_budget() -> (usize, u64) {
-    idle_limit(crate::residency::pressured(), crate::residency::critical_headroom())
+    if crate::residency::upload_refused() {
+        return (0, 0);
+    }
+    idle_limit(crate::residency::pressured(), crate::residency::critical_headroom(), crate::residency::headroom().unwrap_or(0))
 }
 
 /// Releases only lists whose submissions finished and whose reset succeeded.
@@ -361,7 +371,7 @@ fn pools() -> bool {
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+fn acquire_list() -> windows::core::Result<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
@@ -371,9 +381,33 @@ fn fresh_list() -> Option<crate::host::HostList> {
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        Some(Idle(list, _)) => Ok(list),
+        None => crate::host::host().ok_or_else(windows::core::Error::empty)?.new_list(),
     }
+}
+
+#[cfg(windows)]
+fn fresh_list() -> Option<crate::host::HostList> {
+    acquire_list().ok()
+}
+
+/// Take the completed recording. A private translation backing can stay empty
+/// until a worker begins recording again. Repeat submissions still run the
+/// same empty closed list that eager replacement would have supplied.
+#[cfg(windows)]
+fn take_for_submission(list: &mut List) -> Option<crate::host::HostList> {
+    if list.translation_back {
+        return list.host.take().or_else(|| {
+            let empty = fresh_list()?;
+            empty.close();
+            Some(empty)
+        });
+    }
+    let fresh = fresh_list()?;
+    fresh.leave_open();
+    let host = list.host.replace(fresh)?;
+    host.close_if_left_open();
+    Some(host)
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -416,10 +450,40 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 #[cfg(all(windows, test))]
 #[test]
 fn idle_list_budget_shrinks_under_memory_pressure() {
-    assert_eq!(idle_limit(false, false), IDLE_MOST);
-    assert_eq!(idle_limit(true, false), (64, 32 << 20));
-    assert_eq!(idle_limit(false, true), (0, 0));
-    assert_eq!(idle_limit(true, true), (0, 0));
+    assert_eq!(idle_limit(false, false, 5 << 30), IDLE_MOST);
+    assert_eq!(idle_limit(true, false, 2 << 30), (64, 32 << 20));
+    assert_eq!(idle_limit(false, true, 0), (0, 0));
+    assert_eq!(idle_limit(true, true, 1 << 30), (0, 0));
+    assert_eq!(idle_limit(true, true, 1056 << 20), (2, 512 << 10));
+    assert_eq!(idle_limit(true, true, 1450 << 20), (16, 4 << 20));
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn translated_backing_detaches_without_a_spare_and_records_again() {
+    if crate::host::host().is_none() {
+        assert!(!crate::switch::on("SIXSEVEN_D3D12_WARP"), "WARP is required for this check");
+        return;
+    }
+    let mut backing = boxed(0, std::ptr::null(), false);
+    backing.translation_back = true;
+    let list = std::ptr::from_mut(backing.as_mut()).cast_const().cast();
+    close(list);
+    let (first, order) = detach(&[list, list]);
+    assert_eq!(first.len(), 1);
+    assert_eq!(order, [0, 0]);
+    assert!(backing.host.is_none());
+    let parts = detach_parts(&[list]);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].2, [0]);
+    assert!(backing.host.is_none());
+    let allocator = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+    assert_eq!(reset(list, allocator, std::ptr::null()), S_OK);
+    assert!(backing.host.is_some());
+    assert_eq!(close(list), S_OK);
+    let (next, order) = detach(&[list]);
+    assert_eq!(next.len(), 1);
+    assert_eq!(order, [0]);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
@@ -500,8 +564,7 @@ pub(crate) fn cut_list(this: This) -> bool {
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
-/// and leaves each list a new, closed host list for its next reset, as
-/// [`detach`] does. What comes back is in the order the queue runs it: a
+/// and prepares each list for its next reset, as [`detach`] does. What comes back is in the order the queue runs it: a
 /// new entry starts at every part that has waits; host lists without
 /// waits join the entry before them. The list's upload memory and draw
 /// state (its dynamic descriptor slots) go with its last part, which runs
@@ -531,20 +594,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
+        // SAFETY: this closed list cannot record until its next reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
-        };
-        // (Submitted again without a reset: it runs closed, empty.)
-        host.close_if_left_open();
+        let Some(host) = take_for_submission(list) else { continue };
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -588,8 +640,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 }
 
 /// Takes the host sides of submitted lists (each once, however often the
-/// submission names it) and leaves each list a new, closed host list for
-/// its next reset: what was taken, and which of them run in what order.
+/// submission names it). Returns the recordings and their execution order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<(This, Detached)> = Vec::new();
@@ -602,27 +653,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
-        let list = this.cast_mut().cast::<List>();
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
-        let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
-                continue;
-            };
-            // (Submitted again without a reset: it runs closed, empty.)
-            host.close_if_left_open();
-            let uploads =
-                std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
-            (host, uploads, state)
-        };
+        // SAFETY: this closed list cannot record until its next reset.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(host) = take_for_submission(list) else { continue };
+        let uploads = std::mem::take(list.uploads.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let state = std::mem::take(list.state.get_mut().unwrap_or_else(|e| e.into_inner()));
         order.push(taken.len());
         taken.push((
             this,
@@ -743,6 +778,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
             }
         }),
         #[cfg(windows)]
+        translation_back: false,
+        #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
@@ -813,6 +850,16 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        if list.translation_back && list.host.is_none() {
+            // The fresh or recycled list is already open and empty.
+            list.host = match acquire_list() {
+                Ok(host) => Some(host),
+                Err(error) => return error.code().0,
+            };
+            list.state.get_mut().unwrap_or_else(|e| e.into_inner()).reset(pipeline);
+            crate::pipeline::bound(pipeline);
+            return S_OK;
+        }
     }
     #[cfg(windows)]
     with_state(this, |host, state| {

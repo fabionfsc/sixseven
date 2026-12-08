@@ -450,7 +450,9 @@ fn back_list(kind: u32) -> This {
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
+    let mut back = super::boxed(kind, std::ptr::null(), false);
+    back.translation_back = true;
+    let list: This = Box::into_raw(back).cast_const().cast();
     super::close(list);
     list
 }
@@ -902,7 +904,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             RESET => {
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-                super::reset(list, allocator, w[0] as This);
+                let result = super::reset(list, allocator, w[0] as This);
+                if result < 0 {
+                    crate::host::fail_with_code(format_args!("translation command list reset failed"), windows::core::HRESULT(result));
+                }
             }
             CLOSE => {
                 super::close(list);

@@ -40,6 +40,10 @@ jobs:
         run: cargo test --workspace --locked
       - name: D3D12 texture readback
         run: cargo test -p sixseven-gpu --lib --features diagnostics --locked replay::gpu::tests::texture_ -- --nocapture
+      - name: D3D12 translated command list reuse
+        env:
+          SIXSEVEN_D3D12_WARP: '1'
+        run: cargo test -p sixseven-gpu --lib --features diagnostics --locked translated_backing_detaches_without_a_spare_and_records_again -- --nocapture
       - name: D3D12 placed texture growth
         env:
           SIXSEVEN_D3D12_WARP: '1'

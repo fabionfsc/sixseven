@@ -1195,6 +1195,7 @@ fn sample_frame_memory() -> frame_log::MemorySample {
         list_memory: [0, 2, 7].map(|index| ALIVE[index].load(Ordering::Relaxed)),
         flight_lists: flights,
         idle_lists: crate::list::idle_list_count(),
+        list_creations: [0, 1].map(|i| LISTS[i].load(Ordering::Relaxed)),
         texture_admission: [
             crate::draw::HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed),
             crate::draw::HEAP_TEXTURES_QUEUE[4].load(Ordering::Relaxed),
