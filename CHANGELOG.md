@@ -2,6 +2,13 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.32
+
+- Preserve the unsigned tile flags used by a shadow classification shader (`344142`).
+- Keep guest wave32 lane indices correct on wave64 hosts and fix reciprocal precision where a shader rounds to a whole number (`031512`).
+- Reuse copy footprints for stencil planes instead of querying the driver again during copies (`f01251`).
+- Compare host command-list and prelude creation counts across selected benchmark windows (`e2b31d`).
+
 ## v0.1.0-preview.31
 
 - Move command-list replacement off the submit worker, reuse a bounded number of completed lists under pressure, and record command-list creation counts in the Memory CSV (`382ff3`).
