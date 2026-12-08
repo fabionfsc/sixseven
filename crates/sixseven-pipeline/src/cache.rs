@@ -63,11 +63,18 @@ impl Cache {
         let (tmp, mut file) = tempfile_in(dir)?;
         let written = file.write_all(&output);
         drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
+        if let Err(error) = written {
             let _ = std::fs::remove_file(&tmp);
+            return Err(error.into());
         }
-        published?;
+        if let Err(error) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            // A competing writer may have published the same content while
+            // Windows held its final file open without delete sharing.
+            if !path.is_file() {
+                return Err(error.into());
+            }
+        }
         Ok(path)
     }
 }
@@ -154,6 +161,40 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_file_from_a_concurrent_publisher_is_a_cache_hit() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        struct PublishesDuringConversion {
+            dest: PathBuf,
+            file: std::sync::Mutex<Option<File>>,
+        }
+
+        impl Converter for PublishesDuringConversion {
+            fn id(&self) -> &'static str { "test.concurrent" }
+            fn version(&self) -> u32 { 1 }
+
+            fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+                std::fs::create_dir_all(self.dest.parent().unwrap())?;
+                std::fs::write(&self.dest, input)?;
+                let locked = File::options().read(true).share_mode(0).open(&self.dest)?;
+                *self.file.lock().unwrap() = Some(locked);
+                Ok(input.to_vec())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let input = b"same cache key";
+        let mut converter = PublishesDuringConversion { dest: PathBuf::new(), file: Default::default() };
+        converter.dest = cache.path_for(&CacheKey::new(&converter, input));
+        assert_eq!(cache.get_or_convert(&converter, input).unwrap(), converter.dest);
+        drop(converter.file.lock().unwrap().take());
+        assert_eq!(std::fs::read(&converter.dest).unwrap(), input);
+        assert_eq!(std::fs::read_dir(converter.dest.parent().unwrap()).unwrap().count(), 1);
     }
 
     #[test]
