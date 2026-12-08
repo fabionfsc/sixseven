@@ -3900,7 +3900,7 @@ impl HostHeap {
         }
     }
 
-    /// Identity of this host heap instance (see [`release`]).
+    /// Identity of this host heap instance (see [`Self::release_many`]).
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -3910,22 +3910,33 @@ impl HostHeap {
         if id != self.id || ranges.is_empty() {
             return;
         }
+        let mut retired = Vec::new();
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let mut total_given = 0u32;
         for &(first, n) in ranges {
             let Some(at) = first.checked_sub(self.count) else {
                 continue;
             };
-            let end = (at + n).min(self.dynamic) as usize;
+            let end = at.saturating_add(n).min(self.dynamic) as usize;
             if let Some(slots) = guard.1.get_mut(at as usize..end) {
-                total_given += slots.iter().filter(|taken| **taken).count() as u32;
-                slots.fill(false);
+                for (offset, taken) in slots.iter_mut().enumerate() {
+                    if !*taken {
+                        continue;
+                    }
+                    if let Some(old) = self.replace_kept(first + offset as u32, None) {
+                        retired.push(old);
+                    }
+                    *taken = false;
+                    total_given += 1;
+                }
             }
         }
         if total_given > 0 {
             self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
+        drop(guard);
+        crate::host::retire_resources(retired);
     }
 
     /// As [`HostHeap::make_at`], deferring any replaced COM resource retirement
@@ -3937,9 +3948,17 @@ impl HostHeap {
     }
 
     fn make_at_inner(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let kept = if self.sampler == sampler_record(view) {
+            make_twinned(view, self.at(index), self.twin(index))
+        } else {
+            None
+        };
         if kept.is_none() {
-            null_for(view, self.at(index));
+            if self.sampler {
+                null_sampler(self.at(index));
+            } else {
+                null_for(view, self.at(index));
+            }
         }
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
@@ -4016,7 +4035,7 @@ impl HostHeap {
             let view = super::view_at(words[1], words[2])?;
             let at = 2 * views.made.len() as u32;
             // (A constant buffer's bytes are copied for each draw.)
-            if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+            if at >= ListViews::SLOTS || sampler_record(&view) || matches!(view, View::Constant(..)) {
                 return None;
             }
             let twin = twinned(&view);
@@ -4698,7 +4717,8 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
+            let wrong_heap = self.sampler != sampler_record(&view);
+            let kept = if later || wrong_heap {
                 None
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
@@ -4712,7 +4732,9 @@ impl HostHeap {
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
-            if kept.is_some() || !self.sampler {
+            if self.sampler && wrong_heap {
+                self.null_sampler(index);
+            } else if kept.is_some() || !self.sampler {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
@@ -5522,6 +5544,11 @@ fn twin_uav(
 fn constant_bytes(size: u32) -> u32 {
     const LARGEST: u32 = 64 << 10;
     size.min(LARGEST).next_multiple_of(256)
+}
+
+/// View and sampler heaps have distinct descriptor formats.
+fn sampler_record(view: &View) -> bool {
+    matches!(view, View::Sampler(_) | View::ConsoleSampler(_))
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
@@ -6733,6 +6760,26 @@ mod tests {
     /// What a slot is made as is made beside the heap and copied in whole: the
     /// slot's descriptor is the one the view has, and each thread makes its
     /// own.
+    #[test]
+    fn sampler_records_from_temporary_heaps_get_a_legal_fallback() {
+        let Some(host) = host() else { return };
+        let heap = HostHeap::new(false, 64).unwrap();
+        let view = View::Sampler([0; 13]);
+        let sampler = HostHeap::new(true, 64).unwrap();
+        let mut record = [0; 8];
+        let handle = record.as_mut_ptr() as u64;
+        let [index, generation] = super::super::words_for(view.clone());
+        record[..3].copy_from_slice(&[VIEW_TAG, index, generation]);
+        assert!(heap.mirror(0, handle, true).is_some());
+        assert!(heap.make_at_inner(1, &view).is_none());
+        let cbv = View::Constant(0x1000, 256);
+        let [index, generation] = super::super::words_for(cbv);
+        record[..3].copy_from_slice(&[VIEW_TAG, index, generation]);
+        assert!(sampler.mirror(0, handle, true).is_some());
+        // SAFETY: this test owns the descriptors and the device is live.
+        unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+    }
+
     #[test]
     fn views_are_made_beside_the_heap_and_copied_in() {
         let Some(host) = host() else {
