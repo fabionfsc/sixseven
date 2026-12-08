@@ -39,8 +39,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("SixSeven")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
 [assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.31")]
-[assembly: AssemblyInformationalVersion("0.1.0-preview.31")]
+[assembly: AssemblyFileVersion("0.1.0.32")]
+[assembly: AssemblyInformationalVersion("0.1.0-preview.32")]
 
 namespace SixSeven
 {
