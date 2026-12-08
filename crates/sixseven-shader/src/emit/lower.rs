@@ -71,6 +71,7 @@ pub(crate) struct Lowered {
 }
 
 pub(crate) struct Parts<'a> {
+    pub shadow_classifier: bool,
     pub native: &'a NativeProgram,
     pub p: &'a Program,
     pub st: &'a Structured,
@@ -12624,6 +12625,16 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked buffer")?;
         let used = self.used_kind(src);
+        // Packed shadow tiles are bitfields in a scalar R32_UINT UAV.
+        let scalar_uint = self.x.shadow_classifier
+            && typed
+            && !d16
+            && used.is_some_and(|view| {
+                view.kind == ResourceType::Uav
+                    && view.root == RootType::Table
+                    && view.user_data == 4
+                    && view.table_offset_dwords == 480
+            });
         let (base, extra) = self.built_offset(src)?;
         if base != 0 {
             let b = self.s.m.i32(base);
@@ -12896,12 +12907,19 @@ impl<'a> Lower<'a> {
                 if count != 4 || *offen || *offset != 0 {
                     return Err("a typed buffer store of some channels or at an offset");
                 }
-                args.push(self.handle(site, src, false, (10 | u, 0x409))?);
+                let components = if scalar_uint { 0x105 } else { 0x409 };
+                args.push(self.handle(site, src, false, (10 | u, components))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
-                for x in vals {
-                    args.push(self.as_float(x));
+                if scalar_uint {
+                    // DXIL requires the full typed-store mask even for a scalar UAV.
+                    args.extend(vals);
+                    (69, "bufferStore.i32")
+                } else {
+                    for x in vals {
+                        args.push(self.as_float(x));
+                    }
+                    (69, "bufferStore.f32")
                 }
-                (69, "bufferStore.f32")
             } else {
                 match index {
                     // A raw buffer (stride 1) written by index: the index is the byte.
@@ -12961,16 +12979,17 @@ impl<'a> Lower<'a> {
             if uav {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
-            let h = self.handle(site, src, false, (10 | u, 0x409))?;
+            let components = if scalar_uint { 0x105 } else { 0x409 };
+            let h = self.handle(site, src, false, (10 | u, components))?;
             let index = index.unwrap_or(self.s.m.i32(0));
-            self.s.op(
-                c,
-                "bufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                68,
-                &[h, index, iu],
-            )
+            let (op, ret) = if scalar_uint {
+                let i32t = self.s.t.i32;
+                let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                ("bufferLoad.i32", ret)
+            } else {
+                ("bufferLoad.f32", self.s.t.res_ret)
+            };
+            self.s.op(c, op, Attr::ReadOnly, ret, 68, &[h, index, iu])
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
@@ -13052,7 +13071,7 @@ impl<'a> Lower<'a> {
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
-            let x = self.as_int(x);
+            let x = if scalar_uint { x } else { self.as_int(x) };
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
@@ -14070,6 +14089,7 @@ mod tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
         lower(&Parts {
+            shadow_classifier: false,
             native: &native,
             p: &p,
             st: &st,
@@ -14090,15 +14110,16 @@ mod tests {
         layout: Vec<RootParam>,
         used: Vec<UsedResource>,
     ) -> Result<Lowered, crate::ShaderError> {
-        lower_wave(words, layout, used, false)
+        lower_wave(words, layout, used, false, false)
     }
 
-    /// [`lower_with`] in wave64 if `wave64`.
+    /// [`lower_with`] with the requested shader settings.
     fn lower_wave(
         words: &[u32],
         layout: Vec<RootParam>,
         used: Vec<UsedResource>,
         wave64: bool,
+        shadow_classifier: bool,
     ) -> Result<Lowered, crate::ShaderError> {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let sgprs: u32 = layout.iter().map(|p| p.sgprs).sum();
@@ -14120,6 +14141,7 @@ mod tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
         let io = io::raise(&p, &native).unwrap();
         lower(&Parts {
+            shadow_classifier,
             native: &native,
             p: &p,
             st: &st,
@@ -14181,6 +14203,57 @@ mod tests {
             vec![buffer],
         )
         .map(|_| ())
+    }
+
+    #[test]
+    fn the_shadow_classifier_uses_an_unsigned_typed_buffer() {
+        let make = |dword: u32, shadow_classifier| {
+            let words = [
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], dword * 4
+                0xFA00_0000 | (dword * 4),
+                0x7E00_0280, // v_mov_b32 v0, 0
+                0xE00C_2000, // buffer_load_format_xyzw v[1:4], v0, s[8:11], 0 idxen
+                0x8002_0100,
+                0xE01C_2000, // buffer_store_format_xyzw v[1:4], v0, s[8:11], 0 idxen
+                0x8002_0100,
+                S_ENDPGM,
+            ];
+            let constants = RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            };
+            let view = UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: dword,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            };
+            lower_wave(
+                &words,
+                vec![constants, root(RootType::Table, 4, 1)],
+                vec![view],
+                false,
+                shadow_classifier,
+            )
+            .unwrap()
+            .dxil
+        };
+        let uint = make(480, true);
+        let float = make(480, false);
+        assert_ne!(uint, float);
+        assert_eq!(make(484, true), make(484, false));
+
+        #[cfg(windows)]
+        if let Some(path) = super::super::validator::Validator::default_path() {
+            let mut validator = super::super::validator::Validator::load(Some(&path)).unwrap();
+            validator.validate(&mut uint.clone()).unwrap();
+            validator.validate(&mut float.clone()).unwrap();
+        }
     }
 
     #[test]
@@ -14290,6 +14363,7 @@ mod tests {
         let io = io::raise(&p, &native).unwrap();
 
         let emitted = lower(&Parts {
+            shadow_classifier: false,
             native: &native,
             p: &p,
             st: &st,
@@ -14394,7 +14468,7 @@ mod tests {
             (WATERFALL_PICKED_WAVE32, false),
         ] {
             let (layout, used) = texture_tables();
-            let l = lower_wave(words, layout, used, wave64).unwrap();
+            let l = lower_wave(words, layout, used, wave64, false).unwrap();
             // The loop's reads of the first lane became each lane's own
             // dwords: no wave operation is left.
             assert_eq!(l.nonuniform_handles, 1);
@@ -14423,7 +14497,7 @@ mod tests {
         use crate::resource::tests::{WATERFALL_JOINED_MIXED_WAVE32, WATERFALL_JOINED_WAVE32};
         for words in [WATERFALL_JOINED_WAVE32, WATERFALL_JOINED_MIXED_WAVE32] {
             let (layout, used) = texture_and_uav_tables();
-            let l = lower_wave(words, layout, used, false).unwrap();
+            let l = lower_wave(words, layout, used, false, false).unwrap();
             // One image handle, from the join's per-lane heap index.
             assert_eq!(l.nonuniform_handles, 1);
             assert!(!l.wave_ops);

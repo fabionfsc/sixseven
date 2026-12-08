@@ -1051,6 +1051,14 @@ fn emit_program(
     }
 }
 
+// CS_ShadowTileClassify from the shared title shader set.
+const SHADOW_CLASSIFIER: u64 = 0x9991_e29f_eaa2_6e3e;
+
+fn shader_key(container: &[u8]) -> u64 {
+    let hash = blake3::hash(container);
+    u64::from_be_bytes(hash.as_bytes()[..8].try_into().expect("eight hash bytes"))
+}
+
 fn emit_program_plain(
     c: &Container,
     native: &NativeProgram,
@@ -1130,6 +1138,7 @@ fn emit_program_plain(
         _ => EarlyDepth::NotAsked,
     };
     let l = lower::lower(&lower::Parts {
+        shadow_classifier: native.stage == HwStage::Cs && shader_key(c.raw) == SHADOW_CLASSIFIER,
         native,
         p,
         st,
@@ -1628,6 +1637,7 @@ mod tests {
             let io = io::raise(&p, &native).unwrap();
             let outputs = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
             let lowered = lower::lower(&lower::Parts {
+                shadow_classifier: false,
                 native: &native,
                 p: &p,
                 st: &st,
@@ -2651,6 +2661,7 @@ mod tests {
         let io = crate::io::raise(&p, &native).unwrap();
         let st = crate::structure::structure(&p).unwrap();
         let l = super::lower::lower(&super::lower::Parts {
+            shadow_classifier: false,
             native: &native,
             p: &p,
             st: &st,
@@ -2807,6 +2818,7 @@ mod tests {
         let io = crate::io::raise(&p, &native).unwrap();
         let st = crate::structure::structure(&p).unwrap();
         let l = super::lower::lower(&super::lower::Parts {
+            shadow_classifier: false,
             native: &native,
             p: &p,
             st: &st,

@@ -58,6 +58,7 @@ pub struct Part<'a> {
 
 #[derive(Debug, Clone)]
 pub struct Container<'a> {
+    pub(crate) raw: &'a [u8],
     pub digest: [u8; 16],
     pub version: (u16, u16),
     pub parts: Vec<Part<'a>>,
@@ -102,6 +103,7 @@ impl<'a> Container<'a> {
             });
         }
         Ok(Container {
+            raw: data,
             digest,
             version,
             parts,
