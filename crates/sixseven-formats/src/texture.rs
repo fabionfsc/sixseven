@@ -780,23 +780,59 @@ impl Layout {
             return Ok(());
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
+        let [block_width, block_height, _] = self.block;
+        if !linear
+            && m.tail.is_none()
+            && n > 1
+            && self.alignment >= 64 << 10
+            && slice_bytes >= 256 << 10
+            && m.width >= block_width * 2
+            && m.width.is_multiple_of(block_width)
+        {
+            // Walk a macro-tile before moving to the next one, so adjacent
+            // rows reuse the same tiled cache lines. Keep the original
+            // walk for mip tails and edge blocks.
+            let width = block_width as usize * n;
+            let runs = column_runs(block_width, n, |x| self.pattern[0][x as usize] as usize);
+            let chunk = runs[0].2;
+            if matches!(chunk, 8 | 16 | 32 | 64)
+                && runs.iter().all(|&(offset, _, len)| len == chunk && offset.is_multiple_of(chunk))
+            {
+                for z in 0..depth {
+                    let (s, inner) = self.split(first + z);
+                    let base = u64::from(s) * self.slice_size + m.offset;
+                    for y0 in (0..m.height).step_by(block_height as usize) {
+                        for x in (0..m.width).step_by(block_width as usize) {
+                            let column = self.column(m, x);
+                            for y in y0..m.height.min(y0 + block_height) {
+                                let tiled_row = (base + column + self.row(m, y, inner)) as usize;
+                                let linear_row = z as usize * depth_pitch + y as usize * row_pitch + x as usize * n;
+                                if !tiled_row.is_multiple_of(chunk) {
+                                    copy_runs::<0, DETILE>(src, dst, &runs, tiled_row, linear_row);
+                                    continue;
+                                }
+                                debug_assert_eq!(runs.len() * chunk, width);
+                                match chunk {
+                                    8 => copy_runs::<8, DETILE>(src, dst, &runs, tiled_row, linear_row),
+                                    16 => copy_runs::<16, DETILE>(src, dst, &runs, tiled_row, linear_row),
+                                    32 => copy_runs::<32, DETILE>(src, dst, &runs, tiled_row, linear_row),
+                                    64 => copy_runs::<64, DETILE>(src, dst, &runs, tiled_row, linear_row),
+                                    _ => unreachable!(),
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
         // The row and depth contribute one common base to every column, so
         // the same contiguous runs repeat on every row, including mip tails.
-        let mut runs = Vec::new();
-        if !linear {
-            let mut first_linear = 0;
-            let mut first_tiled = self.column(m, 0) as usize;
-            for x in 1..m.width {
-                let offset = self.column(m, x) as usize;
-                let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) {
-                    runs.push((first_tiled, first_linear, at - first_linear));
-                    first_tiled = offset;
-                    first_linear = at;
-                }
-            }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
-        }
+        let runs = if linear {
+            Vec::new()
+        } else {
+            column_runs(m.width, n, |x| self.column(m, x) as usize)
+        };
         // A mip can end partway through the last run. Check the other runs
         // once so each row can copy them as fixed-size chunks.
         let (body, last) = runs.split_at(runs.len().saturating_sub(1));
@@ -832,6 +868,21 @@ impl Layout {
         }
         Ok(())
     }
+}
+
+fn column_runs(width: u32, element_bytes: usize, offset: impl Fn(u32) -> usize) -> Vec<(usize, usize, usize)> {
+    let mut runs = Vec::new();
+    let (mut linear, mut tiled) = (0, offset(0));
+    for x in 1..width {
+        let at = x as usize * element_bytes;
+        let next = offset(x);
+        if next != tiled + (at - linear) {
+            runs.push((tiled, linear, at - linear));
+            (linear, tiled) = (at, next);
+        }
+    }
+    runs.push((tiled, linear, width as usize * element_bytes - linear));
+    runs
 }
 
 fn copy_run<const DETILE: bool>(
@@ -1237,6 +1288,38 @@ mod tests {
                     }
                 }
                 assert_eq!(retiled, expected_tiled, "{swizzle:?} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn macro_tile_copy_matches_element_addresses_across_array_slices() {
+        for swizzle in [Swizzle::SW_64KB_S, Swizzle::SW_64KB_D, Swizzle::SW_4KB_S] {
+            for n in [2, 4, 8, 16] {
+                let layout = Layout::new(&Desc { depth: 2, ..desc(512, 259, 3, n, swizzle) }).unwrap();
+                let tiled: Vec<_> = (0..layout.size).map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8).collect();
+                let mut round_trip = vec![0xbb; tiled.len()];
+                let mut expected_tiled = round_trip.clone();
+                let n = n as usize;
+                let m = &layout.mips[0];
+                let pitch = m.width as usize * n + 3;
+                let len = (m.height as usize - 1) * pitch + m.width as usize * n;
+                for slice in 0..2 {
+                    let mut expected = vec![0xcc; len];
+                    let mut linear = expected.clone();
+                    for y in 0..m.height {
+                        for x in 0..m.width {
+                            let at = layout.offset(0, x, y, slice).unwrap() as usize;
+                            let row = y as usize * pitch + x as usize * n;
+                            expected[row..][..n].copy_from_slice(&tiled[at..][..n]);
+                            expected_tiled[at..][..n].copy_from_slice(&tiled[at..][..n]);
+                        }
+                    }
+                    layout.detile(&tiled, 0, slice, &mut linear, pitch, len).unwrap();
+                    assert_eq!(linear, expected, "{swizzle:?} {n} slice {slice}");
+                    layout.tile(&mut round_trip, 0, slice, &linear, pitch, len).unwrap();
+                }
+                assert_eq!(round_trip, expected_tiled, "{swizzle:?} {n}");
             }
         }
     }
