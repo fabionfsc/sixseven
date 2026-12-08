@@ -39,6 +39,37 @@ struct Fence {
     waiters: Mutex<Vec<(u64, usize)>>,
 }
 
+/// A fence reference owned by queued work. Store the address as an integer
+/// so it can cross threads. The fence's value, waiters and refcount are synchronized.
+#[cfg(windows)]
+pub(crate) struct FenceRef(usize);
+
+#[cfg(windows)]
+impl FenceRef {
+    pub(crate) fn new(fence: This) -> Self {
+        object::add_ref(fence);
+        Self(fence as usize)
+    }
+
+    pub(crate) fn as_this(&self) -> This {
+        self.0 as This
+    }
+}
+
+#[cfg(windows)]
+impl Clone for FenceRef {
+    fn clone(&self) -> Self {
+        Self::new(self.as_this())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.as_this());
+    }
+}
+
 fn fence<'a>(this: This) -> &'a Fence {
     // SAFETY: called from fence methods only.
     unsafe { &*this.cast::<Fence>() }
@@ -208,6 +239,19 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn queued_fence_outlives_the_callers_reference() {
+        let mut fence = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut fence), S_OK);
+        let queued = FenceRef::new(fence);
+        assert_eq!(release(fence), 1);
+        let snapshot = queued.clone();
+        drop(queued);
+        set(snapshot.as_this(), 42);
+        assert_eq!(completed(snapshot.as_this()), 42);
+    }
 
     #[cfg(windows)]
     #[test]
