@@ -296,6 +296,7 @@ struct Memory {
     peak_texture_resting: Option<u64>,
     peak_texture_free: Option<(u64, u64)>,
     streaming_peaks: [Option<u64>; STREAMING_PEAKS.len()],
+    command_list_creations: [MemoryChange; LIST_CREATIONS.len()],
 }
 
 const STREAMING_PEAKS: [(&str, &str, bool); 9] = [
@@ -308,6 +309,11 @@ const STREAMING_PEAKS: [(&str, &str, bool); 9] = [
     ("landed_host_lists", "Peak completed host lists awaiting recycling", false),
     ("idle_host_lists", "Peak idle host lists", false),
     ("texture_slots_due", "Peak texture slots due", false),
+];
+
+const LIST_CREATIONS: [(&str, &str); 2] = [
+    ("host_list_creations_total", "Host list creation attempts"),
+    ("prelude_creations_total", "Prelude creation attempts"),
 ];
 
 #[derive(Default)]
@@ -409,6 +415,7 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
     let texture_free = csv.column("texture_pool_free_bytes").ok();
     let texture_largest = csv.column("texture_pool_largest_free_bytes").ok();
     let streaming = STREAMING_PEAKS.map(|(name, _, _)| csv.column(name).ok());
+    let list_creations = LIST_CREATIONS.map(|(name, _)| csv.column(name).ok());
     let pools = [
         "texture_staging_bytes",
         "idle_snapshots_bytes",
@@ -509,6 +516,11 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
         for (peak, column) in out.streaming_peaks.iter_mut().zip(streaming) {
             if let Some(column) = column {
                 *peak = max(*peak, bytes(column)?);
+            }
+        }
+        for (creations, column) in out.command_list_creations.iter_mut().zip(list_creations) {
+            if let Some(column) = column {
+                creations.sample(time, bytes(column)?);
             }
         }
         out.local_budget.record(local_used, effective_local_limit);
@@ -1132,6 +1144,16 @@ pub(crate) fn run(
             row(label, format(a), format(b));
         }
     }
+    for (index, (_, label)) in LIST_CREATIONS.iter().enumerate() {
+        let [a, b] = [a, b].map(|memory| {
+            memory.and_then(|memory| memory.command_list_creations[index].delta())
+                .and_then(|value| u64::try_from(value).ok())
+        });
+        if a.is_some() || b.is_some() {
+            let format = |value: Option<u64>| value.map_or_else(|| "—".into(), |value| value.to_string());
+            row(label, format(a), format(b));
+        }
+    }
     row(
         "Peak tile heap backing (MiB)",
         mib(a, |m| m.peak_tile_heap),
@@ -1245,6 +1267,17 @@ mod tests {
         assert_eq!(out.streaming_peaks, [None, None, Some(32), None, None, None, Some(6), None, Some(3)]);
         let old = format!("{headers}\n100,,,,,,,0,0\n");
         assert_eq!(parse_memory(&old, 0.0, 200.0).unwrap().streaming_peaks, [None; STREAMING_PEAKS.len()]);
+    }
+
+    #[test]
+    fn command_list_counts_use_deltas_within_the_selected_window() {
+        let headers = "elapsed_ms,physical_available_bytes,commit_available_bytes,process_private_commit_bytes,dxgi_local_used_bytes,dxgi_shared_used_bytes,effective_local_budget_bytes,pressure,critical";
+        let csv = format!("{headers},host_list_creations_total,prelude_creations_total\n0,,,,,,,0,0,10,0\n100,,,,,,,0,0,30,8\n200,,,,,,,0,0,42,10\n300,,,,,,,0,0,99,20\n");
+        let out = parse_memory(&csv, 100.0, 200.0).unwrap();
+        assert_eq!(out.command_list_creations[0].delta(), Some(12));
+        assert_eq!(out.command_list_creations[1].delta(), Some(2));
+        let out = parse_memory(&csv, 100.0, 100.0).unwrap();
+        assert_eq!(out.command_list_creations[0].delta(), None);
     }
 
     #[test]
