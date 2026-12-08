@@ -2,6 +2,14 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.31
+
+- Move command-list replacement off the submit worker, reuse a bounded number of completed lists under pressure, and record command-list creation counts in the Memory CSV (`382ff3`).
+- Match deferred texture uploads to the descriptor record they read, including when a slot is rewritten while its upload runs (`a9b276`).
+- Detile large textures in macro-tile order and fast-path indirect work that fits its dispatch budget (`734390`, `dc6334`).
+- Keep deferred fences alive and release dynamic descriptor references before returning their slots. Use legal fallback descriptors for records found in the wrong heap (`900246`, `f39069`).
+- Accept a conversion cache entry published by another process while Windows prevents replacing the destination (`37d47d`).
+
 ## v0.1.0-preview.30
 
 - Reduce CPU work under the submission lock and recycle completed command lists once they pass the existing retirement delay (`2a3840`).
