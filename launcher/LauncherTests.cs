@@ -9,6 +9,7 @@ namespace SixSeven
 {
     static class LauncherTests
     {
+        [STAThread]
         static void Main(string[] args)
         {
             if (args.Length == 1 && args[0] == "--child")
@@ -35,6 +36,7 @@ namespace SixSeven
             AdapterSettings();
             RecommendedSettings();
             FrameGenerationCapabilities();
+            FidelityFxStatusFollowsSelectedModeAndFolder();
             RunLogSettings();
             ShaderPreparationFollowsCache();
             PerformanceCaptureSettings();
@@ -137,6 +139,37 @@ namespace SixSeven
                 Check(!Settings.Environment_(store, radeon).ContainsKey("SIXSEVEN_FSR_FRAMEGEN"), "Series X needs DLSS inputs for FSR generation.");
                 store.Set("resolution", "1080");
                 Check(Settings.Environment_(store, radeon).ContainsKey("SIXSEVEN_FSR_FRAMEGEN"), "Series S keeps the FSR opt-in available.");
+            }
+            finally { Directory.Delete(folder, true); }
+        }
+
+        static void FidelityFxStatusFollowsSelectedModeAndFolder()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "sixseven-fidelityfx-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                var store = new Store();
+                store.Set("resolution", "1080");
+                store.Set("framegen", "fsr");
+                store.Set("fidelityfx_dir", folder);
+                var card = new Card { Name = "NVIDIA GeForce RTX 3070", VendorId = 0x10de, Gb = 8 };
+                using (var panel = new OptionsPanel(store, card, false, 624))
+                {
+                    var status = panel.Controls.Find("FidelityFxStatus", false)[0];
+                    Check(status.Visible && status.Text == "FidelityFX files missing", "Missing SDK files must be shown separately.");
+                    File.WriteAllText(Path.Combine(folder, "amd_fidelityfx_loader_dx12.dll"), "");
+                    panel.Fill();
+                    Check(status.Text == "FidelityFX files missing", "One DLL is insufficient.");
+                    File.WriteAllText(Path.Combine(folder, "amd_fidelityfx_framegeneration_dx12.dll"), "");
+                    panel.Fill();
+                    Check(status.Visible && status.Text == "FidelityFX files found", "Both DLLs must make the readiness status visible.");
+                    Check(Settings.Environment_(store, card)["SIXSEVEN_FIDELITYFX_DIR"] == folder,
+                        "The same selected SDK folder must reach the runtime.");
+                    store.Set("framegen", "0");
+                    panel.Fill();
+                    Check(!status.Visible, "The FidelityFX status must be hidden with frame generation off.");
+                }
             }
             finally { Directory.Delete(folder, true); }
         }

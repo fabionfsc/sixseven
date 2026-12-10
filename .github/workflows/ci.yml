@@ -61,6 +61,24 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: powershell
         run: .\scripts\build-launcher.ps1 -Package
+      - name: Dry-run the packaged FidelityFX startup
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:SIXSEVEN_FSR_FRAMEGEN = '1'
+          $env:SIXSEVEN_FIDELITYFX_DIR = Join-Path $env:RUNNER_TEMP 'missing-fidelityfx'
+          $runtime = '.\target\sixseven-windows-x64\sixseven.exe'
+          $dummyTitle = Join-Path $env:RUNNER_TEMP 'missing-title.exe'
+          $seriesS = (& $runtime run $dummyTitle --console series-s 2>&1) -join "`n"
+          if ($seriesS -notmatch 'amd_fidelityfx_framegeneration_dx12\.dll is missing' -or $seriesS -match 'on Series X it needs DLSS') {
+            throw "Series S did not attempt to load FidelityFX: $seriesS"
+          }
+          $seriesX = (& $runtime run $dummyTitle --console series-x 2>&1) -join "`n"
+          if ($seriesX -notmatch 'on Series X it needs DLSS' -or $seriesX -match 'amd_fidelityfx_framegeneration_dx12\.dll is missing') {
+            throw "Series X did not enforce its DLSS prerequisite: $seriesX"
+          }
+          exit 0
       - name: Upload Windows release package
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4

@@ -394,10 +394,18 @@ pub fn run(
 }
 
 fn shader_input(entry: &walkdir::DirEntry) -> bool {
-    entry.file_type().is_file()
-        && !(entry.depth() == 1
-            && ["sixlauncher.exe", "sixseven.exe", "sixseven-diag.exe"].iter()
-                .any(|name| entry.file_name().eq_ignore_ascii_case(name)))
+    if !entry.file_type().is_file() {
+        return false;
+    }
+    let name = entry.file_name();
+    if entry.depth() == 1 && ["sixlauncher.exe", "sixseven.exe", "sixseven-diag.exe"]
+        .iter().any(|runtime| name.eq_ignore_ascii_case(runtime))
+    {
+        return false;
+    }
+    // These SDK DLLs are loaded on the PC and contain no title shaders.
+    !["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"]
+        .iter().any(|sdk| name.eq_ignore_ascii_case(sdk))
 }
 
 /// Hash paths and metadata for the same file inventory the shader scan walks.
@@ -989,7 +997,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn preparation_inventory_ignores_runtime_updates_and_tracks_title_changes() {
+    fn preparation_inventory_ignores_runtime_and_host_sdk_updates_but_tracks_title_changes() {
         let root = std::env::temp_dir().join(format!("sixseven-inventory-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let inventory = || {
@@ -1003,10 +1011,16 @@ mod tests {
         std::fs::write(root.join("SixSeven.exe"), b"new runtime").unwrap();
         std::fs::write(root.join("sixlauncher.exe"), b"new launcher").unwrap();
         let after_runtime = inventory();
+        let sdk = root.join("fidelityfx");
+        std::fs::create_dir(&sdk).unwrap();
+        std::fs::write(sdk.join("AMD_FIDELITYFX_LOADER_DX12.DLL"), b"loader").unwrap();
+        std::fs::write(sdk.join("amd_fidelityfx_framegeneration_dx12.dll"), b"framegen").unwrap();
+        let after_sdk = inventory();
         std::fs::write(&title, b"different title").unwrap();
         let after_title = inventory();
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(before, after_runtime);
+        assert_eq!(before, after_sdk);
         assert_ne!(before, after_title);
     }
 

@@ -41,6 +41,10 @@ Start
    precedence. Use this button to restore automatic settings.
    Automatic mode leaves Frame Generation off. DLSS Frame Generation
    options appear on supported GeForce RTX 40 and 50 series cards.
+   For AMD FSR 3, get the signed DirectX 12 loader and frame generation
+   DLLs from AMD FidelityFX SDK 2.0.0 (Kits\FidelityFX\signedbin).
+   Keep both DLLs together and select their folder with "Locate FidelityFX
+   files...". The runtime verifies the signatures on launch.
    - On the first launch and after some updates, shader translation can
      take several minutes.
    - The launcher warms pipelines that previous runs recorded. A new build
@@ -68,7 +72,9 @@ Resolution       1080p class = Series S profile (lower memory use);
                  1440p or 4K = Series X profile.
 DLSS             Off / DLAA / Quality / Balanced / Performance. NVIDIA only,
                  needs the Streamline folder.
-Frame Generation RTX 40 or later, with DLSS. Experimental.
+Frame Generation NVIDIA DLSS on supported RTX cards, or AMD FSR 3 with
+                 the FidelityFX SDK. Series X also requires DLSS upscaling
+                 for AMD FSR 3. Experimental.
 Display          Fullscreen (borderless) / borderless window / window.
 VRAM limit       The most video memory the layer plans with. Auto = what
                  Windows reports for your card.

@@ -120,6 +120,11 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     sixseven_hle::modules::lifecycle::wait_for_previous();
     let cfg = sixseven_core::Config::load()?;
+    // Streamline and FidelityFX read the selected console before the title starts.
+    sixseven_hle::console::set(match console {
+        Console::SeriesX => sixseven_hle::console::Console::SeriesX,
+        Console::SeriesS => sixseven_hle::console::Console::SeriesS,
+    });
     // DLSS and frame generation (`SIXSEVEN_DLSS`, `SIXSEVEN_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
@@ -243,10 +248,6 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     sixseven_hle::modules::files::mount_at('T', &temp);
     sixseven_hle::runtime::set_title(sixseven_hle::runtime::Title { storage, ..title });
-    sixseven_hle::console::set(match console {
-        Console::SeriesX => sixseven_hle::console::Console::SeriesX,
-        Console::SeriesS => sixseven_hle::console::Console::SeriesS,
-    });
     println!("console        {}", sixseven_hle::console::current().name());
     let dlls = sixseven_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {

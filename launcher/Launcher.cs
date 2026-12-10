@@ -1026,6 +1026,7 @@ namespace SixSeven
         readonly Dictionary<string, string> atStart = new Dictionary<string, string>();
         bool filling;
         readonly Label frameGenerationHelp;
+        readonly Label fidelityFxStatus;
         readonly LinkLabel fidelityFxLink;
         public Label Hint;
         public event Action<Opt> Changed;
@@ -1066,8 +1067,12 @@ namespace SixSeven
                 frameGenerationHelp = Theme.Label("", Theme.Small, Theme.Text);
                 frameGenerationHelp.AutoSize = false;
                 frameGenerationHelp.Location = new Point(labelWidth, y - 3);
-                frameGenerationHelp.Size = new Size(c.Width, 43);
+                frameGenerationHelp.Size = new Size(c.Width, 38);
                 Controls.Add(frameGenerationHelp);
+                fidelityFxStatus = Theme.Label("", Theme.Small, Theme.Text);
+                fidelityFxStatus.Name = "FidelityFxStatus";
+                fidelityFxStatus.Location = new Point(labelWidth, y + 36);
+                Controls.Add(fidelityFxStatus);
                 if (!menu)
                 {
                     fidelityFxLink = new LinkLabel();
@@ -1076,11 +1081,11 @@ namespace SixSeven
                     fidelityFxLink.LinkColor = Theme.Accent;
                     fidelityFxLink.ActiveLinkColor = Theme.Text;
                     fidelityFxLink.AutoSize = true;
-                    fidelityFxLink.Location = new Point(labelWidth, y + 40);
+                    fidelityFxLink.Location = new Point(labelWidth, y + 56);
                     fidelityFxLink.LinkClicked += delegate { PickFidelityFx(); };
                     Controls.Add(fidelityFxLink);
                 }
-                y += menu ? 44 : 61;
+                y += menu ? 57 : 77;
             }
             Hint = new Label();
             Hint.Font = Theme.Small; Hint.ForeColor = Theme.Dim; Hint.BackColor = Theme.Back;
@@ -1149,16 +1154,17 @@ namespace SixSeven
         {
             ComboBox box = boxes["framegen"];
             string mode = box.SelectedIndex < 0 ? "0" : ((Opt)box.Tag).Values[box.SelectedIndex];
+            fidelityFxStatus.Visible = mode == "fsr";
             if (fidelityFxLink != null) fidelityFxLink.Visible = mode == "fsr";
             switch (mode)
             {
                 case "fsr":
-                    string status = Settings.FidelityFxFilesPresent(Settings.FidelityFxDir(store))
-                        ? "FidelityFX files found."
-                        : "FidelityFX files missing.";
+                    bool found = Settings.FidelityFxFilesPresent(Settings.FidelityFxDir(store));
+                    fidelityFxStatus.Text = found ? "FidelityFX files found" : "FidelityFX files missing";
+                    fidelityFxStatus.ForeColor = found ? Theme.Good : Theme.Accent;
+                    frameGenerationHelp.Text = "Adds one generated frame between rendered frames.";
                     if (!Settings.SeriesS(store) && (!Settings.DlssUsable(store, card) || store.Get("dlss", "balanced") == "off"))
-                        status += " Series X also needs DLSS upscaling.";
-                    frameGenerationHelp.Text = "Adds one generated frame between rendered frames.\n" + status;
+                        frameGenerationHelp.Text += Environment.NewLine + "Series X requires DLSS upscaling.";
                     break;
                 case "lossless":
                     frameGenerationHelp.Text = "Start the Lossless Scaling app separately and enable LSFG there.";
