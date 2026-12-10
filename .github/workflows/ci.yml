@@ -57,3 +57,15 @@ jobs:
           SIXSEVEN_D3D12_WARP: '1'
           SIXSEVEN_ALIAS_DIRECT: '1'
         run: cargo test -p sixseven-gpu --lib --features diagnostics --locked alias_copy_preserves_gpu_bytes_after_source_replacement -- --nocapture
+      - name: Build Windows release package
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: powershell
+        run: .\scripts\build-launcher.ps1 -Package
+      - name: Upload Windows release package
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sixseven-windows-x64
+          path: target/sixseven-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 7
