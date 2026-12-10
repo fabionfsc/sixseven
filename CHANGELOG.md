@@ -2,6 +2,11 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.34
+
+- Apply the Series S profile before AMD FSR 3 Frame Generation starts, show FidelityFX file status separately, and keep the two Windows SDK DLLs out of the title shader inventory (`c44b24`).
+- Try fitting streamed textures into existing local heaps when Windows commit is low, using only existing staging backing (`0224ce`).
+
 ## v0.1.0-preview.33
 
 - Give command-list translation priority to the recording that blocks submission, reuse state preludes sooner, and send only changed root constants (`8c01c1`).
