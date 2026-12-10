@@ -6,6 +6,8 @@ SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-release
 
 - Apply the Series S profile before AMD FSR 3 Frame Generation starts, show FidelityFX file status separately, and keep the two Windows SDK DLLs out of the title shader inventory (`c44b24`).
 - Try fitting streamed textures into existing local heaps when Windows commit is low, using only existing staging backing (`0224ce`).
+- Refresh streamed textures whose descriptors are recreated with the same normalized view (`296810`).
+- Link to the signed AMD FidelityFX SDK from the Frame Generation controls (`54360e`).
 
 ## v0.1.0-preview.33
 
