@@ -54,10 +54,20 @@ fn package_bytes() -> u64 {
         };
         entries
             .flatten()
-            .map(|e| match e.metadata() {
-                Ok(m) if m.is_dir() => size(&e.path()),
-                Ok(m) => m.len(),
-                Err(_) => 0,
+            .map(|entry| {
+                let Ok(metadata) = entry.metadata() else { return 0 };
+                if metadata.file_type().is_symlink() {
+                    return 0;
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt as _;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        return 0;
+                    }
+                }
+                if metadata.is_dir() { size(&entry.path()) } else { metadata.len() }
             })
             .sum()
     }

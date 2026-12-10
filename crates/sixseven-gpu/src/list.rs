@@ -419,12 +419,20 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    let ran_all_in_order = ran.iter().copied().eq(0..lists.len());
+    let selected = (!ran.iter().copied().eq(0..lists.len())).then(|| {
+        let mut selected = vec![false; lists.len()];
+        for &i in ran {
+            if let Some(ran) = selected.get_mut(i) {
+                *ran = true;
+            }
+        }
+        selected
+    });
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran_all_in_order && !ran.contains(&i) {
+        if selected.as_ref().is_some_and(|selected| !selected[i]) {
             continue;
         }
         if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_budget().0 {

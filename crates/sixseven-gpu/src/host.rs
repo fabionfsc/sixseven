@@ -974,6 +974,7 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// newer sent; the next send ends that idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 static CARD_CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
+static CARD_IDLE_TOTAL_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
@@ -1232,6 +1233,12 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
         dropped_commands: crate::draw::dropped_total(),
         dropped_indirect: crate::list::indirect_dropped_total(),
         omitted_pipeline_requests: crate::pipeline::left_out_total(),
+        pipeline_activity: [
+            CARD_IDLE_TOTAL_US[0].load(Ordering::Relaxed),
+            CARD_IDLE_TOTAL_US[1].load(Ordering::Relaxed),
+            PRELUDE_POOL_HITS.load(Ordering::Relaxed),
+            crate::draw::TEXTURE_COMMIT_DEFERRALS.load(Ordering::Relaxed),
+        ],
     }
 }
 
@@ -1988,6 +1995,18 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+#[derive(Default)]
+struct PreludeScratch {
+    to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    restore: Vec<D3D12_RESOURCE_BARRIER>,
+    aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+    copying: ByCopy<u32>,
+}
+
+thread_local! {
+    static PRELUDE_SCRATCH: std::cell::RefCell<PreludeScratch> = std::cell::RefCell::default();
+}
+
 /// Preludes no list holds. Each host list kept its own from its first
 /// submission that needed one until the list went: 1,140 alive in a
 /// 25-minute run (leak3), beside 1,526 lists, each pair of an allocator and
@@ -1996,6 +2015,7 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// one then and gives it back at its reset; the lists in the air hold
 /// theirs. `SIXSEVEN_PRELUDE_POOL=0`: each list keeps its own, as before.
 static PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+static PRELUDE_POOL_HITS: AtomicU64 = AtomicU64::new(0);
 
 impl Drop for HostList {
     fn drop(&mut self) {
@@ -5644,15 +5664,22 @@ impl Host {
 
     fn try_make_prelude(&self) -> windows::core::Result<Prelude> {
         // SAFETY: plain object creation.
+        let device4 = self.device.cast::<ID3D12Device4>().ok();
         let made: windows::core::Result<Prelude> = allocate_with_reclaim(
             "prelude command list",
             None,
             || unsafe {
                 let allocator: ID3D12CommandAllocator =
                     self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                if let Some(device) = &device4 {
+                    match device.CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_FLAG_NONE) {
+                        Ok(list) => return Ok((allocator, list)),
+                        Err(e) if matches!(e.code(), windows::Win32::Foundation::E_NOTIMPL | DXGI_ERROR_UNSUPPORTED) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 let list: ID3D12GraphicsCommandList =
-                    self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
             },
@@ -5785,8 +5812,12 @@ impl Host {
         }
         state.0 = target;
         if let Some((since, worked_then)) = state.1.take() {
-            CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
-            CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+            let idle = since.elapsed().as_micros() as u64;
+            let preparing = worked().saturating_sub(worked_then).min(idle);
+            CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
+            CARD_CLOCK_US[1].fetch_add(preparing, Ordering::Relaxed);
+            CARD_IDLE_TOTAL_US[0].fetch_add(idle, Ordering::Relaxed);
+            CARD_IDLE_TOTAL_US[1].fetch_add(preparing, Ordering::Relaxed);
         }
         drop(state);
         clock.sent.notify_one();
@@ -6792,7 +6823,9 @@ impl Host {
                     {
                         let _part = crate::timeline::span("landing: read-backs into title memory");
                         for &i in &flight.order {
-                            read_backs(flight.lists[i].host());
+                            let list = flight.lists[i].host();
+                            read_backs(list);
+                            list.give_prelude();
                         }
                     }
                     if let Some(card) = flight.card {
@@ -7379,7 +7412,9 @@ impl Host {
                     Late::Run(mut flight) => {
                         last = flight.number;
                         for &i in &flight.order {
-                            read_backs(flight.lists[i].host());
+                            let list = flight.lists[i].host();
+                            read_backs(list);
+                            list.give_prelude();
                         }
                         if let Some(card) = flight.card {
                             self.card_done(card);
@@ -8940,6 +8975,26 @@ impl HostList {
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
     fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+        // Leave the cell unborrowed through driver calls and allocation recovery.
+        let mut scratch = PRELUDE_SCRATCH.with_borrow_mut(std::mem::take);
+        let list = self.record_prelude(uploads, &mut scratch);
+        scratch.to_copy.clear();
+        scratch.restore.clear();
+        scratch.aliasing.clear();
+        scratch.copying.clear();
+        if scratch.to_copy.capacity().max(scratch.restore.capacity()).max(scratch.aliasing.capacity()) <= 4096
+            && scratch.copying.capacity() <= 4096
+        {
+            PRELUDE_SCRATCH.replace(scratch);
+        }
+        list
+    }
+
+    fn record_prelude(
+        &self,
+        uploads: &[(crate::texture::PreludeUpload, bool)],
+        scratch: &mut PreludeScratch,
+    ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -8968,9 +9023,7 @@ impl HostList {
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).
-        let mut to_copy = Vec::new();
-        let mut barriers = Vec::new();
-        let mut copying = std::collections::HashMap::new();
+        let PreludeScratch { to_copy, restore: barriers, aliasing, copying } = scratch;
         for (depth, twin, colour) in &syncs {
             let (from, to) = if *colour {
                 (depth, &twin.colour)
@@ -9000,7 +9053,6 @@ impl HostList {
         // The uploads decided at submission: each host copy to the copy
         // destination state, and from there to the state the list starts
         // with (back to its real state if the list does not use it).
-        let mut aliasing = Vec::new();
         for (upload, first_upload) in uploads {
             let copy = &upload.copy;
             let key = std::sync::Arc::as_ptr(copy) as usize;
@@ -9045,7 +9097,10 @@ impl HostList {
         if held.is_none() {
             let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
             *held = Some(match kept {
-                Some(prelude) => prelude,
+                Some(prelude) => {
+                    PRELUDE_POOL_HITS.fetch_add(1, Ordering::Relaxed);
+                    prelude
+                }
                 None => host()
                     .unwrap_or_else(|| fail(format_args!("no host for a state prelude")))
                     .try_make_prelude()
@@ -9059,10 +9114,10 @@ impl HostList {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
+                    list.ResourceBarrier(aliasing);
                 }
                 if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
+                    list.ResourceBarrier(to_copy);
                 }
                 for (depth, twin, colour) in &syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
@@ -9071,7 +9126,7 @@ impl HostList {
                     upload.record(list);
                 }
                 if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
+                    list.ResourceBarrier(barriers);
                 }
                 list.Close()
             })
@@ -12216,6 +12271,16 @@ impl Host {
         };
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: IsWindow accepts stale window handles.
+        if let Some(old) = presenter.as_ref()
+            && !unsafe { IsWindow(Some(old.hwnd)) }.as_bool()
+        {
+            tracing::warn!(frame, "the swap-chain window was destroyed; recreating it");
+            settle_now(WHY_SYNC);
+            crate::streamline::resizing();
+            crate::streamline::fsr::resizing();
+            *presenter = None;
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),

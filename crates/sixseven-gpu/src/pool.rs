@@ -234,16 +234,17 @@ impl Ranges {
     /// while new textures went to the PC's memory (2026-11-28, RTX 4070 SUPER).
     /// The free range's start and length, and the place.
     fn place(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
-        if len > self.1 {
+        if align == 0 || len > self.1 {
             return None;
         }
         let mut best: Option<(u64, u64, u64, u64)> = None;
         for (&start, &size) in self.0.iter() {
-            let at = start.next_multiple_of(align);
-            if at + len > start + size {
+            let Some(at) = start.checked_next_multiple_of(align) else {
                 continue;
-            }
-            let leftover = start + size - at - len;
+            };
+            let Some(leftover) = size.checked_sub(at - start).and_then(|bytes| bytes.checked_sub(len)) else {
+                continue;
+            };
             if leftover == 0 {
                 return Some((start, size, at));
             }
@@ -675,9 +676,9 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     };
     let (piece, memory, again) = {
         let mut pool = lock(&STAGING);
-        // Search existing blocks during a cooldown without recording an
-        // allocation failure or starting a second backoff for this pool.
-        let make = (!crate::residency::upload_refused()).then_some(make);
+        // A reuse-only pass can use free pieces without recording a fake
+        // allocation failure or starting the pool's growth backoff.
+        let make = crate::texture::staging_growth_allowed().then_some(make);
         pool.take_ripe(bytes, 512, now(), ripe, make)?
     };
     let owned = StagingPiece(piece);

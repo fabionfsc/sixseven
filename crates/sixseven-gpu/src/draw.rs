@@ -605,6 +605,8 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    // Last root constants sent to each graphics or compute parameter.
+    host_constants: [Vec<Vec<u32>>; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) → first
@@ -804,7 +806,7 @@ pub(crate) struct BufferSweep {
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
-    last_spans: usize,
+    spans: crate::host::ByCopy<crate::host::aside::Refresh>,
 }
 
 impl<T> HeapRanges<T> {
@@ -960,6 +962,7 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), 
 /// Uploads of textures already on the card made while it had no room for
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TEXTURE_COMMIT_DEFERRALS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a pass over the textures picked by index on a full card holds
 /// back the slots that need a new host copy (`SIXSEVEN_FULL_CARD_PASS=0`:
@@ -1121,6 +1124,7 @@ impl Tells<'_> {
                     host.texture_slot_recheck(index, write, due, at, print, looks, uploaded);
                 }
                 Told::Later(frame, most) => host.texture_slot_later(index, write, frame, most),
+                Told::Commit(due) => host.texture_slot_commit(index, write, due),
                 Told::Held(due) => host.texture_slot_held(index, write, due),
             });
             return;
@@ -1283,7 +1287,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched, last_spans } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, spans } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
@@ -1336,10 +1340,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     };
     // Some slots at a time, on several threads.
     const AT_A_TIME: usize = 256;
-    let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
-    let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
-    crate::land::each_view(false, parts.len(), &|n| {
-        let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
+    let found: Vec<std::sync::OnceLock<Vec<_>>> =
+        (0..slots.len().div_ceil(AT_A_TIME)).map(|_| Default::default()).collect();
+    crate::land::each_view(false, found.len(), &|n| {
+        let from = n * AT_A_TIME;
+        let part = &slots[from..(from + AT_A_TIME).min(slots.len())];
+        let looked: Vec<_> = part.iter().map(|&index| (index, look(index))).collect();
         let _ = found[n].set(looked);
     });
     if alive
@@ -1364,8 +1370,6 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
-        std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
     let mut views = 0u32;
     for (shadow, from, to) in ranges.ranges() {
         views += 1;
@@ -1375,7 +1379,6 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         span.2 = span.2.max(*to);
     }
     let copies = spans.len();
-    *last_spans = copies;
     let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
@@ -1391,7 +1394,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut found = Vec::with_capacity(spans.len());
     if every > 1 {
         let mut next_unwatched = std::collections::HashMap::with_capacity(unwatched.len());
-        for (_, (shadow, from, to)) in spans {
+        for (_, (shadow, from, to)) in spans.drain() {
             if shadow.unwatched() {
                 let id = shadow.id();
                 if let Some(&(last, low, high)) = unwatched.get(&id)
@@ -1410,7 +1413,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if !unwatched.is_empty() {
             unwatched.clear();
         }
-        for (_, (shadow, from, to)) in spans {
+        for (_, (shadow, from, to)) in spans.drain() {
             let end = to.min(from + shadow.left(from));
             found.push((shadow, from, end));
         }
@@ -2118,7 +2121,11 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
+            let binding = usize::from(compute);
+            self.host_roots[binding] = root;
+            for values in &mut self.host_constants[binding] {
+                values.clear();
+            }
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2196,13 +2203,33 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                let constants = &mut self.host_constants[usize::from(compute)];
+                let slot = param as usize;
+                if constants.len() <= slot {
+                    constants.resize_with(slot + 1, Vec::new);
+                }
+                let previous = &mut constants[slot];
+                let changed = if previous.len() != values.len() {
+                    Some(0..values.len())
+                } else {
+                    let mut pairs = previous.iter().zip(values.iter());
+                    pairs.clone().position(|(old, new)| old != new).map(|first| {
+                        let last = pairs.rposition(|(old, new)| old != new).unwrap_or(first);
+                        first..last + 1
+                    })
+                };
+                if let Some(range) = changed {
+                    let words = &values[range.clone()];
+                    // SAFETY: the list is open and the changed span belongs to this parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, words.len() as u32, words.as_ptr().cast(), range.start as u32);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, words.len() as u32, words.as_ptr().cast(), range.start as u32);
+                        }
                     }
+                    previous.clear();
+                    previous.extend_from_slice(values);
                 }
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -3409,10 +3436,9 @@ impl State {
                 break;
             }
             let mark = if queue_batch() { host.texture_slot_write(index) } else { None };
-            if !baking && sync.is_none() && mark == Some(0) {
-                // Already left the queue (finished by a concurrent pass, read
-                // through a table, made stale, or overwritten with a non-texture):
-                // nothing to tell back (`TextureQueue::same` would drop it).
+            if !baking && sync.is_none() && mark.is_some_and(|current| current != write) {
+                // Completed, removed, or superseded after taking the queue
+                // snapshot. The newer write has its own place in the queue.
                 continue;
             }
             outcome(slot_outcome::TAKEN);
@@ -3478,6 +3504,8 @@ impl State {
                         slot = index,
                         address = format_args!("{at:#x}"),
                         bytes = len,
+                        frame,
+                        write,
                         frames_after_upload = frame.saturating_sub(uploaded),
                         looks,
                         changed = n + 1,
@@ -3549,9 +3577,25 @@ impl State {
             let mut in_pc = false;
             let mut reuse_only = false;
             let speculative = !required && !baking && sync.is_none();
+            let commit_allows_growth = rest(6, || crate::residency::admit_texture_pass(required));
+            let has_its_texture = (!room || !commit_allows_growth)
+                && reupload_when_full()
+                && rest(1, || handle.is_some_and(|handle| host.texture_slot_made_from(index, handle)));
+            if !commit_allows_growth {
+                if !speculative || crate::residency::upload_refused() {
+                    served = false;
+                    break;
+                }
+                if !has_its_texture {
+                    // Scan past new textures while commit is low so a view
+                    // with backing can still refresh from existing staging.
+                    TEXTURE_COMMIT_DEFERRALS.fetch_add(1, Ordering::Relaxed);
+                    outcome(slot_outcome::HELD);
+                    tells.tell(index, write, Told::Commit(frame.saturating_add(most / 8)));
+                    continue;
+                }
+            }
             if !room {
-                let has_its_texture = reupload_when_full()
-                    && rest(1, || handle.is_some_and(|handle| host.texture_slot_made_from(index, handle)));
                 in_pc = !has_its_texture && pc_room;
                 reuse_only = !has_its_texture && !in_pc && speculative && memory.is_some()
                     && reuse_attempts < 64
@@ -3588,13 +3632,7 @@ impl State {
             let _in_pc = in_pc.then(crate::resource::InPc::new);
             let _reuse_only = reuse_only.then(crate::resource::ReuseOnly::new);
             let _speculative = speculative.then(crate::resource::SpeculativeTexture::new);
-            // Gate new host texture creation / staging on commit reserve after
-            // `mapped == 0` reclamation (`texture_slot_gone`) has run, and
-            // before mirroring a slot to an unuploaded texture.
-            if !rest(6, || crate::residency::admit_texture_pass(required)) {
-                served = false;
-                break;
-            }
+            let _reuse_staging = (!commit_allows_growth).then(crate::texture::ReuseStaging::new);
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
@@ -5214,16 +5252,22 @@ impl State {
             }
             let v = self.vertex[slot as usize];
             let stride = u64::from(v.stride);
-            let from = v.address + u64::from(first) * stride;
+            let end = (u64::from(first) + u64::from(count)).checked_mul(stride);
+            let Some(from) = v.address.checked_add(u64::from(first) * stride) else {
+                return false;
+            };
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || end.is_none_or(|bytes| bytes > u64::from(v.size))
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangle vertices outside their buffer");
                 return false;
             }
-            let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
+            let Ok(expanded_bytes) = u32::try_from(rects * 6 * stride) else {
+                return false;
+            };
+            let Some((gpu, to)) = list.scratch(u64::from(expanded_bytes)) else {
                 return false;
             };
             let (from, to, stride) = (from as usize, to as usize, stride as usize);
@@ -5248,7 +5292,7 @@ impl State {
             });
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
-                SizeInBytes: (rects * 6 * stride as u64) as u32,
+                SizeInBytes: expanded_bytes,
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.

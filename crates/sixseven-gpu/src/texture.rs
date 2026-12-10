@@ -1057,6 +1057,26 @@ thread_local! {
     /// The thread records the upload of a texture picked by index, of which
     /// that many bytes were found mapped just now (`u64::MAX`: not asked).
     pub(crate) static PICKING: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static KEEP_STAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Serve an existing slot without growing the upload pool or creating a buffer.
+pub(crate) struct ReuseStaging(bool);
+
+impl ReuseStaging {
+    pub(crate) fn new() -> Self {
+        Self(KEEP_STAGING.replace(true))
+    }
+}
+
+impl Drop for ReuseStaging {
+    fn drop(&mut self) {
+        KEEP_STAGING.set(self.0);
+    }
+}
+
+pub(crate) fn staging_growth_allowed() -> bool {
+    !KEEP_STAGING.get() && !crate::residency::upload_refused()
 }
 
 pub(crate) fn speculative_staging() -> bool {
@@ -1069,6 +1089,9 @@ pub(crate) fn allocate_staging(
     host: &crate::host::Host,
     bytes: u64,
 ) -> Option<(ID3D12Resource, *mut u8)> {
+    if !staging_growth_allowed() {
+        return None;
+    }
     if speculative_staging() {
         crate::residency::with_host_growth_budget(bytes, || {
             let fits = crate::residency::staging_fits_segment_budget(host.host_buffer_video_memory(), bytes);
@@ -1077,10 +1100,8 @@ pub(crate) fn allocate_staging(
             }
             host.upload_buffer(bytes)
         })
-    } else if !crate::residency::upload_refused() {
-        host.upload_buffer(bytes)
     } else {
-        None
+        host.upload_buffer(bytes)
     }
 }
 

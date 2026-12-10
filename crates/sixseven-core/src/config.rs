@@ -136,10 +136,10 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 
 /// A subdirectory of `%LOCALAPPDATA%` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+    let absolute = |name| std::env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute());
+    let base = absolute("LOCALAPPDATA")
+        .or_else(|| absolute("XDG_CACHE_HOME"))
+        .or_else(|| absolute("HOME").map(|home| home.join(".cache")))
         .context("cannot determine a user directory; set SIXSEVEN_CACHE_DIR and SIXSEVEN_DATA_DIR")?;
     Ok(base.join("SixSeven").join(name))
 }

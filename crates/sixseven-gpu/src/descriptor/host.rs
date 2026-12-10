@@ -1003,6 +1003,29 @@ impl Spans {
 /// pass last took the ranges ([`page_written`]). Kept apart from
 /// [`REMAPPED`] so that what such writes do is counted by itself.
 static PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static STREAM_ALIAS_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// DirectStorage wrote these byte ranges through a different mapping of the
+/// same pages. Keep them separate from broad physical-page write notices.
+pub(crate) fn stream_aliases_written(ranges: impl Iterator<Item = (u64, u64)>) {
+    const MOST: usize = 1 << 14;
+    let low = SPANNED[0].load(Ordering::Relaxed);
+    let high = SPANNED[1].load(Ordering::Relaxed);
+    let mut ranges = ranges.filter(|&(start, end)| start < end && end > low && start < high).peekable();
+    if ranges.peek().is_none() {
+        return;
+    }
+    let mut kept = STREAM_ALIAS_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    for range in ranges {
+        if kept.len() >= MOST {
+            join(&mut kept);
+            if kept.len() >= MOST {
+                kept.drain(..MOST / 2);
+            }
+        }
+        kept.push(range);
+    }
+}
 /// Physical-page writes retained specifically for one-shot decoration/ped
 /// texture bakes when `SIXSEVEN_PAGE_WRITES` bit 2 is off (the default): normal
 /// frames stay free of queue flooding while every bake still sees freshly
@@ -1585,6 +1608,8 @@ pub(crate) enum Told {
     Recheck(u64, (u64, u64), u64, u8, u64),
     /// Nothing to upload now ([`HostHeap::texture_slot_later`]): frame, most.
     Later(u64, u64),
+    /// Low Windows commit. Retry at this frame without changing the slot's priority.
+    Commit(u64),
     /// No room on the card ([`HostHeap::texture_slot_held`]): until frame.
     Held(u64),
 }
@@ -1704,6 +1729,12 @@ impl TextureQueue {
         if let Some(e) = self.same(index, write) {
             e.due = frame + (1u64 << e.looks.min(16)).min(most.max(1));
             e.looks = e.looks.saturating_add(1);
+        }
+    }
+
+    fn pause_for_commit(&mut self, index: u32, write: u64, due: u64) {
+        if let Some(entry) = self.same(index, write) {
+            entry.due = entry.due.max(due);
         }
     }
 
@@ -2774,7 +2805,7 @@ impl HostHeap {
             }
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if times.is_power_of_two() {
+            if times == 1 || times.is_multiple_of(1024) {
                 tracing::warn!(n, times, dynamic = end, "no free dynamic descriptor slots: a table is not made");
             }
             #[cfg(feature = "diagnostics")]
@@ -2878,6 +2909,7 @@ impl HostHeap {
                     textures.recheck(index, write, due, at, print, looks, uploaded);
                 }
                 Told::Later(at, most) => textures.later(index, write, at, most),
+                Told::Commit(due) => textures.pause_for_commit(index, write, due),
                 Told::Held(due) => textures.hold(index, write, due),
             }
         }
@@ -2892,7 +2924,7 @@ impl HostHeap {
             self.queue(super::queue_site::OTHER).writes
         };
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN) || noted(&STREAM_ALIAS_WRITTEN))
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2952,6 +2984,10 @@ impl HostHeap {
         textures.later(index, write, frame, most);
     }
 
+    pub(crate) fn texture_slot_commit(&self, index: u32, write: u64, due: u64) {
+        self.queue(super::queue_site::TELL).pause_for_commit(index, write, due);
+    }
+
     /// See [`TextureQueue::hold`].
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
         self.queue(super::queue_site::TELL).hold(index, write, due);
@@ -2984,9 +3020,15 @@ impl HostHeap {
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
+        let mut aliases = std::mem::take(&mut *STREAM_ALIAS_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut alias_slots = 0;
+        if !aliases.is_empty() {
+            join(&mut aliases);
+            alias_slots = self.slots_written_under(&aliases, frame, true, 1)[2];
+        }
         let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
-            return 0;
+            return alias_slots;
         }
         join(&mut ranges);
         let mut slots: Vec<u32> = {
@@ -2997,14 +3039,14 @@ impl HostHeap {
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
         if slots.is_empty() {
-            return 0;
+            return alias_slots;
         }
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         for &slot in &slots {
             textures.changed(slot, frame, frame + 1);
         }
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
-        slots.len()
+        slots.len() + alias_slots
     }
 
     /// Requeues this heap's bindless slots for a shared batch of texture addresses.
@@ -3042,7 +3084,7 @@ impl HostHeap {
             return 0;
         }
         let due = crate::watch::page_writes() & 2 != 0;
-        let made_due = self.slots_written_under(&ranges, frame, due)[2];
+        let made_due = self.slots_written_under(&ranges, frame, due, PAGE_WRITE_AFTER)[2];
         if !due {
             let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
             kept.extend(ranges);
@@ -3091,7 +3133,7 @@ impl HostHeap {
     /// [`HostHeap::texture_slots_page_written`] for `ranges` (start, end):
     /// the slots that held bytes of them, those of them uploaded before,
     /// and those made due (the latter, if `due`).
-    fn slots_written_under(&self, ranges: &[(u64, u64)], frame: u64, due: bool) -> [usize; 3] {
+    fn slots_written_under(&self, ranges: &[(u64, u64)], frame: u64, due: bool, delay: u64) -> [usize; 3] {
         use std::sync::atomic::Ordering::Relaxed;
         let mut slots: Vec<u32> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
@@ -3114,7 +3156,7 @@ impl HostHeap {
             return [held, slots.len(), 0];
         }
         for &slot in &slots {
-            textures.changed(slot, frame, frame + PAGE_WRITE_AFTER);
+            textures.changed(slot, frame, frame.saturating_add(delay));
         }
         [held, slots.len(), slots.len()]
     }
@@ -7179,18 +7221,18 @@ mod tests {
         assert!(heap.note_buffer(1, Some(&view), false).is_empty());
         let written = [(at, at + 0x1000)];
         // Waiting for its first upload: held, not uploaded, nothing done.
-        assert_eq!(heap.slots_written_under(&written, 50, true), [1, 0, 0]);
+        assert_eq!(heap.slots_written_under(&written, 50, true, super::PAGE_WRITE_AFTER), [1, 0, 0]);
         let (queued, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
         assert_eq!(queued, 1);
         heap.texture_slot_done(1, write, None);
         assert_eq!(slots(u64::MAX), []);
         // Uploaded and out of the queue. Memory elsewhere: nothing.
-        assert_eq!(heap.slots_written_under(&[(at + 0x10_0000, at + 0x10_1000)], 60, true), [0, 0, 0]);
+        assert_eq!(heap.slots_written_under(&[(at + 0x10_0000, at + 0x10_1000)], 60, true, super::PAGE_WRITE_AFTER), [0, 0, 0]);
         // Under it, counted only: it stays out of the queue.
-        assert_eq!(heap.slots_written_under(&written, 60, false), [1, 1, 0]);
+        assert_eq!(heap.slots_written_under(&written, 60, false, super::PAGE_WRITE_AFTER), [1, 1, 0]);
         assert_eq!(slots(u64::MAX), []);
         // Under it, asked for: due two frames on, not before.
-        assert_eq!(heap.slots_written_under(&written, 60, true), [1, 1, 1]);
+        assert_eq!(heap.slots_written_under(&written, 60, true, super::PAGE_WRITE_AFTER), [1, 1, 1]);
         assert_eq!(slots(61), []);
         assert_eq!(slots(62), [1]);
     }

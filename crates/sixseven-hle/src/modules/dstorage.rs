@@ -595,6 +595,7 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    file: Option<ReadFile>,
 }
 
 // SAFETY: as for `Lane`.
@@ -798,7 +799,7 @@ pub(crate) mod stream_log {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -813,6 +814,7 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        drop(job.file.take());
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -868,14 +870,13 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let staging = staging_bytes(&lane.reads.front()?.1.request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (seq, Read { request, note, file }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -889,6 +890,7 @@ impl Lanes {
             request,
             note,
             staging,
+            file,
         })
     }
 
@@ -1062,11 +1064,20 @@ enum Command {
     Status(Status),
 }
 
+/// The source remains open until a queued read completes or is discarded.
+struct ReadFile(*mut Instance<File>);
+
+impl Drop for ReadFile {
+    fn drop(&mut self) {
+        release(self.0);
+    }
+}
+
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    file: Option<ReadFile>,
 }
 
 /// The streaming trace (`SIXSEVEN_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1292,8 +1303,19 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    let supported = ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE;
+    let file = if request.options & !supported == 0
+        && request.options & MEMORY_SOURCE == 0
+        && !request.source.is_null()
+    {
+        let source = request.source.cast_mut().cast::<Instance<File>>();
+        add_ref_instance(source);
+        Some(ReadFile(source))
+    } else {
+        None
+    };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    queue(this, Command::Read(Read { request, note, file }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1568,7 +1590,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    // SAFETY: a file object we created; the title keeps it open.
+    // SAFETY: a file object we created. A worker's job retains it until the read ends.
     let files = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .files;
@@ -1627,8 +1649,11 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
+        let filled = fill(out);
         drop(writing);
+        if let Ok(written) = &filled {
+            sixseven_gpu::stream_address_written(request.destination as usize, (*written).min(len));
+        }
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
         if super::xmem::stream_notice() {
@@ -1636,7 +1661,7 @@ fn into_destination(
         } else {
             sixseven_gpu::title_memory_written(request.destination as usize, len, false);
         }
-        return filled;
+        return filled.map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
@@ -2249,7 +2274,7 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read { request: r, note, file: None }));
     }
 
     #[test]

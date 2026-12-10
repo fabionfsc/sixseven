@@ -3031,6 +3031,23 @@ pub(crate) fn page_writes() -> u8 {
 /// plain addresses that finished.
 pub(crate) static WRITTEN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Report writes to other guest addresses that share the written bytes.
+pub fn stream_address_written(at: usize, len: usize) {
+    if len == 0 || page_writes() == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let aliases = crate::inplace::shown_elsewhere(at / BLOCK * BLOCK, end);
+    let ranges = aliases.into_iter().flat_map(|(page, aliases)| {
+        let lo = at.saturating_sub(page);
+        let hi = end.saturating_sub(page).min(BLOCK);
+        aliases.into_iter().filter_map(move |base| {
+            Some((base.checked_add(lo)? as u64, base.checked_add(hi)? as u64))
+        })
+    });
+    crate::descriptor::host::stream_aliases_written(ranges);
+}
+
 /// The bytes of a write the guards do not see are there: title memory
 /// `[at, at + len)`. `pages`: DirectStorage wrote them into physical pages
 /// through a view of the runtime's own, and this is an address where the

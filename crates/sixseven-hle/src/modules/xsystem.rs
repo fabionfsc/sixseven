@@ -103,6 +103,9 @@ fn text(s: &str) -> [u8; 64] {
 /// A struct this large comes back through the caller's buffer, whose
 /// address is also the return value.
 extern "system" fn analytics_info(_: This, out: *mut AnalyticsInfo) -> *mut AnalyticsInfo {
+    if out.is_null() {
+        return std::ptr::null_mut();
+    }
     let info = AnalyticsInfo {
         os: OS,
         hosting_os: OS,
@@ -382,6 +385,11 @@ mod tests {
             assert!(used <= size && buffer[used - 1] == 0, "slot {slot:#x}");
         }
         assert_eq!(&buffer[..7], b"VkljdG9");
+    }
+
+    #[test]
+    fn analytics_info_rejects_a_null_output_pointer() {
+        assert!(analytics_info(std::ptr::null(), std::ptr::null_mut()).is_null());
     }
 
     #[test]

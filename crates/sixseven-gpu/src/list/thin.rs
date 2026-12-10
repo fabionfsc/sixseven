@@ -317,6 +317,20 @@ impl Recording {
 
     /// Waits until it is translated.
     pub(crate) fn wait(&self) {
+        if self.done() {
+            return;
+        }
+        // The submitter is blocked on this recording. Move it past work
+        // that has not been submitted yet, without touching active workers.
+        {
+            let mut ready = held(&READY);
+            if let Some(index) = ready.iter().position(|recording| std::ptr::eq(recording.as_ref(), self))
+                && index != 0
+                && let Some(recording) = ready.remove(index)
+            {
+                ready.push_front(recording);
+            }
+        }
         let mut inner = held(&self.inner);
         while !self.done() {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
@@ -328,22 +342,39 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Translates what there is.
+    /// Publish one chunk and take the next under the same lock.
     fn run(&self) {
+        let mut previous = None;
         loop {
-            let (chunk, back) = {
+            let (next, wake) = {
                 let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
-                    inner.scheduled = false;
-                    return;
+                let wake = if let Some(chunk) = previous.take() {
+                    inner.kept.push(chunk);
+                    inner.translated += 1;
+                    inner.waiters > 0
+                } else {
+                    false
                 };
-                if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
+                let next = inner.chunks.pop_front().map(|chunk| {
+                    if inner.back == 0 {
+                        inner.back = back_list(self.kind) as usize;
+                    }
+                    (chunk, inner.back as This)
+                });
+                if next.is_none() {
+                    inner.scheduled = false;
                 }
-                (chunk, inner.back as This)
+                (next, wake)
             };
-            let closed = self.translate_on(back, &chunk);
-            self.translated(chunk, closed, true);
+            if wake {
+                self.moved.notify_all();
+            }
+            let Some((chunk, back)) = next else { return };
+            if self.translate_on(back, &chunk) {
+                self.translated(chunk, true, true);
+            } else {
+                previous = Some(chunk);
+            }
         }
     }
 

@@ -177,6 +177,7 @@ pub(super) struct ReclaimSample {
     pub(super) dropped_commands: u64,
     pub(super) dropped_indirect: u64,
     pub(super) omitted_pipeline_requests: u64,
+    pub(super) pipeline_activity: [u64; 4],
 }
 
 pub(super) fn timing_start() -> Option<Instant> {
@@ -222,7 +223,7 @@ impl FrameLog {
         for column in WAIT_COLUMNS {
             write!(file, ",{column}")?;
         }
-        writeln!(file)?;
+        writeln!(file, ",gpu_queue_idle_us,gpu_queue_idle_during_submit_us,prelude_pool_hits,texture_commit_deferrals")?;
         let memory = MemoryLog::create(path, now)
             .inspect_err(
                 |error| tracing::warn!(%error, "cannot create memory CSV next to frame CSV"),
@@ -324,6 +325,9 @@ impl FrameLog {
         for waited in fence_waits {
             write!(self.file, ",{waited}")?;
         }
+        for (total, previous) in reclaim.pipeline_activity.iter().zip(self.reclaim.pipeline_activity) {
+            write!(self.file, ",{}", total.saturating_sub(previous))?;
+        }
         writeln!(self.file)?;
         let sample_due = self
             .memory
@@ -396,6 +400,7 @@ mod tests {
                 texture_sweep_activity: [2, 1, 0],
                 texture_sweep_bytes: [80, 60, 0, 0],
                 staging_lock: [0; 9],
+                pipeline_activity: [0; 4],
             },
             ["Core i7-9700K", "RTX 3070 Ti, Example", "8192", "31.92", "26100"],
         )
@@ -426,6 +431,7 @@ mod tests {
                 texture_sweep_activity: [2, 1, 0],
                 texture_sweep_bytes: [80, 60, 0, 0],
                 staging_lock: [0; 9],
+                pipeline_activity: [0; 4],
             },
             MemorySample::default,
         )
@@ -456,6 +462,7 @@ mod tests {
                 texture_sweep_activity: [19, 5, 3],
                 texture_sweep_bytes: [1104, 760, 512, 0],
                 staging_lock: [8, 5, 2, 1, 600, 400, 700, 200, 100],
+                pipeline_activity: [0; 4],
             },
             || panic!("sampled before the interval"),
         )
@@ -491,6 +498,7 @@ mod tests {
                 texture_sweep_activity: [19, 5, 4],
                 texture_sweep_bytes: [1104, 760, 768, 63],
                 staging_lock: [9, 7, 2, 2, 1400, 480, 700, 2800, 500],
+                pipeline_activity: [0; 4],
             },
             || panic!("sampled before the interval"),
         )
@@ -506,10 +514,10 @@ mod tests {
         assert_eq!(
             csv,
             concat!(
-                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes,present_outcome,present_hresult,present_retried,texture_staging_hits,texture_staging_misses,texture_staging_pooled,texture_staging_dedicated,texture_staging_wait_ns,texture_staging_hit_hold_ns,texture_staging_pooled_hold_ns,texture_staging_dedicated_hold_ns,texture_staging_unbacked_hold_ns,cpu_model,gpu_model,gpu_dedicated_mib,ram_gib,windows_build,allocation_reclaim_us,fence_mapping_us,fence_relay_landing_us,fence_relay_copy_readback_us,fence_relay_direct_readback_us,fence_shader_readback_us,fence_settle_submissions_us,fence_synchronous_submission_us,fence_texture_upload_us,fence_replay_us\n",
-                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,accepted,0x00000000,1,0,0,0,0,0,0,0,0,0,Core i7-9700K,RTX 3070 Ti  Example,8192,31.92,26100,0,60,40,0,0,0,0,0,0,0\n",
-                "2,27.000,15.000,5,2,0,320,500,0,2,0,1000,10,50,0,1,0,80,3,0,3,2,4,2,0,17,4,3,1024,700,512,0,held,,0,8,5,2,1,600,400,700,200,100,,,,,,125,0,500,0,0,0,0,0,0,0\n",
-                "3,30.000,3.000,0,0,63,0,0,2,0,2,0,500,0,210,0,1,0,0,2,4,0,1,0,4,0,0,1,0,0,256,63,occluded,0x087a0001,0,1,2,0,1,800,80,0,2600,400,,,,,,0,0,0,0,0,0,0,0,0,0\n"
+                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes,present_outcome,present_hresult,present_retried,texture_staging_hits,texture_staging_misses,texture_staging_pooled,texture_staging_dedicated,texture_staging_wait_ns,texture_staging_hit_hold_ns,texture_staging_pooled_hold_ns,texture_staging_dedicated_hold_ns,texture_staging_unbacked_hold_ns,cpu_model,gpu_model,gpu_dedicated_mib,ram_gib,windows_build,allocation_reclaim_us,fence_mapping_us,fence_relay_landing_us,fence_relay_copy_readback_us,fence_relay_direct_readback_us,fence_shader_readback_us,fence_settle_submissions_us,fence_synchronous_submission_us,fence_texture_upload_us,fence_replay_us,gpu_queue_idle_us,gpu_queue_idle_during_submit_us,prelude_pool_hits,texture_commit_deferrals\n",
+                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,accepted,0x00000000,1,0,0,0,0,0,0,0,0,0,Core i7-9700K,RTX 3070 Ti  Example,8192,31.92,26100,0,60,40,0,0,0,0,0,0,0,0,0,0,0\n",
+                "2,27.000,15.000,5,2,0,320,500,0,2,0,1000,10,50,0,1,0,80,3,0,3,2,4,2,0,17,4,3,1024,700,512,0,held,,0,8,5,2,1,600,400,700,200,100,,,,,,125,0,500,0,0,0,0,0,0,0,0,0,0,0\n",
+                "3,30.000,3.000,0,0,63,0,0,2,0,2,0,500,0,210,0,1,0,0,2,4,0,1,0,4,0,0,1,0,0,256,63,occluded,0x087a0001,0,1,2,0,1,800,80,0,2600,400,,,,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0\n"
             )
         );
     }

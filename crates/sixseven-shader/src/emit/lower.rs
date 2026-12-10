@@ -669,9 +669,19 @@ fn lane_uniform(
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
+                        && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
-                    v.src.clone()
+                    let reads_destination = matches!(
+                        name,
+                        "v_fmac_f32" | "v_mac_f32" | "v_mac_legacy_f32" | "v_fmac_f16" | "v_mac_f16"
+                            | "v_swap_b32" | "v_swap_b16" | "v_swaprel_b32"
+                    ) || name.starts_with("v_dot");
+                    let mut operands = v.src.clone();
+                    if reads_destination {
+                        operands.extend(v.dst);
+                    }
+                    operands
                 }
                 Fields::Ds {
                     addr: Some(Operand::Vector { reg, dwords: 1 }),
@@ -693,9 +703,11 @@ fn lane_uniform(
                     !read.is_empty() && read.iter().all(|x| same.contains(x))
                 }
                 // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                Operand::Scalar { code, dwords } if code != NULL => {
+                    (code..code.saturating_add(dwords))
+                        .all(|reg| inst.read(Reg::S(reg)).is_none_or(|x| !is_mask(x) || same.contains(&x)))
                 }
+                Operand::Const(251..=254) | Operand::Attr { .. } => false,
                 _ => true,
             });
             if alike {
@@ -8737,11 +8749,13 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some((rows, banks)) = masks {
-            // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // The write mask is indexed by the console lane. On a wave32
+            // host the second half of a console wave uses row bits 2 and 3.
+            let console_lane = self.console_lane();
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let ri = self.s.m.bin(c, Bin::LShr, console_lane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
-            let bi = self.s.m.bin(c, Bin::LShr, lane, two);
+            let bi = self.s.m.bin(c, Bin::LShr, console_lane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
             let (rm, bm) = (k(self, u32::from(rows)), k(self, u32::from(banks)));
             let rb = self.s.m.bin(c, Bin::LShr, rm, ri);
