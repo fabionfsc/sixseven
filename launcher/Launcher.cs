@@ -39,8 +39,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("SixSeven")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
 [assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.32")]
-[assembly: AssemblyInformationalVersion("0.1.0-preview.32")]
+[assembly: AssemblyFileVersion("0.1.0.33")]
+[assembly: AssemblyInformationalVersion("0.1.0-preview.33")]
 
 namespace SixSeven
 {
@@ -473,13 +473,10 @@ namespace SixSeven
                     card.Rtx50 ? new string[] { "0", "1", "3", "4", "fsr", "lossless" }
                         : card.DlssFrameGeneration ? new string[] { "0", "1", "fsr", "lossless" } : new string[] { "0", "fsr", "lossless" },
                     card.Rtx50
-                        ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
-                        : card.DlssFrameGeneration ? new string[] { "Off", "2x (needs DLSS)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
-                        : new string[] { "Off", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" },
-                    "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on, hardware-accelerated GPU scheduling in Windows, and full screen (in a window it shows no extra frames). 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation, not tested here. " +
-                    "AMD FSR 3: frames between the title's made in the game from its depth and motion vectors, with the picture without the interface (any card; on the Series X profile it needs DLSS upscaling, and choosing it sets DLSS to Balanced). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside sixseven.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges such as binocular and letterbox borders, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
-                    "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
-                    "Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
+                        ? new string[] { "Off", "NVIDIA DLSS — 2×", "NVIDIA DLSS Multi Frame Generation — 3×", "NVIDIA DLSS Multi Frame Generation — 4×", "AMD FSR 3 — 2×", "Lossless Scaling (external app)" }
+                        : card.DlssFrameGeneration ? new string[] { "Off", "NVIDIA DLSS — 2×", "AMD FSR 3 — 2×", "Lossless Scaling (external app)" }
+                        : new string[] { "Off", "AMD FSR 3 — 2×", "Lossless Scaling (external app)" },
+                    ""),
                 new Opt("display", "Display", false, "fullscreen",
                     new string[] { "fullscreen", "borderless", "windowed" },
                     new string[] { "Fullscreen (borderless, fills the monitor)", "Borderless window", "Window with a title bar (shows fps)" },
@@ -500,7 +497,7 @@ namespace SixSeven
                     new string[] { "0.6", "0.8", "1.0", "1.3", "1.6" },
                     new string[] { "Darker (0.6)", "As tested (0.8)", "Brighter (1.0)", "Bright (1.3)", "Brightest (1.6)" },
                     "Ray tracing is off: an estimate stands in for the light that reaches rooms and shadows indirectly. This is the share of that estimate that is used; a higher value lifts dark rooms and shadows."),
-                new Opt("fps", "Frame rate target", false, "title",
+                new Opt("fps", "Render FPS target", false, "title",
                     new string[] { "title", "40", "60" },
                     new string[] { "30 fps (title default)", "40 fps (experimental)", "60 fps (experimental)" },
                     "Actual rendered FPS varies by scene and hardware. Frame Generation adds interpolated frames to the output."),
@@ -578,6 +575,24 @@ namespace SixSeven
             return dir.Length > 0 && Directory.Exists(dir) ? dir : "";
         }
 
+        public static string FidelityFxDir(Store s)
+        {
+            string dir;
+            if (!Switches(s).TryGetValue("SIXSEVEN_FIDELITYFX_DIR", out dir))
+                dir = s.Get("fidelityfx_dir", "");
+            return dir.Length > 0 ? dir : Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "fidelityfx");
+        }
+
+        public static bool FidelityFxFilesPresent(string dir)
+        {
+            try
+            {
+                return File.Exists(Path.Combine(dir, "amd_fidelityfx_loader_dx12.dll"))
+                    && File.Exists(Path.Combine(dir, "amd_fidelityfx_framegeneration_dx12.dll"));
+            }
+            catch (ArgumentException) { return false; }
+        }
+
         public static bool DlssUsable(Store s, Card card)
         {
             return card.Rtx && StreamlineDir(s).Length > 0;
@@ -620,6 +635,8 @@ namespace SixSeven
             if (s.Get("framegen", "0") == "fsr" && (SeriesS(s) || env.ContainsKey("SIXSEVEN_DLSS")))
             {
                 env["SIXSEVEN_FSR_FRAMEGEN"] = "1";
+                string sdk = s.Get("fidelityfx_dir", "");
+                if (sdk.Length > 0) env["SIXSEVEN_FIDELITYFX_DIR"] = sdk;
                 // Generation kept inside the picture, the letterbox and binocular bars cleared (VIctory-NVIDIA 12e9a1c9).
                 env["SIXSEVEN_FG_RECT"] = "auto";
                 env["SIXSEVEN_FG_BARS_CLEAR"] = "1";
@@ -925,21 +942,24 @@ namespace SixSeven
         public static void Fit(Form f)
         {
             float k = Dpi / 96f;
-            if (Math.Abs(k - 1f) < 0.01f) return;
             Point at = f.Location;
-            Size before = f.ClientSize;
-            f.Scale(new SizeF(k, k));
-            f.Location = at;
-            // Windows keeps a window within the screen: what does not fit is reached by scrolling.
-            Size full = new Size((int)Math.Round(before.Width * k), (int)Math.Round(before.Height * k));
-            Rectangle work = Screen.FromPoint(at).WorkingArea;
-            int chromeW = f.Width - f.ClientSize.Width, chromeH = f.Height - f.ClientSize.Height;
-            if (full.Width + chromeW > work.Width || full.Height + chromeH > work.Height)
+            Rectangle work = (f.Owner == null ? Screen.FromRectangle(f.Bounds) : Screen.FromControl(f.Owner)).WorkingArea;
+            if (Math.Abs(k - 1f) >= 0.01f)
+                f.Scale(new SizeF(k, k));
+
+            Size full = f.ClientSize;
+            int chromeW = f.Width - full.Width, chromeH = f.Height - full.Height;
+            bool needsScroll = f.Width > work.Width || f.Height > work.Height;
+            if (needsScroll)
             {
-                f.Size = new Size(Math.Min(full.Width + chromeW, work.Width), Math.Min(full.Height + chromeH, work.Height));
-                f.AutoScroll = true;
+                int scrollbar = f.Height > work.Height ? SystemInformation.VerticalScrollBarWidth : 0;
+                f.Size = new Size(Math.Min(full.Width + chromeW + scrollbar, work.Width), Math.Min(full.Height + chromeH, work.Height));
                 f.AutoScrollMinSize = full;
+                f.AutoScroll = true;
             }
+            f.Location = new Point(
+                Math.Max(work.Left, Math.Min(at.X, work.Right - f.Width)),
+                Math.Max(work.Top, Math.Min(at.Y, work.Bottom - f.Height)));
         }
     }
 
@@ -1005,6 +1025,8 @@ namespace SixSeven
         readonly Dictionary<string, ComboBox> boxes = new Dictionary<string, ComboBox>();
         readonly Dictionary<string, string> atStart = new Dictionary<string, string>();
         bool filling;
+        readonly Label frameGenerationHelp;
+        readonly LinkLabel fidelityFxLink;
         public Label Hint;
         public event Action<Opt> Changed;
 
@@ -1027,6 +1049,7 @@ namespace SixSeven
                 c.Location = new Point(labelWidth, y);
                 c.Width = width - labelWidth - tagWidth - (menu ? 10 : 0);
                 c.Items.AddRange(o.Names);
+                c.AccessibleName = o.Label;
                 c.Tag = o;
                 c.SelectedIndexChanged += OnPick;
                 c.Enter += delegate(object sender, EventArgs e) { ShowHint((Opt)((ComboBox)sender).Tag); };
@@ -1039,6 +1062,25 @@ namespace SixSeven
                     Controls.Add(tag);
                 }
                 y += 32;
+                if (o.Key != "framegen") continue;
+                frameGenerationHelp = Theme.Label("", Theme.Small, Theme.Text);
+                frameGenerationHelp.AutoSize = false;
+                frameGenerationHelp.Location = new Point(labelWidth, y - 3);
+                frameGenerationHelp.Size = new Size(c.Width, 43);
+                Controls.Add(frameGenerationHelp);
+                if (!menu)
+                {
+                    fidelityFxLink = new LinkLabel();
+                    fidelityFxLink.Text = "Locate FidelityFX files…";
+                    fidelityFxLink.Font = Theme.Small;
+                    fidelityFxLink.LinkColor = Theme.Accent;
+                    fidelityFxLink.ActiveLinkColor = Theme.Text;
+                    fidelityFxLink.AutoSize = true;
+                    fidelityFxLink.Location = new Point(labelWidth, y + 40);
+                    fidelityFxLink.LinkClicked += delegate { PickFidelityFx(); };
+                    Controls.Add(fidelityFxLink);
+                }
+                y += menu ? 44 : 61;
             }
             Hint = new Label();
             Hint.Font = Theme.Small; Hint.ForeColor = Theme.Dim; Hint.BackColor = Theme.Back;
@@ -1082,6 +1124,7 @@ namespace SixSeven
             // (Lossless Scaling needs no DLSS: the choice stays open on every card.)
             boxes["framegen"].Enabled = true;
             boxes["build"].Enabled = Settings.DiagThere();
+            UpdateFrameGenerationHelp();
             filling = false;
         }
 
@@ -1097,9 +1140,56 @@ namespace SixSeven
         void ShowHint(Opt o)
         {
             string more = "";
-            if (o.Key == "dlss" && !Settings.DlssUsable(store, card) || o.Key == "framegen" && !Settings.DlssUsable(store, card) && store.Get("framegen", "0") != "lossless")
+            if (o.Key == "dlss" && !Settings.DlssUsable(store, card))
                 more = !card.Rtx ? " (DLSS needs an NVIDIA RTX adapter.)" : " (Set the Streamline folder in the launcher window first.)";
             Hint.Text = o.Hint + more;
+        }
+
+        void UpdateFrameGenerationHelp()
+        {
+            ComboBox box = boxes["framegen"];
+            string mode = box.SelectedIndex < 0 ? "0" : ((Opt)box.Tag).Values[box.SelectedIndex];
+            if (fidelityFxLink != null) fidelityFxLink.Visible = mode == "fsr";
+            switch (mode)
+            {
+                case "fsr":
+                    string status = Settings.FidelityFxFilesPresent(Settings.FidelityFxDir(store))
+                        ? "FidelityFX files found."
+                        : "FidelityFX files missing.";
+                    if (!Settings.SeriesS(store) && (!Settings.DlssUsable(store, card) || store.Get("dlss", "balanced") == "off"))
+                        status += " Series X also needs DLSS upscaling.";
+                    frameGenerationHelp.Text = "Adds one generated frame between rendered frames.\n" + status;
+                    break;
+                case "lossless":
+                    frameGenerationHelp.Text = "Start the Lossless Scaling app separately and enable LSFG there.";
+                    break;
+                case "1":
+                case "3":
+                case "4":
+                    frameGenerationHelp.Text = "Needs DLSS upscaling, fullscreen and hardware-accelerated GPU scheduling.";
+                    break;
+                default:
+                    frameGenerationHelp.Text = "Off by default. Generated frames smooth motion. Render FPS still determines responsiveness.";
+                    break;
+            }
+        }
+
+        void PickFidelityFx()
+        {
+            using (FolderBrowserDialog dialog = new FolderBrowserDialog())
+            {
+                dialog.Description = "Choose the folder containing the AMD FidelityFX DirectX 12 DLLs.";
+                dialog.ShowNewFolderButton = false;
+                if (dialog.ShowDialog(FindForm()) != DialogResult.OK) return;
+                if (!Settings.FidelityFxFilesPresent(dialog.SelectedPath))
+                {
+                    MessageBox.Show(FindForm(), "Choose the folder containing both AMD FidelityFX DirectX 12 DLLs.", "FidelityFX files missing", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                store.Set("fidelityfx_dir", dialog.SelectedPath);
+                store.Save();
+                UpdateFrameGenerationHelp();
+            }
         }
 
         void OnPick(object sender, EventArgs e)
@@ -1582,8 +1672,21 @@ namespace SixSeven
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
             const int w = 600, x = 28;
+            int titleX = x;
+            Bitmap image = HeaderLogo();
+            if (image != null)
+            {
+                PictureBox logo = new PictureBox();
+                logo.Location = new Point(x, 18);
+                logo.Size = new Size(36, 36);
+                logo.SizeMode = PictureBoxSizeMode.Zoom;
+                logo.Image = image;
+                logo.Disposed += delegate { image.Dispose(); };
+                Controls.Add(logo);
+                titleX += 46;
+            }
             Label head = Theme.Label("SixSeven", Theme.Head, Theme.Text);
-            head.Location = new Point(x, 18);
+            head.Location = new Point(titleX, 18);
             Label sub = Theme.Label("Runs your own copy of the title. No game files are included.", Theme.Small, Theme.Dim);
             sub.Location = new Point(x + 2, 56);
             int y = 88;
@@ -1661,6 +1764,16 @@ namespace SixSeven
             };
             ShowPaths();
             panel.Fill();
+        }
+
+        static Bitmap HeaderLogo()
+        {
+            using (Stream source = typeof(MainForm).Assembly.GetManifestResourceStream("SixSeven.Brand.ico"))
+            {
+                if (source == null) return null;
+                using (Icon icon = new Icon(source, 48, 48))
+                    return icon.ToBitmap();
+            }
         }
 
         TextBox PathRow(string label, int x, int y, int w, Action pick)
