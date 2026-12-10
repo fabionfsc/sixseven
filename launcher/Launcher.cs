@@ -1028,6 +1028,7 @@ namespace SixSeven
         readonly Label frameGenerationHelp;
         readonly Label fidelityFxStatus;
         readonly LinkLabel fidelityFxLink;
+        readonly LinkLabel fidelityFxDownload;
         public Label Hint;
         public event Action<Opt> Changed;
 
@@ -1084,6 +1085,23 @@ namespace SixSeven
                     fidelityFxLink.Location = new Point(labelWidth, y + 56);
                     fidelityFxLink.LinkClicked += delegate { PickFidelityFx(); };
                     Controls.Add(fidelityFxLink);
+                    fidelityFxDownload = new LinkLabel();
+                    fidelityFxDownload.Text = "Download SDK";
+                    fidelityFxDownload.Font = Theme.Small;
+                    fidelityFxDownload.LinkColor = Theme.Accent;
+                    fidelityFxDownload.ActiveLinkColor = Theme.Text;
+                    fidelityFxDownload.AutoSize = true;
+                    fidelityFxDownload.Location = new Point(labelWidth + 170, y + 56);
+                    fidelityFxDownload.LinkClicked += delegate
+                    {
+                        const string url = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.0.0";
+                        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+                        catch (System.ComponentModel.Win32Exception)
+                        {
+                            MessageBox.Show(FindForm(), "Open this page in your browser:\n" + url, "FidelityFX SDK");
+                        }
+                    };
+                    Controls.Add(fidelityFxDownload);
                 }
                 y += menu ? 57 : 77;
             }
@@ -1156,6 +1174,7 @@ namespace SixSeven
             string mode = box.SelectedIndex < 0 ? "0" : ((Opt)box.Tag).Values[box.SelectedIndex];
             fidelityFxStatus.Visible = mode == "fsr";
             if (fidelityFxLink != null) fidelityFxLink.Visible = mode == "fsr";
+            if (fidelityFxDownload != null) fidelityFxDownload.Visible = mode == "fsr";
             switch (mode)
             {
                 case "fsr":
