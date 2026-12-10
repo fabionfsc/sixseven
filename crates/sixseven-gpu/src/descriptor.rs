@@ -239,6 +239,11 @@ pub(crate) fn slots_in_use(shown: u32) -> Vec<String> {
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
 fn mirror(handle: u64) {
+    mirror_write(handle, false);
+}
+
+#[cfg(windows)]
+fn mirror_write(handle: u64, recreated_texture: bool) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -254,7 +259,7 @@ fn mirror(handle: u64) {
     };
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror(index, handle, false);
+            host.mirror_write(index, handle, recreated_texture);
         }
         return;
     }
@@ -264,7 +269,7 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                host.mirror_write(index, handle, recreated_texture);
             }
         }
     }
@@ -1827,11 +1832,13 @@ fn record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
+    #[cfg(windows)]
+    let recreated_texture = matches!(&view, View::Placed(false, resource, _) if resource[0] != 1);
     let [i, generation] = words_for(view);
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     #[cfg(windows)]
-    mirror(handle);
+    mirror_write(handle, recreated_texture);
 }
 
 /// The title released `resource`: the views naming it go stale.

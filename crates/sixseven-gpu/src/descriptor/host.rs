@@ -1572,6 +1572,14 @@ impl TextureQueue {
         self.entry(index).is_none_or(|e| e.flags & (FLAG_MAPPED | FLAG_CHECKED) != 0)
     }
 
+    /// An explicit create can replace texture data without changing the
+    /// normalized view words. Leave a first upload already queued alone.
+    fn recreate_uploaded(&mut self, index: u32, frame: u64) {
+        if self.was_uploaded(index) {
+            self.changed(index, frame, frame);
+        }
+    }
+
     /// Diagnostic description of slot `index` at `frame`.
     #[cfg(feature = "diagnostics")]
     fn slot_state(&self, index: u32, frame: u64) -> String {
@@ -4586,12 +4594,16 @@ impl HostHeap {
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
-        self.mirror_inner(index, handle, for_draw, None, None)
+        self.mirror_inner(index, handle, for_draw, None, None, false)
+    }
+
+    pub(super) fn mirror_write(&self, index: u32, handle: u64, recreated_texture: bool) {
+        self.mirror_inner(index, handle, false, None, None, recreated_texture);
     }
 
     /// Mirror only the descriptor whose bytes the texture pass inspected.
     pub(crate) fn mirror_texture_record(&self, index: u32, handle: u64, key: u64) -> Option<View> {
-        self.mirror_inner(index, handle, true, None, Some(key))
+        self.mirror_inner(index, handle, true, None, Some(key), false)
     }
 
     /// As [`HostHeap::mirror`], buffering [`TextureQueue`] `WRITE` updates into
@@ -4603,7 +4615,7 @@ impl HostHeap {
         for_draw: bool,
         batch: &mut QueueBatch,
     ) -> Option<View> {
-        self.mirror_inner(index, handle, for_draw, Some(batch), None)
+        self.mirror_inner(index, handle, for_draw, Some(batch), None, false)
     }
 
     fn mirror_inner(
@@ -4613,6 +4625,7 @@ impl HostHeap {
         for_draw: bool,
         batch: Option<&mut QueueBatch>,
         expected: Option<u64>,
+        recreated_texture: bool,
     ) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
@@ -4639,7 +4652,7 @@ impl HostHeap {
         // asks, from five recording threads, behind one lock while another
         // held it to make a descriptor (15 % of a recording thread's time in
         // the opening, profile cpu-1).
-        if tag == VIEW_TAG
+        if !recreated_texture && tag == VIEW_TAG
             && quick_mirror()
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
             && let Some(view) = view_at(i, generation)
@@ -4784,6 +4797,14 @@ impl HostHeap {
             self.quick_is(index, if later || deferred { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
+        } else if recreated_texture && record_key(handle) == key {
+            let frame = crate::frame::current();
+            if !self.tabled_lately(index, frame) {
+                // Keep the live descriptor until the texture pass can use
+                // the new bytes. Changing the queue write also invalidates
+                // any earlier snapshot of this slot.
+                self.queue(super::queue_site::MADE_DUE).recreate_uploaded(index, frame);
+            }
         }
         Some(view)
     }
@@ -6970,6 +6991,25 @@ mod tests {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+    }
+
+    #[test]
+    fn recreating_a_placed_view_retries_its_upload_once() {
+        let mut q = TextureQueue::default();
+        q.written(7, 10, 0, false);
+        let first = q.entry(7).unwrap().write;
+        q.recreate_uploaded(7, 10);
+        assert_eq!(q.entry(7).unwrap().write, first);
+
+        q.recheck(7, first, 60, (0x10000, 8192), 1, 0, 12);
+        q.recreate_uploaded(7, 20);
+        let replacement = q.entry(7).unwrap().write;
+        assert_ne!(replacement, first);
+        assert_eq!(q.due(20, 10), [(7, replacement)]);
+        q.done(7, first);
+        assert_eq!(q.due(20, 10), [(7, replacement)]);
+        q.recreate_uploaded(7, 21);
+        assert_eq!(q.entry(7).unwrap().write, replacement);
     }
 
     /// The queue of textures picked by index serves the slots looked at
