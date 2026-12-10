@@ -2,6 +2,14 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.33
+
+- Give command-list translation priority to the recording that blocks submission, reuse state preludes sooner, and send only changed root constants (`8c01c1`).
+- Refresh textures after streamed writes through aliased memory and continue refreshing resident textures when Windows commit prevents new staging allocations (`8c01c1`).
+- Correct wave32 descriptor analysis and lane masks, and validate rectangle vertex ranges (`8c01c1`).
+- Record queue idle time, prelude pool hits, and commit-related texture deferrals in Performance CSV (`8c01c1`).
+- Keep launcher controls reachable on small screens, show the SixSeven icon in the header, and clarify Frame Generation and FidelityFX setup (`cc9d57`).
+
 ## v0.1.0-preview.32
 
 - Preserve the unsigned tile flags used by a shadow classification shader (`344142`).
