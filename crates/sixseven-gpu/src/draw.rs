@@ -3509,7 +3509,7 @@ impl State {
                         frames_after_upload = frame.saturating_sub(uploaded),
                         looks,
                         changed = n + 1,
-                        "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
+                        "a texture picked by index changed after its upload without a write notice; refresh needed"
                     );
                 }
             }
@@ -3574,33 +3574,32 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `SIXSEVEN_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            let mut in_pc = false;
-            let mut reuse_only = false;
             let speculative = !required && !baking && sync.is_none();
             let commit_allows_growth = rest(6, || crate::residency::admit_texture_pass(required));
             let has_its_texture = (!room || !commit_allows_growth)
                 && reupload_when_full()
                 && rest(1, || handle.is_some_and(|handle| host.texture_slot_made_from(index, handle)));
-            if !commit_allows_growth {
-                if !speculative || crate::residency::upload_refused() {
-                    served = false;
-                    break;
-                }
-                if !has_its_texture {
-                    // Scan past new textures while commit is low so a view
-                    // with backing can still refresh from existing staging.
-                    TEXTURE_COMMIT_DEFERRALS.fetch_add(1, Ordering::Relaxed);
-                    outcome(slot_outcome::HELD);
-                    tells.tell(index, write, Told::Commit(frame.saturating_add(most / 8)));
-                    continue;
-                }
+            if !commit_allows_growth && (!speculative || crate::residency::upload_refused()) {
+                served = false;
+                break;
+            }
+            let in_pc = commit_allows_growth && !room && !has_its_texture && pc_room;
+            // A new texture may fit inside an existing local heap even if
+            // the commit guard prohibits new heaps or staging buffers.
+            let reuse_only = (!room || !commit_allows_growth) && !has_its_texture && !in_pc
+                && speculative && memory.is_some() && reuse_attempts < 64
+                && *can_reuse.get_or_insert_with(crate::resource::reuse_room);
+            reuse_attempts += usize::from(reuse_only);
+            let commit_retry = || {
+                TEXTURE_COMMIT_DEFERRALS.fetch_add(1, Ordering::Relaxed);
+                Told::Commit(frame.saturating_add(most / 8))
+            };
+            if !commit_allows_growth && !has_its_texture && !reuse_only {
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, commit_retry());
+                continue;
             }
             if !room {
-                in_pc = !has_its_texture && pc_room;
-                reuse_only = !has_its_texture && !in_pc && speculative && memory.is_some()
-                    && reuse_attempts < 64
-                    && *can_reuse.get_or_insert_with(crate::resource::reuse_room);
-                reuse_attempts += usize::from(reuse_only);
                 if !has_its_texture && !in_pc && !reuse_only {
                     refused += 1;
                     outcome(slot_outcome::HELD);
@@ -3661,7 +3660,7 @@ impl State {
             });
             if crate::resource::speculative_texture_deferred() {
                 outcome(slot_outcome::HELD);
-                tells.tell(index, write, Told::Later(frame, most));
+                tells.tell(index, write, if commit_allows_growth { Told::Later(frame, most) } else { commit_retry() });
                 continue;
             }
             // (`nothing`: the slot has nothing to bring up to date.)
@@ -3691,7 +3690,7 @@ impl State {
             let texture = timed(5, || crate::resource::host_resource(resource));
             if crate::resource::speculative_texture_deferred() {
                 outcome(slot_outcome::HELD);
-                tells.tell(index, write, Told::Later(frame, most));
+                tells.tell(index, write, if commit_allows_growth { Told::Later(frame, most) } else { commit_retry() });
                 continue;
             }
             if crate::residency::upload_refused() {
@@ -3753,7 +3752,7 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            let ahead = if commit_allows_growth && late && !tabled && texture.is_some_and(crate::pool::fresh) {
                 rest(3, || {
                     crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
                 })
@@ -3814,7 +3813,7 @@ impl State {
                     }
                     // Retain the slot for a retry without blocking the pass.
                     outcome(slot_outcome::HELD);
-                    tells.tell(index, write, Told::Later(frame, most));
+                    tells.tell(index, write, if commit_allows_growth { Told::Later(frame, most) } else { commit_retry() });
                     continue;
                 }
             }
