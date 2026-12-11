@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use super::PresentResult;
 use super::fence::WAIT_COLUMNS;
 
+const FRAME_EVIDENCE_COLUMNS: &str = "runtime_frame,utc_unix_ms,texture_card_deferrals,texture_staging_deferrals,texture_fingerprint_changes,texture_uploads_queued,fsr_prepare_failures,fsr_callback_successes,fsr_callback_failures,fsr_active";
 #[derive(Default)]
 pub(super) struct MemorySample {
     pub(super) ram_and_commit: Option<[u64; 2]>,
@@ -56,7 +57,7 @@ impl MemoryLog {
                 "shared_texture_pool_backing_bytes,shared_texture_pool_resting_bytes,shared_texture_pool_free_bytes,shared_texture_pool_largest_free_bytes,",
                 "shared_texture_live_payload_bytes,shared_texture_created_payload_bytes_total,",
                 "live_host_command_lists,live_list_scratch_bytes,live_list_upload_bytes,",
-                "in_flight_host_list_references,landed_host_lists,idle_host_lists,host_list_creations_total,prelude_creations_total"
+                "in_flight_host_list_references,landed_host_lists,idle_host_lists,host_list_creations_total,prelude_creations_total,runtime_frame,utc_unix_ms"
             )
         )?;
         Ok(Self {
@@ -66,7 +67,7 @@ impl MemoryLog {
         })
     }
 
-    fn sample(&mut self, frame: u64, elapsed: f64, memory: MemorySample) -> io::Result<()> {
+    fn sample(&mut self, frame: u64, elapsed: f64, memory: MemorySample, timeline: [u64; 2]) -> io::Result<()> {
         write!(self.file, "{frame},{elapsed:.3}")?;
         let values = [
             memory.ram_and_commit.map_or([None; 2], |v| v.map(Some)),
@@ -136,7 +137,8 @@ impl MemoryLog {
             }
         }
         let [lists, preludes] = memory.list_creations;
-        writeln!(self.file, ",{lists},{preludes}")?;
+        let [runtime_frame, utc_unix_ms] = timeline;
+        writeln!(self.file, ",{lists},{preludes},{runtime_frame},{utc_unix_ms}")?;
         self.file.flush()
     }
 }
@@ -178,6 +180,10 @@ pub(super) struct ReclaimSample {
     pub(super) dropped_indirect: u64,
     pub(super) omitted_pipeline_requests: u64,
     pub(super) pipeline_activity: [u64; 4],
+    pub(super) runtime_frame: u64,
+    pub(super) utc_unix_ms: u64,
+    pub(super) texture_events: [u64; 4],
+    pub(super) fsr: [u64; 4],
 }
 
 pub(super) fn timing_start() -> Option<Instant> {
@@ -223,7 +229,7 @@ impl FrameLog {
         for column in WAIT_COLUMNS {
             write!(file, ",{column}")?;
         }
-        writeln!(file, ",gpu_queue_idle_us,gpu_queue_idle_during_submit_us,prelude_pool_hits,texture_commit_deferrals")?;
+        writeln!(file, ",gpu_queue_idle_us,gpu_queue_idle_during_submit_us,prelude_pool_hits,texture_commit_deferrals,{FRAME_EVIDENCE_COLUMNS}")?;
         let memory = MemoryLog::create(path, now)
             .inspect_err(
                 |error| tracing::warn!(%error, "cannot create memory CSV next to frame CSV"),
@@ -328,7 +334,14 @@ impl FrameLog {
         for (total, previous) in reclaim.pipeline_activity.iter().zip(self.reclaim.pipeline_activity) {
             write!(self.file, ",{}", total.saturating_sub(previous))?;
         }
-        writeln!(self.file)?;
+        write!(self.file, ",{},{}", reclaim.runtime_frame, reclaim.utc_unix_ms)?;
+        for (total, previous) in reclaim.texture_events.iter().zip(self.reclaim.texture_events) {
+            write!(self.file, ",{}", total.saturating_sub(previous))?;
+        }
+        for (total, previous) in reclaim.fsr[..3].iter().zip(self.reclaim.fsr) {
+            write!(self.file, ",{}", total.saturating_sub(previous))?;
+        }
+        writeln!(self.file, ",{}", reclaim.fsr[3])?;
         let sample_due = self
             .memory
             .as_ref()
@@ -352,7 +365,7 @@ impl FrameLog {
             && sample_due
         {
             memory.next_sample = now + Duration::from_secs(1);
-            if let Err(error) = memory.sample(self.frame, elapsed, memory_sample()) {
+            if let Err(error) = memory.sample(self.frame, elapsed, memory_sample(), [reclaim.runtime_frame, reclaim.utc_unix_ms]) {
                 tracing::warn!(%error, "stopped writing memory CSV");
                 self.memory = None;
             }
@@ -401,6 +414,7 @@ mod tests {
                 texture_sweep_bytes: [80, 60, 0, 0],
                 staging_lock: [0; 9],
                 pipeline_activity: [0; 4],
+                ..ReclaimSample::default()
             },
             ["Core i7-9700K", "RTX 3070 Ti, Example", "8192", "31.92", "26100"],
         )
@@ -432,6 +446,11 @@ mod tests {
                 texture_sweep_bytes: [80, 60, 0, 0],
                 staging_lock: [0; 9],
                 pipeline_activity: [0; 4],
+                runtime_frame: 600,
+                utc_unix_ms: 1_797_000_000_001,
+                texture_events: [1, 2, 3, 4],
+                fsr: [5, 6, 7, 1],
+                ..ReclaimSample::default()
             },
             MemorySample::default,
         )
@@ -463,6 +482,7 @@ mod tests {
                 texture_sweep_bytes: [1104, 760, 512, 0],
                 staging_lock: [8, 5, 2, 1, 600, 400, 700, 200, 100],
                 pipeline_activity: [0; 4],
+                ..ReclaimSample::default()
             },
             || panic!("sampled before the interval"),
         )
@@ -499,6 +519,7 @@ mod tests {
                 texture_sweep_bytes: [1104, 760, 768, 63],
                 staging_lock: [9, 7, 2, 2, 1400, 480, 700, 2800, 500],
                 pipeline_activity: [0; 4],
+                ..ReclaimSample::default()
             },
             || panic!("sampled before the interval"),
         )
@@ -514,10 +535,10 @@ mod tests {
         assert_eq!(
             csv,
             concat!(
-                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes,present_outcome,present_hresult,present_retried,texture_staging_hits,texture_staging_misses,texture_staging_pooled,texture_staging_dedicated,texture_staging_wait_ns,texture_staging_hit_hold_ns,texture_staging_pooled_hold_ns,texture_staging_dedicated_hold_ns,texture_staging_unbacked_hold_ns,cpu_model,gpu_model,gpu_dedicated_mib,ram_gib,windows_build,allocation_reclaim_us,fence_mapping_us,fence_relay_landing_us,fence_relay_copy_readback_us,fence_relay_direct_readback_us,fence_shader_readback_us,fence_settle_submissions_us,fence_synchronous_submission_us,fence_texture_upload_us,fence_replay_us,gpu_queue_idle_us,gpu_queue_idle_during_submit_us,prelude_pool_hits,texture_commit_deferrals\n",
-                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,accepted,0x00000000,1,0,0,0,0,0,0,0,0,0,Core i7-9700K,RTX 3070 Ti  Example,8192,31.92,26100,0,60,40,0,0,0,0,0,0,0,0,0,0,0\n",
-                "2,27.000,15.000,5,2,0,320,500,0,2,0,1000,10,50,0,1,0,80,3,0,3,2,4,2,0,17,4,3,1024,700,512,0,held,,0,8,5,2,1,600,400,700,200,100,,,,,,125,0,500,0,0,0,0,0,0,0,0,0,0,0\n",
-                "3,30.000,3.000,0,0,63,0,0,2,0,2,0,500,0,210,0,1,0,0,2,4,0,1,0,4,0,0,1,0,0,256,63,occluded,0x087a0001,0,1,2,0,1,800,80,0,2600,400,,,,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0\n"
+                "frame,elapsed_ms,frame_ms,draws,urgent_memory_sweeps,shared_texture_retired_bytes,memory_sweep_us,checked_fence_wait_us,allocation_oom_no_retry,allocation_oom_recovered,allocation_oom_retry_failed,sweep_idle_pool_bytes,oom_idle_pool_bytes,sweep_copy_pool_bytes,oom_copy_pool_bytes,allocation_oom_concurrent_recovered,allocation_oom_concurrent_failed,memory_sweep_settle_us,texture_refresh_deferred,texture_refresh_short,dropped_commands,dropped_indirect,omitted_pipeline_requests,local_texture_heaps_created,sampled_texture_commits,local_texture_sweep_candidates,local_texture_sweep_visited,shared_texture_sweep_visited,local_texture_sweep_target_bytes,local_texture_sweep_retired_bytes,shared_texture_sweep_target_bytes,shared_texture_sweep_retired_bytes,present_outcome,present_hresult,present_retried,texture_staging_hits,texture_staging_misses,texture_staging_pooled,texture_staging_dedicated,texture_staging_wait_ns,texture_staging_hit_hold_ns,texture_staging_pooled_hold_ns,texture_staging_dedicated_hold_ns,texture_staging_unbacked_hold_ns,cpu_model,gpu_model,gpu_dedicated_mib,ram_gib,windows_build,allocation_reclaim_us,fence_mapping_us,fence_relay_landing_us,fence_relay_copy_readback_us,fence_relay_direct_readback_us,fence_shader_readback_us,fence_settle_submissions_us,fence_synchronous_submission_us,fence_texture_upload_us,fence_replay_us,gpu_queue_idle_us,gpu_queue_idle_during_submit_us,prelude_pool_hits,texture_commit_deferrals,runtime_frame,utc_unix_ms,texture_card_deferrals,texture_staging_deferrals,texture_fingerprint_changes,texture_uploads_queued,fsr_prepare_failures,fsr_callback_successes,fsr_callback_failures,fsr_active\n",
+                "1,12.000,12.000,4,0,0,0,100,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,accepted,0x00000000,1,0,0,0,0,0,0,0,0,0,Core i7-9700K,RTX 3070 Ti  Example,8192,31.92,26100,0,60,40,0,0,0,0,0,0,0,0,0,0,0,600,1797000000001,1,2,3,4,5,6,7,1\n",
+                "2,27.000,15.000,5,2,0,320,500,0,2,0,1000,10,50,0,1,0,80,3,0,3,2,4,2,0,17,4,3,1024,700,512,0,held,,0,8,5,2,1,600,400,700,200,100,,,,,,125,0,500,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\n",
+                "3,30.000,3.000,0,0,63,0,0,2,0,2,0,500,0,210,0,1,0,0,2,4,0,1,0,4,0,0,1,0,0,256,63,occluded,0x087a0001,0,1,2,0,1,800,80,0,2600,400,,,,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\n"
             )
         );
     }
@@ -528,7 +549,11 @@ mod tests {
         let path = dir.path().join("frames.csv");
         let start = Instant::now();
         let mut log = FrameLog::create(&path, start, 0, ReclaimSample::default(), [""; 5]).unwrap();
-        log.present(start, 0, PresentResult::default(), ReclaimSample::default(), || MemorySample {
+        log.present(start, 0, PresentResult::default(), ReclaimSample {
+            runtime_frame: 617,
+            utc_unix_ms: 1_797_000_000_011,
+            ..ReclaimSample::default()
+        }, || MemorySample {
             ram_and_commit: Some([10, 20]),
             process_memory: [Some(5), None],
             process_cpu: Some((2_000_000, 4)),
@@ -578,15 +603,15 @@ mod tests {
         let text = std::fs::read_to_string(dir.path().join("frames-memory.csv")).unwrap();
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0].split(',').count(), 50);
-        assert!(lines[0].ends_with(",in_flight_host_list_references,landed_host_lists,idle_host_lists,host_list_creations_total,prelude_creations_total"));
+        assert_eq!(lines[0].split(',').count(), 52);
+        assert!(lines[0].ends_with(",in_flight_host_list_references,landed_host_lists,idle_host_lists,host_list_creations_total,prelude_creations_total,runtime_frame,utc_unix_ms"));
         assert_eq!(
             lines[1],
-            "1,0.000,10,20,5,,100,0,,,90,0,128,0,0,1,0,131072,65536,50,200,67108864,65536,256,1024,0,512,256,4096,,,21,42,9,4,3,2048,64,512,128,1024,4096,32,2048,4096,15,8,4,91,17"
+            "1,0.000,10,20,5,,100,0,,,90,0,128,0,0,1,0,131072,65536,50,200,67108864,65536,256,1024,0,512,256,4096,,,21,42,9,4,3,2048,64,512,128,1024,4096,32,2048,4096,15,8,4,91,17,617,1797000000011"
         );
-        assert_eq!(lines[2].split(',').count(), 50);
+        assert_eq!(lines[2].split(',').count(), 52);
         assert!(lines[2].starts_with("3,1000.000,"));
-        assert!(lines[2].ends_with(",,,0,0,0,,,,,,50.00,1000.000,0,0,0,0,0,,,,,0,0,0,0,0,,,,0,0"));
+        assert!(lines[2].ends_with(",,,0,0,0,,,,,,50.00,1000.000,0,0,0,0,0,,,,,0,0,0,0,0,,,,0,0,0,0"));
     }
 
     #[test]

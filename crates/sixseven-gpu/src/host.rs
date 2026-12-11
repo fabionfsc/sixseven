@@ -1239,6 +1239,14 @@ fn sample_frame_reclaim() -> frame_log::ReclaimSample {
             PRELUDE_POOL_HITS.load(Ordering::Relaxed),
             crate::draw::TEXTURE_COMMIT_DEFERRALS.load(Ordering::Relaxed),
         ],
+        texture_events: [
+            crate::draw::TEXTURE_CARD_DEFERRALS.load(Ordering::Relaxed),
+            crate::draw::TEXTURE_STAGING_DEFERRALS.load(Ordering::Relaxed),
+            crate::draw::HEAP_TEXTURES_RECHECKED[1].load(Ordering::Relaxed),
+            crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
+        ],
+        fsr: crate::streamline::fsr::telemetry(),
+        ..Default::default()
     }
 }
 
@@ -11755,7 +11763,7 @@ impl Meter {
     }
 
     /// Counts a runtime frame and records its presentation outcome.
-    fn frame(&mut self, hwnd: HWND, present: PresentResult) {
+    fn frame(&mut self, hwnd: HWND, present: PresentResult, frame: u64) {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "sixseven_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -11766,11 +11774,16 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         let now = std::time::Instant::now();
-        if let Some(log) = &mut self.frame_log
-            && let Err(error) = log.present(now, crate::draw::drawn(), present, sample_frame_reclaim(), sample_frame_memory)
-        {
-            tracing::warn!(%error, "stopped writing frame CSV");
-            self.frame_log = None;
+        if let Some(log) = &mut self.frame_log {
+            let mut sample = sample_frame_reclaim();
+            sample.runtime_frame = frame;
+            sample.utc_unix_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+            if let Err(error) = log.present(now, crate::draw::drawn(), present, sample, sample_frame_memory) {
+                tracing::warn!(%error, "stopped writing frame CSV");
+                self.frame_log = None;
+            }
         }
         self.intervals.push((now - self.last).as_secs_f32() * 1000.0);
         self.last = now;
@@ -12569,7 +12582,7 @@ impl Host {
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
-            p.meter.frame(p.hwnd, result);
+            p.meter.frame(p.hwnd, result, frame);
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));

@@ -963,6 +963,8 @@ pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), 
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static TEXTURE_COMMIT_DEFERRALS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TEXTURE_CARD_DEFERRALS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TEXTURE_STAGING_DEFERRALS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a pass over the textures picked by index on a full card holds
 /// back the slots that need a new host copy (`SIXSEVEN_FULL_CARD_PASS=0`:
@@ -3467,6 +3469,7 @@ impl State {
             // (all their blocks are shown at other addresses too), and each
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
+            let mut trace_refresh = false;
             // What the queue knew of it when the slots due were taken, while
             // its marks say it holds the write handed out still; else (or with
             // `SIXSEVEN_QUEUE_BATCH=0`) asked now.
@@ -3491,6 +3494,7 @@ impl State {
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
                 if n < 200 || n.is_multiple_of(1000) {
+                    trace_refresh = true;
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
@@ -3513,6 +3517,11 @@ impl State {
                     );
                 }
             }
+            let report_refresh = |result: &str| {
+                if trace_refresh {
+                    tracing::info!(frame, slot = index, write, result, "texture refresh outcome");
+                }
+            };
             let mut partly = None;
             let mut there = None;
             // The view the slot holds now, read once for the looks below.
@@ -3524,6 +3533,7 @@ impl State {
                 let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
                 let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
                 if mapped == 0 {
+                    report_refresh("guest_memory_unmapped");
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::AWAY);
                     // Streamed out: what the slot showed is let go.
@@ -3580,6 +3590,7 @@ impl State {
                 && reupload_when_full()
                 && rest(1, || handle.is_some_and(|handle| host.texture_slot_made_from(index, handle)));
             if !commit_allows_growth && (!speculative || crate::residency::upload_refused()) {
+                report_refresh("commit_or_upload_cooldown");
                 served = false;
                 break;
             }
@@ -3595,12 +3606,15 @@ impl State {
                 Told::Commit(frame.saturating_add(most / 8))
             };
             if !commit_allows_growth && !has_its_texture && !reuse_only {
+                report_refresh("commit_reserve");
                 outcome(slot_outcome::HELD);
                 tells.tell(index, write, commit_retry());
                 continue;
             }
             if !room {
                 if !has_its_texture && !in_pc && !reuse_only {
+                    TEXTURE_CARD_DEFERRALS.fetch_add(1, Ordering::Relaxed);
+                    report_refresh("texture_heap_budget");
                     refused += 1;
                     outcome(slot_outcome::HELD);
                     if full_card_pass() {
@@ -3659,6 +3673,7 @@ impl State {
                 }
             });
             if crate::resource::speculative_texture_deferred() {
+                report_refresh("texture_backing_unavailable");
                 outcome(slot_outcome::HELD);
                 tells.tell(index, write, if commit_allows_growth { Told::Later(frame, most) } else { commit_retry() });
                 continue;
@@ -3689,6 +3704,7 @@ impl State {
             };
             let texture = timed(5, || crate::resource::host_resource(resource));
             if crate::resource::speculative_texture_deferred() {
+                report_refresh("texture_backing_unavailable");
                 outcome(slot_outcome::HELD);
                 tells.tell(index, write, if commit_allows_growth { Told::Later(frame, most) } else { commit_retry() });
                 continue;
@@ -3717,6 +3733,7 @@ impl State {
             };
             let same = !tabled && timed(2, || crate::texture::unchanged(resource, first));
             if same {
+                report_refresh("host_copy_already_current");
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 outcome(slot_outcome::SAME);
                 if let (Some(sync), Some(key), Some(handle)) = (sync.as_deref_mut(), bake_key, handle) {
@@ -3796,6 +3813,7 @@ impl State {
             if ahead.is_none() {
                 let deferred = crate::residency::take_staging_deferred();
                 if upload == UploadResult::UnsupportedLayout {
+                    report_refresh("unsupported_layout");
                     // Budget recovery cannot make this record uploadable.
                     // Its next write or remap can put it back on the queue.
                     outcome(slot_outcome::NOTHING);
@@ -3807,6 +3825,10 @@ impl State {
                     break;
                 }
                 if deferred || upload == UploadResult::Missing {
+                    if deferred {
+                        TEXTURE_STAGING_DEFERRALS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    report_refresh(if deferred { "staging_unavailable" } else { "no_upload_source" });
                     served = false;
                     if deferred && (required || baking || sync.is_some()) {
                         break;
@@ -3886,6 +3908,7 @@ impl State {
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
             outcome(if ahead.is_some() { slot_outcome::AHEAD } else { slot_outcome::LISTED });
+            report_refresh(if ahead.is_some() { "copy_queue_scheduled" } else { "upload_recorded" });
             let memory = rest(2, || {
                 let memory = span.filter(|_| again.is_none() && heap_recheck());
                 memory.map(|(at, len)| (at, len, crate::texture::fingerprint(at, len)))

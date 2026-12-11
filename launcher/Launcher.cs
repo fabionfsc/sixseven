@@ -2284,6 +2284,8 @@ namespace SixSeven
                 log.WriteLine("# launcher {0}; card: {1}; adapter_vendor=0x{2:X4}; runtime={3}",
                     Application.ProductVersion, card.Description, card.VendorId, Path.GetFileName(RuntimeExecutable));
                 log.WriteLine("# runtime_sha256={0}; shader_preparation={1}", runtimeHash, shadersPrepared ? "reused" : "ran");
+                log.WriteLine("# session={0}; launch_utc={1}", run,
+                    DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
                 log.WriteLine("# system windows_build={0}; cpu={1}; logical_processors={2}; ram_gib={3}",
                     windowsBuild > 0 ? windowsBuild.ToString(CultureInfo.InvariantCulture) : "unknown",
                     cpu.Length > 0 ? cpu : "unknown", Environment.ProcessorCount,
@@ -2357,6 +2359,15 @@ namespace SixSeven
             {
                 int code = 0;
                 try { code = game.ExitCode; } catch (InvalidOperationException) { }
+                if (log != null)
+                {
+                    try
+                    {
+                        lock (log) log.WriteLine("# runtime_exit_utc={0}; exit_code=0x{1:X8}",
+                            DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture), code);
+                    }
+                    catch (IOException) { }
+                }
                 if (quitting) { Application.Exit(); return; }
                 BackToLauncher(window == IntPtr.Zero
                     ? "The title ended before its window appeared (code " + code + ")." + LastError() + " The rest is at the end of the newest log (Logs)."

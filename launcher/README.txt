@@ -31,7 +31,10 @@ Start
    The first row includes the CPU, GPU, dedicated VRAM, RAM and Windows build.
    The companion -memory.csv samples process CPU use, RAM,
    commit and DXGI memory on the same timeline. The log and both CSVs share
-   a run identifier. Performance capture is off by default.
+   a run identifier. Both CSVs contain Unix time in UTC milliseconds and
+   the runtime frame number. The frame CSV also records texture deferrals,
+   stale texture notices and FidelityFX prepare and callback outcomes.
+   Performance capture is off by default.
    Use the command below to compare captures of the same route and settings.
      sixseven.exe bench-report baseline.csv candidate.csv --from 30 --to 180
    The report compares the elapsed time covered by both files. Memory data is
