@@ -450,7 +450,6 @@ mod tests {
                 utc_unix_ms: 1_797_000_000_001,
                 texture_events: [1, 2, 3, 4],
                 fsr: [5, 6, 7, 1],
-                ..ReclaimSample::default()
             },
             MemorySample::default,
         )
