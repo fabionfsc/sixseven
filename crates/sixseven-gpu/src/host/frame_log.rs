@@ -2,7 +2,8 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::PresentResult;
 use super::fence::WAIT_COLUMNS;
@@ -193,11 +194,23 @@ pub(super) fn timing_start() -> Option<Instant> {
         .then(Instant::now)
 }
 
+fn sample_reclaim() -> ReclaimSample {
+    ReclaimSample {
+        texture_events: [
+            crate::draw::TEXTURE_CARD_DEFERRALS.load(Relaxed),
+            crate::draw::TEXTURE_STAGING_DEFERRALS.load(Relaxed),
+            crate::draw::HEAP_TEXTURES_RECHECKED[1].load(Relaxed),
+            crate::draw::HEAP_TEXTURES.load(Relaxed),
+        ],
+        fsr: crate::streamline::fsr::telemetry(),
+        ..super::sample_frame_reclaim()
+    }
+}
+
 impl FrameLog {
     pub(super) fn open(
         now: Instant,
         drawn: u64,
-        reclaim: ReclaimSample,
         adapter_info: Option<(&str, u64)>,
     ) -> Option<Self> {
         let path = std::env::var_os("SIXSEVEN_BENCH_CSV")?;
@@ -207,7 +220,7 @@ impl FrameLog {
         let windows_build = std::env::var("SIXSEVEN_BENCH_WINDOWS_BUILD").unwrap_or_default();
         let dedicated = adapter_info.map(|(_, mib)| mib.to_string()).unwrap_or_default();
         let gpu_model = adapter_info.map_or("", |(name, _)| name);
-        Self::create(path, now, drawn, reclaim, [&cpu_model, gpu_model, &dedicated, &ram, &windows_build])
+        Self::create(path, now, drawn, sample_reclaim(), [&cpu_model, gpu_model, &dedicated, &ram, &windows_build])
             .inspect_err(|error| {
                 tracing::warn!(path = %path.display(), %error, "cannot create frame CSV");
             })
@@ -249,7 +262,14 @@ impl FrameLog {
         })
     }
 
-    pub(super) fn present(
+    pub(super) fn record(&mut self, now: Instant, present: PresentResult, runtime_frame: u64) -> io::Result<()> {
+        let utc_unix_ms = SystemTime::now().duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+        let sample = ReclaimSample { runtime_frame, utc_unix_ms, ..sample_reclaim() };
+        self.present(now, crate::draw::drawn(), present, sample, super::sample_frame_memory)
+    }
+
+    fn present(
         &mut self,
         now: Instant,
         drawn: u64,
