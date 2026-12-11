@@ -8,9 +8,8 @@
 //! ([`candidates`] lists them). The folder taken is logged, with any other set
 //! that exists beside it, so a package's older shaders shadowing a local build
 //! are visible instead of inferred (#2918).
-//! `larp run` and `translate` stop at their start, with the folders
-//! they looked for, when none is found or it cannot be read ([`open`]):
-//! the programs the layer runs are those with their replacements.
+//! When no default folder exists, the layer uses translated shaders. A
+//! configured or discovered folder that cannot be read is an error.
 //!
 //! The folder holds `<hash>.<stage>.dxil`: the 16 hex digits the layer
 //! prints for a program, and `vertex`, `pixel`, `compute` or `mesh`. Only
@@ -276,27 +275,41 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage).and_then(pick_heap_variant)
 }
 
-/// Reads the folder, once. Called at the start of `larp run` and
-/// `translate`, before any program is translated; each stops on the error,
-/// which names the folders looked for.
+/// Opens optional shader replacements before the title or translator starts.
 pub fn open() -> Result<(), String> {
     FOLDER
         .get_or_init(|| {
-            if switched_off() {
-                tracing::info!(
-                    "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
-                );
-                return Ok(HashMap::new());
-            }
-            folder().and_then(|dir| {
-                // Before the files load: an edit while reading changes this, so it fails closed.
-                let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
-            })
+            let setting = std::env::var_os("LARP_SHADER_REPLACE");
+            load_replacements(setting.as_deref(), std::env::current_exe)
         })
         .as_ref()
         .map(|_| ())
         .map_err(Clone::clone)
+}
+
+fn load_replacements(
+    setting: Option<&std::ffi::OsStr>,
+    executable: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<HashMap<(ReplacementHash, &'static str), File>, String> {
+    if setting.and_then(|value| value.to_str()).is_some_and(off_value) {
+        tracing::info!("shader replacements: off (LARP_SHADER_REPLACE=off)");
+        return Ok(HashMap::new());
+    }
+    let dir = if let Some(dir) = setting.and_then(named_folder) {
+        Some(dir)
+    } else {
+        let exe = executable().map_err(|e| format!("the executable's folder is not known ({e})"))?;
+        folder(exe.parent().unwrap_or(Path::new(".")))
+    };
+    let Some(dir) = dir else {
+        tracing::info!("shader replacements: no default folder; using translated shaders");
+        return Ok(HashMap::new());
+    };
+    // Before the files load: an edit while reading changes this, so it fails closed.
+    let identity = folder_identity(&dir);
+    let files = read(&dir)?;
+    let _ = READ_IDENTITY.set(identity);
+    Ok(compact(files))
 }
 
 /// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
@@ -338,24 +351,10 @@ pub(super) fn missing_wide_variants() -> usize {
         .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
 }
 
-/// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
-/// [`switched_off`]), else the
-/// first that exists of [`candidates`].
-fn folder() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder) {
-        return Ok(dir);
-    }
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
-    let at = exe.parent().unwrap_or(Path::new("."));
+/// The first available default replacement folder beside the executable or in the build tree.
+fn folder(at: &Path) -> Option<PathBuf> {
     let looked = candidates(at);
-    let taken = first_folder(&looked).ok_or_else(|| {
-        let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
-        format!(
-            "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
-            looked.join(", ")
-        )
-    })?;
+    let taken = first_folder(&looked)?;
     // #2918: a set that lost, or that the search path never reached, was invisible.
     tracing::info!(folder = %taken.display(), "shader replacements: the folder taken");
     let cwd = std::env::current_dir().ok();
@@ -367,7 +366,7 @@ fn folder() -> Result<PathBuf, String> {
             "shader replacements: these other sets exist and are not the one taken"
         );
     }
-    Ok(taken)
+    Some(taken)
 }
 
 /// Where the replacements' folder is looked for, in order, from the
@@ -1279,6 +1278,19 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn a_package_without_replacements_uses_the_translator() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let package = std::env::temp_dir().join(format!("sixseven-package-{}-{unique}", std::process::id()));
+        let exe = package.join("extract").join("bin").join("sixseven.exe");
+
+        let replacements = super::load_replacements(None, || Ok(exe)).unwrap();
+        assert!(replacements.is_empty());
+
+        let explicit = package.join("missing");
+        assert!(super::load_replacements(Some(explicit.as_os_str()), || unreachable!()).is_err());
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {

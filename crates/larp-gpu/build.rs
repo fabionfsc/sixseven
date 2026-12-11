@@ -12,7 +12,13 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    cc::Build::new()
+    let mut compiler = cc::Build::new();
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // The legacy constructor also initializes mutexes on PCs whose
+        // MSVCP140 predates the VS 17.10 constexpr constructor.
+        compiler.define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None);
+    }
+    compiler
         .cpp(true)
         .std("c++17")
         .include("d3d12ma")
