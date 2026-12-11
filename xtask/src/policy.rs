@@ -151,6 +151,21 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
             vec!["application artwork must be a Windows icon of at most 64 KiB".to_owned()]
         };
     }
+    if path == "launcher/sixseven-graffiti.png" {
+        let valid_png = content.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR");
+        let dimensions = content.get(16..24).and_then(|bytes| {
+            let width = u32::from_be_bytes(bytes[..4].try_into().ok()?);
+            let height = u32::from_be_bytes(bytes[4..].try_into().ok()?);
+            Some((width, height))
+        });
+        return if valid_png && (33..=96 * 1024).contains(&content.len())
+            && dimensions.is_some_and(|(width, height)| (1..=512).contains(&width) && (1..=512).contains(&height))
+        {
+            Vec::new()
+        } else {
+            vec!["launcher background must be a PNG up to 512 pixels per side and 96 KiB".to_owned()]
+        };
+    }
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());

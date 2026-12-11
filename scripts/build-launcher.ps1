@@ -14,7 +14,8 @@ $out = Join-Path $repo 'target\launcher'
 New-Item -ItemType Directory -Force $out | Out-Null
 $exe = Join-Path $out 'sixlauncher.exe'
 $icon = Join-Path $repo 'launcher\sixseven.ico'
-& $csc -nologo "-win32icon:$icon" "-resource:$icon,SixSeven.Brand.ico" -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Xml.dll (Join-Path $repo 'launcher\Launcher.cs')
+$graffiti = Join-Path $repo 'launcher\sixseven-graffiti.png'
+& $csc -nologo "-win32icon:$icon" "-resource:$graffiti,SixSeven.Graffiti.png" -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Xml.dll (Join-Path $repo 'launcher\Launcher.cs')
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"
 if ($Test) {

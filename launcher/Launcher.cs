@@ -21,6 +21,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Globalization;
 using System.Reflection;
@@ -565,6 +567,12 @@ namespace SixSeven
         {
             string dir = s.Get("cache_dir", "");
             return dir.Length > 0 && Directory.Exists(dir) ? dir : "";
+        }
+
+        public static string RuntimeCacheDir(Store store)
+        {
+            string root = CacheDir(store);
+            return Path.Combine(root.Length == 0 ? DefaultCacheDir : root, "runtime36");
         }
 
         public static string FidelityFxDir(Store s)
@@ -1676,6 +1684,7 @@ namespace SixSeven
 
     class MainForm : ScaledForm
     {
+        readonly Bitmap graffiti = LoadGraffiti();
         readonly Store store = Store.Load();
         Card card;
         readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
@@ -1688,7 +1697,15 @@ namespace SixSeven
         MenuForm menu;
         Process game;          // the running title
         PreparationProcess preparation;
+        sealed class RuntimeOutput
+        {
+            public int OpenStreams = 2;
+            public string LastError;
+        }
+
         StreamWriter log;
+        RuntimeOutput runtimeOutput;
+        readonly Stopwatch outputDrain = new Stopwatch();
         string logPath = "";
         IntPtr window = IntPtr.Zero;
         bool quitting;
@@ -1699,9 +1716,7 @@ namespace SixSeven
         readonly bool prepareOnly;
 
         // Arguments: --game <folder or executable> sets the game folder; --play starts at once
-        // with the saved settings (for a shortcut that skips this window); --prepare translates the
-        // shaders and compiles the pipelines with the saved settings, then closes without starting
-        // the game.
+        // with the saved settings; --prepare checks the runtime configuration without starting the title.
         public MainForm(string[] args, bool startupCheck)
         {
             string gameSelectionError = null;
@@ -1725,21 +1740,9 @@ namespace SixSeven
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
             const int w = 600, x = 28;
-            int titleX = x;
-            Bitmap image = HeaderLogo();
-            if (image != null)
-            {
-                PictureBox logo = new PictureBox();
-                logo.Location = new Point(x, 18);
-                logo.Size = new Size(36, 36);
-                logo.SizeMode = PictureBoxSizeMode.Zoom;
-                logo.Image = image;
-                logo.Disposed += delegate { image.Dispose(); };
-                Controls.Add(logo);
-                titleX += 46;
-            }
+            DoubleBuffered = true;
             Label head = Theme.Label("SixSeven", Theme.Head, Theme.Text);
-            head.Location = new Point(titleX, 18);
+            head.Location = new Point(x, 18);
             Label sub = Theme.Label("Runs your own copy of the title. No game files are included.", Theme.Small, Theme.Dim);
             sub.Location = new Point(x + 2, 56);
             int y = 88;
@@ -1819,14 +1822,54 @@ namespace SixSeven
             panel.Fill();
         }
 
-        static Bitmap HeaderLogo()
+        static Bitmap LoadGraffiti()
         {
-            using (Stream source = typeof(MainForm).Assembly.GetManifestResourceStream("SixSeven.Brand.ico"))
+            using (Stream source = typeof(MainForm).Assembly.GetManifestResourceStream("SixSeven.Graffiti.png"))
             {
                 if (source == null) return null;
-                using (Icon icon = new Icon(source, 48, 48))
-                    return icon.ToBitmap();
+                using (Image image = Image.FromStream(source))
+                    return new Bitmap(image);
             }
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            base.OnPaintBackground(e);
+            if (graffiti == null || SystemInformation.HighContrast) return;
+
+            float scale = Scaling.Dpi / 96f;
+            int width = (int)Math.Round(320 * scale);
+            int height = Math.Max(1, width * graffiti.Height / graffiti.Width);
+            Point scroll = AutoScrollPosition;
+            int top = scroll.Y - height / 5;
+            var bounds = new Rectangle(scroll.X - (int)(48 * scale), top, width, height);
+            if (!e.ClipRectangle.IntersectsWith(bounds)) return;
+
+            GraphicsState state = e.Graphics.Save();
+            try
+            {
+                e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                using (var ink = new ImageAttributes())
+                {
+                    ink.SetColorMatrix(new ColorMatrix { Matrix33 = 0.32f });
+                    e.Graphics.DrawImage(graffiti, bounds, 0, 0, graffiti.Width, graffiti.Height, GraphicsUnit.Pixel, ink);
+                }
+                int fadeTop = scroll.Y + (int)(42 * scale);
+                int bottom = bounds.Bottom;
+                if (bottom > fadeTop)
+                {
+                    var fadeArea = Rectangle.FromLTRB(bounds.Left, fadeTop, bounds.Right, bottom);
+                    using (var fade = new LinearGradientBrush(fadeArea, Color.FromArgb(0, BackColor), BackColor, 90f))
+                        e.Graphics.FillRectangle(fade, fadeArea);
+                }
+            }
+            finally { e.Graphics.Restore(state); }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && graffiti != null) graffiti.Dispose();
+            base.Dispose(disposing);
         }
 
         TextBox PathRow(string label, int x, int y, int w, Action pick)
@@ -1851,7 +1894,8 @@ namespace SixSeven
             string sl = Settings.StreamlineDir(store);
             streamlineBox.Text = sl.Length > 0 ? sl : "(not set: no DLSS)";
             string cache = Settings.CacheDir(store);
-            cacheBox.Text = cache.Length > 0 ? cache : "(default: " + Settings.DefaultCacheDir + ")";
+            string runtimeCache = Settings.RuntimeCacheDir(store);
+            cacheBox.Text = cache.Length > 0 ? runtimeCache : "(default: " + runtimeCache + ")";
         }
 
         void FirstStart()
@@ -1944,7 +1988,7 @@ namespace SixSeven
         {
             using (FolderBrowserDialog d = new FolderBrowserDialog())
             {
-                d.Description = "A folder for SixSeven's caches (translated shaders, pipelines: several GB). They are made again there on the next start (once). The old folder (" + Settings.DefaultCacheDir + " unless changed before) can then be deleted by hand. Choose the default folder to go back.";
+                d.Description = "Choose a cache location with several GB free. SixSeven stores translated shaders and compiled pipelines in runtime36 under the selected folder.";
                 d.ShowNewFolderButton = true;
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 string chosen = Path.GetFullPath(d.SelectedPath);
@@ -2134,8 +2178,7 @@ namespace SixSeven
                 string value;
                 if (launch.TryGetValue("SIXSEVEN_" + key, out value)) runtime["LARP_" + key] = value;
             }
-            string cache = Settings.CacheDir(store);
-            runtime["LARP_CACHE_DIR"] = Path.Combine(cache.Length == 0 ? Path.Combine(Store.Dir, "cache") : cache, "runtime36");
+            runtime["LARP_CACHE_DIR"] = Settings.RuntimeCacheDir(store);
             string resolution = store.Get("resolution", "1440");
             runtime["LARP_RESOLUTION"] = resolution == "4k" ? "3840x2160" : resolution == "1080" ? "1920x1080" : "2560x1440";
             string display;
@@ -2337,24 +2380,38 @@ namespace SixSeven
                     ? " --card-budget " + budget : "";
                 p2.StartInfo = Info(RuntimeExecutable, "run " + QuotePath(exe) + " --console " + console + budgetArgument + " --execute", here, env);
                 StreamWriter w = log;
+                RuntimeOutput output = new RuntimeOutput();
+                runtimeOutput = output;
+                outputDrain.Reset();
                 DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
                 {
-                    if (e.Data == null) return;
+                    if (e.Data == null)
+                    {
+                        Interlocked.Decrement(ref output.OpenStreams);
+                        return;
+                    }
                     string key = GameKeyFromLog(e.Data);
-                    if (key != null) Ui(delegate { GameKey(key); });
-                    lock (w) { try { w.WriteLine(e.Data); } catch (ObjectDisposedException) { } }
+                    if (key != null) Ui(delegate { if (game == p2) GameKey(key); });
+                    lock (w)
+                    {
+                        if (e.Data.StartsWith("Error: ", StringComparison.Ordinal)) output.LastError = e.Data.Substring(7);
+                        try { w.WriteLine(e.Data); }
+                        catch (ObjectDisposedException) { }
+                        catch (IOException) { }
+                    }
                 };
                 p2.OutputDataReceived += on;
                 p2.ErrorDataReceived += on;
                 p2.Start();
-                p2.BeginOutputReadLine(); p2.BeginErrorReadLine();
                 game = p2;
+                p2.BeginOutputReadLine(); p2.BeginErrorReadLine();
                 SetPriority();
                 window = IntPtr.Zero;
                 watch.Start();
             }
             catch (Exception e)
             {
+                EndProcess(game);
                 BackToLauncher("The title could not be started: " + e.Message);
             }
         }
@@ -2366,29 +2423,12 @@ namespace SixSeven
             if (menu != null) { menu.Close(); menu = null; }
             if (game != null) { try { game.Dispose(); } catch (Exception) { } game = null; }
             if (log != null) { lock (log) { log.Dispose(); } log = null; }
+            runtimeOutput = null;
             window = IntPtr.Zero;
             status.Text = text;
             panel.Fill();
             Show();
             Activate();
-        }
-
-        // The last "Error: ..." line the game wrote, with a space in front; "" if none.
-        string LastError()
-        {
-            try
-            {
-                string found = "";
-                using (FileStream f = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                using (StreamReader r = new StreamReader(f))
-                {
-                    string line;
-                    while ((line = r.ReadLine()) != null)
-                        if (line.StartsWith("Error: ", StringComparison.Ordinal)) found = line.Substring(7);
-                }
-                return found.Length > 0 ? "\n\n" + found + "\n\n" : "";
-            }
-            catch (Exception) { return ""; }
         }
 
         // ---- while the title runs (every 40 ms) ----
@@ -2398,20 +2438,30 @@ namespace SixSeven
             if (game == null) return;
             if (game.HasExited)
             {
-                int code = 0;
-                try { game.WaitForExit(); code = game.ExitCode; } catch (InvalidOperationException) { }
+                // A child process may still hold a redirected pipe open.
+                // Give queued lines time to arrive without blocking the UI.
+                if (!outputDrain.IsRunning) outputDrain.Start();
+                if (runtimeOutput != null && Interlocked.CompareExchange(ref runtimeOutput.OpenStreams, 0, 0) > 0
+                    && outputDrain.ElapsedMilliseconds < 750) return;
+                int code = game.ExitCode;
+                string lastError = "";
                 if (log != null)
                 {
                     try
                     {
-                        lock (log) log.WriteLine("# runtime_exit_utc={0}; exit_code=0x{1:X8}",
-                            DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture), code);
+                        lock (log)
+                        {
+                            log.WriteLine("# runtime_exit_utc={0}; exit_code=0x{1:X8}",
+                                DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture), code);
+                            if (runtimeOutput != null && !string.IsNullOrEmpty(runtimeOutput.LastError))
+                                lastError = "\n\n" + runtimeOutput.LastError + "\n\n";
+                        }
                     }
                     catch (IOException) { }
                 }
                 if (quitting) { Application.Exit(); return; }
                 BackToLauncher(window == IntPtr.Zero
-                    ? "The title ended before its window appeared (code " + code + ")." + LastError() + " The rest is at the end of the newest log (Logs)."
+                    ? "The title ended before its window appeared (code " + code + ")." + lastError + " The rest is at the end of the newest log (Logs)."
                     : "The title ended (code " + code + "). Log: " + Path.GetFileName(logPath));
                 return;
             }
