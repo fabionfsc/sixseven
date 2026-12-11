@@ -2,6 +2,11 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.35
+
+- Use the original FidelityFX prepare descriptor and camera extension when the installed provider rejects the newer descriptor (`01ad7c`).
+- Add UTC timestamps and runtime frame IDs to both performance CSVs. Record texture upload decisions, FidelityFX prepare failures, and generation callback outcomes (`b2d11f`).
+
 ## v0.1.0-preview.34
 
 - Apply the Series S profile before AMD FSR 3 Frame Generation starts, show FidelityFX file status separately, and keep the two Windows SDK DLLs out of the title shader inventory (`c44b24`).
