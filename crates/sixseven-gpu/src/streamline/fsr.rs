@@ -42,6 +42,8 @@ const FRAMEGEN: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 const CREATE_FRAMEGENERATION: u64 = 0x0002_0001;
 const CONFIGURE_FRAMEGENERATION: u64 = 0x0002_0002;
+const DISPATCH_PREPARE: u64 = 0x0002_0004;
+const DISPATCH_PREPARE_CAMERA: u64 = 0x0002_000a;
 const DISPATCH_PREPARE_V2: u64 = 0x0002_000c;
 const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000e;
 /// `ffxCreateContextDescFrameGenerationHudless` (a header and one format, laid
@@ -57,7 +59,9 @@ const FRAMEGENERATION_VERSION: u32 = (4 << 22) | 2;
 /// `ERROR_PARAMETER` before it makes anything, and SDK 2.3.0's takes 3.1.5 to
 /// 3.1.7; what we fill in is the same in all of them.
 const SWAPCHAIN_VERSIONS: [u32; 2] = [4 << 22, (3 << 22) | (1 << 12) | 7];
+const UNKNOWN_DESC_TYPE: u32 = 2;
 const ERROR_PARAMETER: u32 = 6;
+const UNSUPPORTED_DESC_TYPE: u32 = 7;
 
 // Frame generation context creation flags.
 const FG_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
@@ -229,7 +233,7 @@ struct ConfigureFrameGeneration {
 }
 
 #[repr(C)]
-struct PrepareV2 {
+struct Prepare {
     header: Header,
     frame_id: u64,
     flags: u32,
@@ -245,10 +249,64 @@ struct PrepareV2 {
     view_space_to_meters_factor: f32,
     depth: Resource,
     motion_vectors: Resource,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CameraVectors {
     camera_position: [f32; 3],
     camera_up: [f32; 3],
     camera_right: [f32; 3],
     camera_forward: [f32; 3],
+}
+
+#[repr(C)]
+struct PrepareV2 {
+    common: Prepare,
+    camera: CameraVectors,
+}
+
+#[repr(C)]
+struct PrepareCamera {
+    header: Header,
+    camera: CameraVectors,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepareApi {
+    Legacy,
+    V2,
+}
+
+fn dispatch_prepare(
+    api: &mut Option<PrepareApi>,
+    prepare: &mut PrepareV2,
+    mut dispatch: impl FnMut(*const Header) -> u32,
+) -> u32 {
+    prepare.common.header = Header::new(DISPATCH_PREPARE_V2);
+    if *api != Some(PrepareApi::Legacy) {
+        let code = dispatch((&raw const *prepare).cast());
+        if code == OK {
+            *api = Some(PrepareApi::V2);
+        }
+        if api.is_some() || !matches!(code, UNKNOWN_DESC_TYPE | ERROR_PARAMETER | UNSUPPORTED_DESC_TYPE) {
+            return code;
+        }
+    }
+    // SDK 2.0's FSR 3.1 provider uses the original prepare followed by a
+    // separate camera description. It rejects PrepareV2 with error 6.
+    let mut camera = PrepareCamera {
+        header: Header::new(DISPATCH_PREPARE_CAMERA),
+        camera: prepare.camera,
+    };
+    prepare.common.header = Header { kind: DISPATCH_PREPARE, next: (&raw mut camera).cast() };
+    let code = dispatch((&raw const prepare.common).cast());
+    prepare.common.header.next = std::ptr::null_mut();
+    if code == OK && api.is_none() {
+        *api = Some(PrepareApi::Legacy);
+        tracing::info!("FSR 3 frame generation: using the SDK's original prepare descriptor with camera data");
+    }
+    code
 }
 
 type Context = *mut c_void;
@@ -277,6 +335,9 @@ static ON: AtomicBool = AtomicBool::new(false);
 static PRESENTS_ON: AtomicU64 = AtomicU64::new(0);
 static PRESENTS_OFF: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+static PREPARE_FAILURES: AtomicU64 = AtomicU64::new(0);
+static GENERATE_CALLBACKS_OK: AtomicU64 = AtomicU64::new(0);
+static GENERATE_CALLBACKS_FAILED: AtomicU64 = AtomicU64::new(0);
 /// Presents with frame generation on given the colour without the interface.
 static HUDLESS_GIVEN: AtomicU64 = AtomicU64::new(0);
 
@@ -293,6 +354,7 @@ struct Live {
     /// interface (unknown: none was known).
     framegen: Option<(Box<Context>, [u32; 2], [u32; 2], DXGI_FORMAT, u32, DXGI_FORMAT)>,
     frame_id: u64,
+    prepare_api: Option<PrepareApi>,
     /// The frame generation context could not be made for these sizes.
     refused: Option<([u32; 2], [u32; 2])>,
     /// The generation rectangle (`SIXSEVEN_FG_RECT`; the whole back buffer by default).
@@ -455,7 +517,7 @@ pub(crate) fn swap_chain(
             return None;
         }
     };
-    *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, refused: None, bars: super::fg_rect::Bars::new() });
+    *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, prepare_api: None, refused: None, bars: super::fg_rect::Bars::new() });
     SWAP_CHAIN.store(true, Release);
     // The colour without the interface is copied in front of the title's interface composite, as for DLSS
     // Frame Generation (`SIXSEVEN_FRAMEGEN_HUDLESS=0`: not).
@@ -465,7 +527,7 @@ pub(crate) fn swap_chain(
         width = desc.Width,
         height = desc.Height,
         format = desc.Format.0,
-        api = %format_args!("{}.{}.{}", api >> 22, (api >> 12) & 0x3ff, api & 0xfff),
+        requested_api = %format_args!("{}.{}.{}", api >> 22, (api >> 12) & 0x3ff, api & 0xfff),
         "FSR 3 frame generation: our swap chain is FidelityFX's frame interpolation swap chain"
     );
     Some(swap_chain)
@@ -513,6 +575,7 @@ fn retire(ffx: &Ffx, live: &mut Live) -> bool {
         (ffx.destroy)(&mut *context, std::ptr::null());
     }
     live.refused = None;
+    live.prepare_api = None;
     ON.store(false, Relaxed);
     true
 }
@@ -521,7 +584,25 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
     let Some(ffx) = FFX.get() else { return 1 };
     // SAFETY: `user` is the boxed frame generation context the configuration
     // named; `params` the swap chain's dispatch description.
-    unsafe { (ffx.dispatch)(user.cast(), params) }
+    let code = unsafe { (ffx.dispatch)(user.cast(), params) };
+    if code == OK {
+        GENERATE_CALLBACKS_OK.fetch_add(1, Relaxed);
+    } else {
+        let count = GENERATE_CALLBACKS_FAILED.fetch_add(1, Relaxed) + 1;
+        if count.is_power_of_two() {
+            tracing::warn!(code, count, "FidelityFX frame generation callback failed");
+        }
+    }
+    code
+}
+
+pub(crate) fn telemetry() -> [u64; 4] {
+    [
+        PREPARE_FAILURES.load(Relaxed),
+        GENERATE_CALLBACKS_OK.load(Relaxed),
+        GENERATE_CALLBACKS_FAILED.load(Relaxed),
+        u64::from(ON.load(Relaxed)),
+    ]
 }
 
 /// Into `list` (the last list before our Present, on the same queue): with a
@@ -632,30 +713,35 @@ pub(crate) fn before_present(
         let (depth_desc, motion_desc) = unsafe { (inputs.depth.0.GetDesc(), inputs.motion.0.GetDesc()) };
         live.bars.note(size, [depth_desc.Width as u32, depth_desc.Height], [motion_desc.Width as u32, motion_desc.Height]);
         let mut prepare = PrepareV2 {
-            header: Header::new(DISPATCH_PREPARE_V2),
-            frame_id,
-            flags: debug,
-            command_list: list.as_raw(),
-            render_size: camera.render.into(),
-            jitter_offset: Floats { x: camera.jitter[0], y: camera.jitter[1] },
-            motion_vector_scale: Floats { x: camera.motion_scale[0], y: camera.motion_scale[1] },
-            frame_time_delta: inputs.frame_ms,
-            reset: camera.reset,
-            // As the title gives them to its upscaler (FidelityFX's terms).
-            camera_near: camera.near,
-            camera_far: camera.far,
-            camera_fov_angle_vertical: camera.fov_y,
-            view_space_to_meters_factor: 1.0,
-            depth,
-            motion_vectors: motion,
-            camera_position: [0.0; 3],
-            camera_up: [0.0, 1.0, 0.0],
-            camera_right: [1.0, 0.0, 0.0],
-            camera_forward: [0.0, 0.0, 1.0],
+            common: Prepare {
+                header: Header::new(DISPATCH_PREPARE_V2),
+                frame_id,
+                flags: debug,
+                command_list: list.as_raw(),
+                render_size: camera.render.into(),
+                jitter_offset: Floats { x: camera.jitter[0], y: camera.jitter[1] },
+                motion_vector_scale: Floats { x: camera.motion_scale[0], y: camera.motion_scale[1] },
+                frame_time_delta: inputs.frame_ms,
+                reset: camera.reset,
+                camera_near: camera.near,
+                camera_far: camera.far,
+                camera_fov_angle_vertical: camera.fov_y,
+                view_space_to_meters_factor: 1.0,
+                depth,
+                motion_vectors: motion,
+            },
+            camera: CameraVectors {
+                camera_position: [0.0; 3],
+                camera_up: [0.0, 1.0, 0.0],
+                camera_right: [1.0, 0.0, 0.0],
+                camera_forward: [0.0, 0.0, 1.0],
+            },
         };
-        // SAFETY: our context and a filled description of live textures in
-        // the states they are in when `list` runs.
-        let code = unsafe { (ffx.dispatch)(&mut **context, (&raw mut prepare).cast()) };
+        let code = dispatch_prepare(&mut live.prepare_api, &mut prepare, |desc| {
+            // SAFETY: the live context, descriptor chain, and textures
+            // are valid for the duration of the call.
+            unsafe { (ffx.dispatch)(&mut **context, desc) }
+        });
         if code == OK {
             prepared = true;
             once!(
@@ -678,7 +764,19 @@ pub(crate) fn before_present(
             );
         } else {
             FAILED.fetch_add(1, Relaxed);
-            once!(warn, code, "FSR 3 frame generation: the prepare dispatch failed");
+            let count = PREPARE_FAILURES.fetch_add(1, Relaxed) + 1;
+            if count.is_power_of_two() {
+                tracing::warn!(
+                    code, count, frame_id, api = ?live.prepare_api,
+                    render = ?camera.render, back_buffer = ?size,
+                    depth = ?[depth_desc.Width, u64::from(depth_desc.Height)],
+                    depth_format = depth_desc.Format.0, depth_state = inputs.depth.1,
+                    motion = ?[motion_desc.Width, u64::from(motion_desc.Height)],
+                    motion_format = motion_desc.Format.0, motion_state = inputs.motion.1,
+                    camera_flags = camera.flags, near = camera.near, far = camera.far, fov = camera.fov_y,
+                    "FSR 3 frame generation: the prepare dispatch failed"
+                );
+            }
         }
     }
     let on = prepared && wanted;
@@ -898,12 +996,63 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ConfigureFrameGeneration, generation_rect), 120);
         assert_eq!(std::mem::offset_of!(ConfigureFrameGeneration, frame_id), 136);
         assert_eq!(size_of::<ConfigureFrameGeneration>(), 144);
-        assert_eq!(std::mem::offset_of!(PrepareV2, command_list), 32);
-        assert_eq!(std::mem::offset_of!(PrepareV2, frame_time_delta), 64);
-        assert_eq!(std::mem::offset_of!(PrepareV2, camera_near), 72);
-        assert_eq!(std::mem::offset_of!(PrepareV2, depth), 88);
-        assert_eq!(std::mem::offset_of!(PrepareV2, camera_position), 184);
+        assert_eq!(std::mem::offset_of!(Prepare, command_list), 32);
+        assert_eq!(std::mem::offset_of!(Prepare, frame_time_delta), 64);
+        assert_eq!(std::mem::offset_of!(Prepare, camera_near), 72);
+        assert_eq!(std::mem::offset_of!(Prepare, depth), 88);
+        assert_eq!(size_of::<Prepare>(), 184);
+        assert_eq!(std::mem::offset_of!(PrepareCamera, camera), 16);
+        assert_eq!(size_of::<PrepareCamera>(), 64);
+        assert_eq!(std::mem::offset_of!(PrepareV2, camera), 184);
         assert_eq!(size_of::<PrepareV2>(), 232);
+    }
+
+    #[test]
+    fn sdk_20_prepare_falls_back_once_with_its_camera_extension() {
+        let mut prepare = PrepareV2 {
+            common: Prepare {
+                header: Header::new(DISPATCH_PREPARE_V2), frame_id: 42, flags: 0,
+                command_list: std::ptr::null_mut(), render_size: [1280, 720].into(),
+                jitter_offset: Floats { x: 0.0, y: 0.0 },
+                motion_vector_scale: Floats { x: 1280.0, y: 720.0 },
+                frame_time_delta: 16.0, reset: false, camera_near: 0.1, camera_far: 1000.0,
+                camera_fov_angle_vertical: 1.0, view_space_to_meters_factor: 1.0,
+                depth: Resource::NONE, motion_vectors: Resource::NONE,
+            },
+            camera: CameraVectors {
+                camera_position: [0.0; 3], camera_up: [0.0, 1.0, 0.0],
+                camera_right: [1.0, 0.0, 0.0], camera_forward: [0.0, 0.0, 1.0],
+            },
+        };
+        let mut api = None;
+        let mut calls = Vec::new();
+        for _ in 0..2 {
+            assert_eq!(dispatch_prepare(&mut api, &mut prepare, |header| {
+                // SAFETY: dispatch_prepare passes the header of a live descriptor.
+                let header = unsafe { &*header };
+                calls.push(header.kind);
+                if header.kind == DISPATCH_PREPARE_V2 {
+                    return ERROR_PARAMETER;
+                }
+                // SAFETY: dispatch_prepare passes a live PrepareCamera for the original ABI.
+                let camera = unsafe { &*header.next.cast::<PrepareCamera>() };
+                assert_eq!(camera.header.kind, DISPATCH_PREPARE_CAMERA);
+                assert_eq!(camera.camera.camera_up, [0.0, 1.0, 0.0]);
+                OK
+            }), OK);
+        }
+        assert_eq!(api, Some(PrepareApi::Legacy));
+        assert_eq!(calls, [DISPATCH_PREPARE_V2, DISPATCH_PREPARE, DISPATCH_PREPARE]);
+
+        let mut api = None;
+        assert_eq!(dispatch_prepare(&mut api, &mut prepare, |header| {
+            // SAFETY: dispatch_prepare passes the header of a live descriptor.
+            let header = unsafe { &*header };
+            assert_eq!(header.kind, DISPATCH_PREPARE_V2);
+            assert!(header.next.is_null());
+            OK
+        }), OK);
+        assert_eq!(api, Some(PrepareApi::V2));
     }
 
     #[test]
