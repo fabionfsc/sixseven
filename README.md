@@ -2,7 +2,7 @@
 
 SixSeven is an experimental Windows x64 compatibility layer descended from VIctory.
 
-[Latest release](https://github.com/fabionfsc/sixseven/releases/tag/v0.1.0-preview.35) · [Changelog](CHANGELOG.md) · [Launcher guide](launcher/README.txt)
+[Latest release](https://github.com/fabionfsc/sixseven/releases/tag/v0.1.0-preview.36) · [Changelog](CHANGELOG.md) · [Launcher guide](launcher/README.txt)
 
 ## Start
 
@@ -10,7 +10,7 @@ Extract the release, open `sixlauncher.exe`, select your own copy of the title a
 
 Use Windows x64 and a Direct3D 12 adapter with Shader Model 6.6 and enhanced barriers. Keep the Windows page file enabled. For systems under memory pressure, start with the launcher’s 1080p profile.
 
-Press **F9** in game for performance and **F10** for settings and controls on the Preview 36 branch. The launcher can collect optional performance CSVs alongside its logs.
+Press **F9** in game for performance and **F10** for settings and controls. The launcher can collect optional performance CSVs alongside its logs.
 
 ## Build
 

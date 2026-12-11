@@ -16,7 +16,8 @@ Settings
   Preview 36 imports saved keyboard bindings into controls.ini on first launch.
 - Optional DLSS needs the NVIDIA Streamline libraries. Optional AMD FSR
   Frame Generation needs the signed FidelityFX loader and frame-generation
-  DLLs. Select their folder with Locate FidelityFX files in the launcher.
+  DLLs. When DLSS upscaling is off, include the FidelityFX upscaler DLL
+  as well. Select their folder with Locate FidelityFX files in the launcher.
 - Cache files are in %LOCALAPPDATA%\SixSeven\cache\runtime36 or the same
   runtime36 subfolder of the custom cache location.
 - Saves stay in the selected profile's data directory.

@@ -585,6 +585,12 @@ namespace SixSeven
             catch (ArgumentException) { return false; }
         }
 
+        public static bool FidelityFxUpscalerPresent(string dir)
+        {
+            try { return File.Exists(Path.Combine(dir, "amd_fidelityfx_upscaler_dx12.dll")); }
+            catch (ArgumentException) { return false; }
+        }
+
         public static bool DlssUsable(Store s, Card card)
         {
             return card.Rtx && StreamlineDir(s).Length > 0;
@@ -1162,10 +1168,14 @@ namespace SixSeven
             switch (mode)
             {
                 case "fsr":
-                    bool found = Settings.FidelityFxFilesPresent(Settings.FidelityFxDir(store));
-                    fidelityFxStatus.Text = found ? "FidelityFX files found" : "FidelityFX files missing";
-                    fidelityFxStatus.ForeColor = found ? Theme.Good : Theme.Accent;
-                    frameGenerationHelp.Text = "Adds one generated frame between rendered frames.";
+                    string folder = Settings.FidelityFxDir(store);
+                    bool effects = Settings.FidelityFxFilesPresent(folder);
+                    bool dlss = Settings.DlssUsable(store, card) && store.Get("dlss", "balanced") != "off";
+                    bool ready = effects && (dlss || Settings.FidelityFxUpscalerPresent(folder));
+                    fidelityFxStatus.Text = ready ? "FidelityFX files found" : effects ? "FidelityFX upscaler missing" : "FidelityFX files missing";
+                    fidelityFxStatus.ForeColor = ready ? Theme.Good : Theme.Accent;
+                    frameGenerationHelp.Text = dlss ? "Uses motion data from DLSS upscaling."
+                        : "Uses FidelityFX upscaling. Needs all three FidelityFX DirectX 12 DLLs.";
                     break;
                 case "lossless":
                     frameGenerationHelp.Text = "Start the Lossless Scaling app separately and enable LSFG there.";
@@ -1190,7 +1200,7 @@ namespace SixSeven
                 if (dialog.ShowDialog(FindForm()) != DialogResult.OK) return;
                 if (!Settings.FidelityFxFilesPresent(dialog.SelectedPath))
                 {
-                    MessageBox.Show(FindForm(), "Choose the folder containing both AMD FidelityFX DirectX 12 DLLs.", "FidelityFX files missing", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(FindForm(), "Choose the folder containing the AMD FidelityFX loader and frame generation DLLs.", "FidelityFX files missing", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
                 store.Set("fidelityfx_dir", dialog.SelectedPath);
@@ -2146,14 +2156,30 @@ namespace SixSeven
             {
                 runtime["LARP_UPSCALER"] = "dlss";
                 runtime["LARP_UPSCALER_SCALE"] = dlss == "dlaa" ? "native" : dlss;
-                runtime["LARP_DLSS_PATH"] = launch["SIXSEVEN_STREAMLINE_DIR"];
+                string streamline;
+                if (launch.TryGetValue("SIXSEVEN_STREAMLINE_DIR", out streamline))
+                {
+                    runtime["LARP_DLSS_PATH"] = streamline;
+                    runtime["LARP_STREAMLINE_DIR"] = streamline;
+                }
             }
             runtime["LARP_FRAME_GENERATION"] = "off";
             if (launch.ContainsKey("SIXSEVEN_FSR_FRAMEGEN"))
             {
-                runtime["LARP_FRAME_GENERATION"] = "2x";
-                runtime["LARP_FRAME_GENERATOR"] = "fsr";
-                runtime["LARP_FSR_PATH"] = Settings.FidelityFxDir(store);
+                string fidelityFx = Settings.FidelityFxDir(store);
+                bool hasDlss = runtime["LARP_UPSCALER"] == "dlss";
+                if (Settings.FidelityFxFilesPresent(fidelityFx) &&
+                    (hasDlss || Settings.FidelityFxUpscalerPresent(fidelityFx)))
+                {
+                    runtime["LARP_FSR_PATH"] = fidelityFx;
+                    runtime["LARP_FRAME_GENERATION"] = "2x";
+                    runtime["LARP_FRAME_GENERATOR"] = "fsr";
+                    if (!hasDlss)
+                    {
+                        runtime["LARP_UPSCALER"] = "fsr";
+                        runtime["LARP_UPSCALER_SCALE"] = "quality";
+                    }
+                }
             }
             else if (launch.ContainsKey("SIXSEVEN_FRAMEGEN"))
             {
@@ -2352,8 +2378,6 @@ namespace SixSeven
         {
             try
             {
-                // The game's output is read to its end first.
-                if (game != null) game.WaitForExit();
                 string found = "";
                 using (FileStream f = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 using (StreamReader r = new StreamReader(f))
@@ -2375,7 +2399,7 @@ namespace SixSeven
             if (game.HasExited)
             {
                 int code = 0;
-                try { code = game.ExitCode; } catch (InvalidOperationException) { }
+                try { game.WaitForExit(); code = game.ExitCode; } catch (InvalidOperationException) { }
                 if (log != null)
                 {
                     try

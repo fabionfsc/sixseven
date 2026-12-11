@@ -164,7 +164,24 @@ namespace SixSeven
                     Check(status.Text == "FidelityFX files missing", "One DLL is insufficient.");
                     File.WriteAllText(Path.Combine(folder, "amd_fidelityfx_framegeneration_dx12.dll"), "");
                     panel.Fill();
-                    Check(status.Visible && status.Text == "FidelityFX files found", "Both DLLs must make the readiness status visible.");
+                    Check(status.Text == "FidelityFX upscaler missing", "Frame generation without DLSS also needs the FidelityFX upscaler.");
+                    var settings = Settings.Environment_(store, card);
+                    Check(MainForm.RuntimeEnvironment(store, settings)["LARP_FRAME_GENERATION"] == "off",
+                        "Missing motion-input support must keep FSR generation off.");
+                    File.WriteAllText(Path.Combine(folder, "amd_fidelityfx_upscaler_dx12.dll"), "");
+                    panel.Fill();
+                    Check(status.Visible && status.Text == "FidelityFX files found", "All three DLLs must make the readiness status visible.");
+                    var runtime = MainForm.RuntimeEnvironment(store, settings);
+                    Check(runtime["LARP_UPSCALER"] == "fsr" && runtime["LARP_FRAME_GENERATOR"] == "fsr"
+                        && runtime["LARP_FRAME_GENERATION"] == "2x", "Standalone FSR must enable its upscaler for motion inputs.");
+                    File.Delete(Path.Combine(folder, "amd_fidelityfx_upscaler_dx12.dll"));
+                    File.WriteAllText(Path.Combine(folder, "sl.interposer.dll"), "");
+                    store.Set("streamline_dir", folder);
+                    store.Set("dlss", "quality");
+                    runtime = MainForm.RuntimeEnvironment(store, Settings.Environment_(store, card));
+                    Check(runtime["LARP_UPSCALER"] == "dlss" && runtime["LARP_FRAME_GENERATOR"] == "fsr"
+                        && runtime["LARP_FRAME_GENERATION"] == "2x" && runtime["LARP_STREAMLINE_DIR"] == folder,
+                        "With DLSS, two FidelityFX DLLs suffice and the Streamline folder reaches the runtime.");
                     Check(Settings.Environment_(store, card)["SIXSEVEN_FIDELITYFX_DIR"] == folder,
                         "The same selected SDK folder must reach the runtime.");
                     store.Set("framegen", "0");
@@ -232,8 +249,7 @@ namespace SixSeven
             Check(runtime["LARP_RESOLUTION"] == "1920x1080" && runtime["LARP_FRAME_RATE"] == "40"
                 && runtime["LARP_TEXTURE_DETAIL"] == "1 level down" && runtime["LARP_DISPLAY_MODE"] == "windowed",
                 "The runtime must receive the picture settings in its native format.");
-            Check(runtime["LARP_FRAME_GENERATION"] == "2x" && runtime["LARP_FRAME_GENERATOR"] == "fsr"
-                && runtime["LARP_UPSCALER"] == "off", "FSR generation must be independent of DLSS upscaling.");
+            Check(runtime["LARP_UPSCALER"] == "off", "The title keeps its upscaler when there is no usable SDK.");
             Check(runtime["LARP_BENCH_CSV"] == "capture.csv" && runtime["LARP_EXPOSURE"] == "0.5",
                 "Capture and explicit runtime switches must reach the process.");
         }

@@ -586,6 +586,7 @@ struct PresentTiming {
     counts: [u64; PRESENT_OUTCOME_LABELS.len()],
     accepted_per_second: Option<f64>,
     longest_gap_ms: Option<f64>,
+    observed_frame_ms: f64,
     occluded_frame_ms: f64,
     occluded_frame_time_pct: Option<f64>,
     last_frame_end_ms: Option<f64>,
@@ -599,7 +600,8 @@ impl PresentTiming {
         (attempts != 0).then(|| self.counts[PresentOutcome::Occluded as usize] as f64 * 100.0 / attempts as f64)
     }
 
-    fn record(&mut self, frame: &Frame, outcome: PresentOutcome) {
+    fn record(&mut self, frame: &Frame, outcome: PresentOutcome) -> bool {
+        self.observed_frame_ms += frame.frame_ms;
         self.counts[outcome as usize] += 1;
         if matches!(outcome, PresentOutcome::Occluded) {
             self.occluded_frame_ms += frame.frame_ms;
@@ -614,6 +616,7 @@ impl PresentTiming {
             self.run_without_accept_ms += frame.frame_ms;
             self.longest_run_without_accept_ms = self.longest_run_without_accept_ms.max(self.run_without_accept_ms);
         }
+        gap
     }
 }
 
@@ -658,13 +661,17 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
         times.push(frame.frame_ms);
         if let Some(outcome) = frame.present {
             let presents = presents.get_or_insert_with(PresentTiming::default);
-            presents.record(frame, outcome);
+            if presents.record(frame, outcome) {
+                last_accepted = None;
+            }
             if matches!(outcome, PresentOutcome::Accepted)
                 && let Some(previous) = last_accepted.replace(frame.elapsed_ms)
             {
                 let gap = frame.elapsed_ms - previous;
                 presents.longest_gap_ms = Some(presents.longest_gap_ms.map_or(gap, |old| old.max(gap)));
             }
+        } else {
+            last_accepted = None;
         }
         if let Some(recorded) = frame.draws {
             draws = Some(draws.unwrap_or(0).saturating_add(recorded));
@@ -710,7 +717,7 @@ fn timing(frames: &[Frame], start: f64, end: f64) -> Result<Timing> {
     let count = times.len();
     ensure!(count > 0, "no frames in the selected interval");
     if let Some(presents) = &mut presents {
-        let elapsed = times.iter().sum::<f64>();
+        let elapsed = presents.observed_frame_ms;
         if elapsed > 0.0 {
             presents.accepted_per_second = Some(presents.counts[PresentOutcome::Accepted as usize] as f64 * 1000.0 / elapsed);
             presents.occluded_frame_time_pct = Some(presents.occluded_frame_ms * 100.0 / elapsed);
@@ -840,7 +847,7 @@ pub(crate) fn run(
         }
         let percent = |value: Option<f64>| value.map_or_else(|| "—".into(), |pct| format!("{pct:.1}%"));
         row("Occluded share of DXGI presents", percent(a_present.and_then(PresentTiming::occluded_pct)), percent(b_present.and_then(PresentTiming::occluded_pct)));
-        row("Frame time on occluded rows (%)", percent(a_present.and_then(|p| p.occluded_frame_time_pct)), percent(b_present.and_then(|p| p.occluded_frame_time_pct)));
+        row("Observed frame time occluded (%)", percent(a_present.and_then(|p| p.occluded_frame_time_pct)), percent(b_present.and_then(|p| p.occluded_frame_time_pct)));
         row(
             "Accepted DXGI presents/s",
             fps(a_present.and_then(|p| p.accepted_per_second)),
@@ -1486,6 +1493,20 @@ mod tests {
         assert_eq!(no_accept.accepted_per_second, Some(0.0));
         assert_eq!(no_accept.longest_gap_ms, None);
         assert_eq!(no_accept.longest_run_without_accept_ms, 110.0);
+    }
+
+    #[test]
+    fn frame_generation_rows_without_dxgi_results_do_not_skew_present_metrics() {
+        let frames = parse_frames(
+            "elapsed_ms,frame_ms,present_outcome\n10,10,accepted\n20,10,\n30,10,occluded\n40,10,accepted\n",
+            Path::new("frames.csv"),
+        ).unwrap();
+        let timing = timing(&frames, 0.0, 40.0).unwrap();
+        assert_eq!(timing.average_fps, Some(100.0));
+        let present = timing.present.unwrap();
+        assert_eq!(present.accepted_per_second, Some(2000.0 / 30.0));
+        assert_eq!(present.occluded_frame_time_pct, Some(1000.0 / 30.0));
+        assert_eq!(present.longest_gap_ms, None);
     }
 
     #[test]

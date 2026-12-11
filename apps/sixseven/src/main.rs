@@ -250,11 +250,13 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
-    agility::choose();
+    let cli = Cli::parse();
+    if !matches!(cli.command, Command::Config | Command::BenchReport { .. }) {
+        agility::choose();
+    }
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::BenchReport { baseline, candidate, from, to, candidate_offset } =>
