@@ -230,7 +230,7 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
             Ok(Frame {
                 elapsed_ms: milliseconds(row[elapsed])?,
                 frame_ms: milliseconds(row[duration])?,
-                present: present.map(|column| PresentOutcome::parse(row[column])).transpose()?,
+                present: present.filter(|&column| !row[column].is_empty()).map(|column| PresentOutcome::parse(row[column])).transpose()?,
                 draws: draws.map(|column| row[column].parse()).transpose()?,
                 skipped_work,
                 urgent_sweeps: urgent
@@ -268,7 +268,9 @@ fn parse_frames(text: &str, path: &Path) -> Result<Vec<Frame>> {
 struct Memory {
     samples: u64,
     pressured: u64,
+    has_pressure: bool,
     critical: u64,
+    has_critical: bool,
     local_budget: BudgetSamples,
     shared_budget: BudgetSamples,
     min_ram: Option<u64>,
@@ -425,9 +427,9 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
         "idle_ahead_card_bytes",
     ]
     .map(|name| csv.column(name).ok());
-    let pressure = csv.column("pressure")?;
-    let critical = csv.column("critical")?;
-    let mut out = Memory::default();
+    let pressure = csv.column("pressure").ok();
+    let critical = csv.column("critical").ok();
+    let mut out = Memory { has_pressure: pressure.is_some(), has_critical: critical.is_some(), ..Memory::default() };
     for row in csv.rows {
         let time = milliseconds(row[elapsed])?;
         if !(start..=end).contains(&time) {
@@ -465,8 +467,8 @@ fn parse_memory(text: &str, start: f64, end: f64) -> Result<Memory> {
         let shared_used = bytes(shared)?;
         let effective_local_limit = bytes(local_budget)?;
         out.samples += 1;
-        out.pressured += flag(pressure)?;
-        out.critical += flag(critical)?;
+        out.pressured += pressure.map(flag).transpose()?.unwrap_or_default();
+        out.critical += critical.map(flag).transpose()?.unwrap_or_default();
         out.min_ram = min(out.min_ram, bytes(physical)?);
         out.min_commit = min(out.min_commit, bytes(commit)?);
         let system_used = system_commit.map(bytes).transpose()?.flatten();
@@ -1019,13 +1021,13 @@ pub(crate) fn run(
     );
     row(
         "Host pressure samples",
-        count(a, |m| m.pressured),
-        count(b, |m| m.pressured),
+        count(a.filter(|m| m.has_pressure), |m| m.pressured),
+        count(b.filter(|m| m.has_pressure), |m| m.pressured),
     );
     row(
         "Critical memory samples",
-        count(a, |m| m.critical),
-        count(b, |m| m.critical),
+        count(a.filter(|m| m.has_critical), |m| m.critical),
+        count(b.filter(|m| m.has_critical), |m| m.critical),
     );
     row(
         "Min. available RAM (MiB)",

@@ -40,6 +40,7 @@ namespace SixSeven
             RunLogSettings();
             ShaderPreparationFollowsCache();
             PerformanceCaptureSettings();
+            RuntimeSettingsBridge();
             Check(MainForm.GameKeyFromLog("sixseven-key F1") == "F1", "The launcher reads the runtime's menu key.");
             Check(MainForm.GameKeyFromLog("sixseven-key F2") == "F2", "The launcher reads the runtime's capture key.");
             Check(MainForm.GameKeyFromLog("frame 100") == null, "Ordinary output does not act as a key.");
@@ -136,7 +137,7 @@ namespace SixSeven
                 var radeon = new Card { Name = "AMD Radeon RX 7800 XT", VendorId = 0x1002, Gb = 16 };
                 store.Set("framegen", "fsr");
                 store.Set("resolution", "1440");
-                Check(!Settings.Environment_(store, radeon).ContainsKey("SIXSEVEN_FSR_FRAMEGEN"), "Series X needs DLSS inputs for FSR generation.");
+                Check(Settings.Environment_(store, radeon).ContainsKey("SIXSEVEN_FSR_FRAMEGEN"), "Series X can request FSR without DLSS on the new runtime.");
                 store.Set("resolution", "1080");
                 Check(Settings.Environment_(store, radeon).ContainsKey("SIXSEVEN_FSR_FRAMEGEN"), "Series S keeps the FSR opt-in available.");
             }
@@ -209,6 +210,32 @@ namespace SixSeven
             env["SIXSEVEN_BENCH_CSV"] = "custom.csv";
             MainForm.SetFrameCapture(store, env, "test", "", 0, 0);
             Check(env["SIXSEVEN_BENCH_CSV"] == "custom.csv", "A custom capture path must be preserved.");
+        }
+
+        static void RuntimeSettingsBridge()
+        {
+            var store = new Store();
+            store.Set("resolution", "1080");
+            store.Set("textures", "ondemand");
+            store.Set("fps", "40");
+            store.Set("extra", "LARP_EXPOSURE=0.5");
+            var launch = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "SIXSEVEN_DISPLAY", "windowed" },
+                { "SIXSEVEN_DATA_DIR", "another-profile" },
+                { "SIXSEVEN_BENCH_CSV", "capture.csv" },
+                { "SIXSEVEN_FSR_FRAMEGEN", "1" }
+            };
+            var runtime = MainForm.RuntimeEnvironment(store, launch);
+            Check(runtime["LARP_CACHE_DIR"].EndsWith(Path.Combine("cache", "runtime36")), "The new cache cannot overlap the previous runtime.");
+            Check(runtime["LARP_DATA_DIR"] == "another-profile", "Saves must keep the selected profile.");
+            Check(runtime["LARP_RESOLUTION"] == "1920x1080" && runtime["LARP_FRAME_RATE"] == "40"
+                && runtime["LARP_TEXTURE_DETAIL"] == "1 level down" && runtime["LARP_DISPLAY_MODE"] == "windowed",
+                "The runtime must receive the picture settings in its native format.");
+            Check(runtime["LARP_FRAME_GENERATION"] == "2x" && runtime["LARP_FRAME_GENERATOR"] == "fsr"
+                && runtime["LARP_UPSCALER"] == "off", "FSR generation must be independent of DLSS upscaling.");
+            Check(runtime["LARP_BENCH_CSV"] == "capture.csv" && runtime["LARP_EXPOSURE"] == "0.5",
+                "Capture and explicit runtime switches must reach the process.");
         }
 
         static void ShaderPreparationFollowsCache()

@@ -27,7 +27,7 @@ In any form (files, string literals, fixtures, snapshots, docs):
 
 ## The one exception
 
-`crates/sixseven-formats/src/bcpack-tables.bin` (about 78 KB): the constant
+`crates/larp-formats/src/bcpack-tables.bin` (about 78 KB): the constant
 tables of the BCPack format (entropy models, index rank tables, control
 codes, per-format dictionaries). A BCPack stream cannot be decoded without
 exactly these tables and they cannot be derived, so they ship with SixSeven
@@ -38,20 +38,18 @@ accepted.
 
 ## Where data lives
 
-Outside the repository, configured in `sixseven.toml`: `game_dir` (the
-user's dump), `test_titles`, and `cache_dir` for everything derived
-(default `%LOCALAPPDATA%\SixSeven\cache`).
+Outside the repository. The runtime reads the title from `LARP_GAME_DIR` and derived data from `LARP_CACHE_DIR`. The default cache is `%LOCALAPPDATA%\SixSeven\cache\runtime36`.
 
 ## Enforcement
 
 1. `.gitignore` keeps common data types out of `git status`.
 2. `cargo xtask policy` (run by the pre-commit hook; install with
    `cargo xtask install-hooks`) is an allowlist: files must have an allowed
-   type, be under 640 KiB, contain no binary data or known binary
+   type, stay within the applicable source size limit, contain no binary data or known binary
    signatures, and hold no long hex/base64 runs. Exceptions need an entry
    with a reason in `xtask/src/policy.rs`.
 3. At runtime, everything that writes derived data calls
-   `sixseven_core::ensure_outside_repo`.
+   `larp_core::policy::ensure_outside_repo`.
 4. Tests that need real files take their paths from environment variables
    and skip when unset. They assert on properties, never on snapshots.
 

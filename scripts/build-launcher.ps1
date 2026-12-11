@@ -38,12 +38,16 @@ if ($Test) {
 if ($Package) {
     # The layer, built here so that no path of this PC is left in the program (the compiler writes source paths
     # into it for its error messages): into a target folder of its own, so the usual one keeps its build.
+    $previousBuild = $env:LARP_BUILD
+    $manifest = Get-Content (Join-Path $repo 'apps\sixseven\Cargo.toml') -Raw
+    $env:LARP_BUILD = [regex]::Match($manifest, '(?m)^version = "([^"]+)"').Groups[1].Value
+    if (-not $env:LARP_BUILD) { throw 'Runtime package version is missing.' }
     $env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=~ --remap-path-prefix=$repo=. -C target-cpu=x86-64-v3"
     Push-Location $repo
     # (cargo writes its progress to the error stream: that must not end this script)
     $ErrorActionPreference = 'Continue'
     try { & cargo build --profile dist --locked -p sixseven --target-dir (Join-Path $repo 'target\dist'); $built = $LASTEXITCODE }
-    finally { Pop-Location; Remove-Item Env:RUSTFLAGS; $ErrorActionPreference = 'Stop' }
+    finally { Pop-Location; Remove-Item Env:RUSTFLAGS; $env:LARP_BUILD = $previousBuild; $ErrorActionPreference = 'Stop' }
     if ($built -ne 0) { throw 'the layer did not build' }
     $sixseven = Join-Path $repo 'target\dist\dist\sixseven.exe'
     $launcherVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
@@ -58,6 +62,9 @@ if ($Package) {
     Copy-Item $sixseven (Join-Path $dir 'sixseven.exe')
     Copy-Item (Join-Path $repo 'launcher\README.txt') $dir
     Copy-Item (Join-Path $repo 'LICENSE') $dir
+    Copy-Item (Join-Path $repo 'NOTICE.md') $dir
+    Copy-Item (Join-Path $repo 'crates\larp-gpu\d3d12ma\LICENSE.txt') (Join-Path $dir 'LICENSE-D3D12MA.txt')
+    Copy-Item (Join-Path $repo 'crates\larp-gpu\src\nis\LICENSE.txt') (Join-Path $dir 'LICENSE-NIS.txt')
     # Windows-10-Patch: the Agility SDK runtime beside sixseven.exe (see apps\sixseven\src\agility.rs)
     $agility = Join-Path $repo 'agility\D3D12'
     if (Test-Path $agility) { Copy-Item -Recurse $agility $dir }

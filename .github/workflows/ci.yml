@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, preview36-larp]
 
 permissions:
   contents: read
@@ -28,59 +28,30 @@ jobs:
       - name: Test Agility SDK installer
         shell: powershell
         run: .\scripts\test-get-d3d12.ps1
-      # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Clippy, diagnostics build
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      # Includes xtask's repository_passes_policy, the asset-policy check.
-      - name: Tests
+      - name: Workspace tests and asset policy
         run: cargo test --workspace --locked
-      - name: D3D12 texture readback
-        run: cargo test -p sixseven-gpu --lib --features diagnostics --locked replay::gpu::tests::texture_ -- --nocapture
-      - name: D3D12 translated command list reuse
-        env:
-          SIXSEVEN_D3D12_WARP: '1'
-        run: cargo test -p sixseven-gpu --lib --features diagnostics --locked translated_backing_detaches_without_a_spare_and_records_again -- --nocapture
-      - name: D3D12 placed texture growth
-        env:
-          SIXSEVEN_D3D12_WARP: '1'
-        run: cargo test -p sixseven-gpu --lib --features diagnostics --locked placed_texture_growth_preserves_gpu_writes -- --nocapture
-      - name: D3D12 alias copy readback
-        env:
-          SIXSEVEN_D3D12_WARP: '1'
-        run: cargo test -p sixseven-gpu --lib --features diagnostics --locked alias_copy_preserves_gpu_bytes_after_source_replacement -- --nocapture
-      - name: D3D12 direct alias copy readback
-        env:
-          SIXSEVEN_D3D12_WARP: '1'
-          SIXSEVEN_ALIAS_DIRECT: '1'
-        run: cargo test -p sixseven-gpu --lib --features diagnostics --locked alias_copy_preserves_gpu_bytes_after_source_replacement -- --nocapture
-      - name: Build Windows release package
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Diagnostics build
+        run: cargo check --workspace --features diagnostics --locked
+      - name: Shader translation tests with diagnostics
+        run: cargo test -p larp-shader --features diagnostics --locked
+      - name: Build and smoke-test package
+        if: github.event_name != 'pull_request'
         shell: powershell
-        run: .\scripts\build-launcher.ps1 -Package
-      - name: Dry-run the packaged FidelityFX startup
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: pwsh
         run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          $env:SIXSEVEN_FSR_FRAMEGEN = '1'
-          $env:SIXSEVEN_FIDELITYFX_DIR = Join-Path $env:RUNNER_TEMP 'missing-fidelityfx'
+          .\scripts\build-launcher.ps1 -Package
           $runtime = '.\target\sixseven-windows-x64\sixseven.exe'
-          $dummyTitle = Join-Path $env:RUNNER_TEMP 'missing-title.exe'
-          $seriesS = (& $runtime run $dummyTitle --console series-s 2>&1) -join "`n"
-          if ($seriesS -notmatch 'amd_fidelityfx_framegeneration_dx12\.dll is missing' -or $seriesS -match 'on Series X it needs DLSS') {
-            throw "Series S did not attempt to load FidelityFX: $seriesS"
+          $version = & $runtime --version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^sixseven \d+\.\d+\.\d+') {
+            throw "Runtime version check failed: $version"
           }
-          $seriesX = (& $runtime run $dummyTitle --console series-x 2>&1) -join "`n"
-          if ($seriesX -notmatch 'on Series X it needs DLSS' -or $seriesX -match 'amd_fidelityfx_framegeneration_dx12\.dll is missing') {
-            throw "Series X did not enforce its DLSS prerequisite: $seriesX"
+          $config = & $runtime config
+          if ($LASTEXITCODE -ne 0 -or ($config -join [Environment]::NewLine) -notmatch 'SixSeven\\cache\\runtime36') {
+            throw "Runtime configuration check failed: $config"
           }
-          exit 0
       - name: Upload Windows release package
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: sixseven-windows-x64

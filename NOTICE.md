@@ -1,5 +1,11 @@
 # Third-party notices
 
+The Preview 36 runtime is based on [LarpCity v1.3.1-rc.4](https://github.com/larpcity/larp/tree/68ab8ca4225e43c7211ad1c96bd2a43694b760ef), with the [v1.3.0 stable tag](https://github.com/larpcity/larp/tree/f2d29fea48a920b608c2e750d25ebfe06e0288c2) in its ancestry. LarpCity and its contributors publish the runtime under GPL-3.0-or-later. See [their credits](https://github.com/larpcity/larp/blob/68ab8ca4225e43c7211ad1c96bd2a43694b760ef/README.md#credits-contributors--license) for CNF, VIctory, Darner and individual authors. Source notices remain in the imported files.
+
+The runtime includes [D3D12 Memory Allocator](crates/larp-gpu/d3d12ma/LICENSE.txt) and [NVIDIA Image Scaling](crates/larp-gpu/src/nis/LICENSE.txt). Their license texts ship with the package.
+
+## Credits from earlier previews
+
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors provides the loader, runtime services, Direct3D 12 back end, and shader recompiler.
 - [XCL](https://github.com/ivall/xcl) by ivall and its contributors served as a reference for title behavior. The corresponding fixes were written in VIctory's code.
 - The memory-view guard work credits myokex, Spexivus, joroyt, and tightfall. The read-beside fix credits Joshua Odom.

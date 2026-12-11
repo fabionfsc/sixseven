@@ -1,25 +1,66 @@
-//! `sixseven`: the command-line front end.
+//! `larp`: the command-line front end.
 //!
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
-#[cfg(windows)]
+mod advisor;
 mod agility;
 mod bench_report;
 mod census;
+mod copyback;
+mod fgtools;
+mod header;
+mod heap_events;
+mod hooks;
+mod host_name;
+mod hud_virtual;
 mod inspect;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod replay;
+mod mips;
+mod mods;
+#[cfg(windows)]
+mod nvprofile;
+mod pieces;
+mod recommend;
 mod run;
 mod shader;
+mod startup_report;
+mod subrender;
 mod translate;
-#[cfg(windows)]
-mod warm;
+mod ziplogs;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+
+/// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
+/// bundles it with its default features), whose per-thread heaps keep the
+/// translation workers and the recording threads from queueing on the
+/// system heap's locks. It replaces no `malloc`: only what goes through
+/// Rust's global allocator comes from mimalloc (ours, and the blocks
+/// `XMemAllocDefault` takes with `std::alloc::alloc`), while the title's
+/// CRT `malloc`, `XMemVirtualAlloc`, the graphics runtime and the driver
+/// keep the system's heaps and `VirtualAlloc`, and no block is freed by an
+/// allocator other than its own. Its memory comes from `VirtualAlloc` with
+/// no fixed address, only a hint from 2 TiB up that falls back to an
+/// address the OS picks when that range is taken, so its blocks normally
+/// lie above 2^40 as the system heap's do: the same exposure, not a
+/// guarantee. Freed pages are scheduled for decommit once
+/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
+/// is checked while the allocator runs or collects, so idle time alone
+/// does not promise the memory back.
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// In diagnostics builds every block of ours is counted on its way to
+/// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
+/// `diagnostics` feature selects it: other binaries and the tests, and a
+/// build that turns on just `larp-gpu/diagnostics` (feature unification
+/// included), leave their allocator uncounted and those counters at zero.
+#[cfg(feature = "diagnostics")]
+#[global_allocator]
+static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
 
 #[derive(Parser)]
 #[command(
@@ -28,26 +69,32 @@ use clap::{Parser, Subcommand, ValueEnum};
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
+    /// Display language (e.g. en, de, fr, es, pl, pt-BR, ru, tr, zh-CN, zh-TW, auto).
+    #[arg(long, global = true, value_name = "TAG")]
+    lang: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Compare two SixSeven frame CSVs and their companion memory captures.
+    /// Compare two Performance CSV captures of the same route.
     BenchReport {
         baseline: PathBuf,
         candidate: PathBuf,
-        /// Start of the comparison window, in seconds from baseline capture start.
         #[arg(long, default_value_t = 0.0)]
         from: f64,
-        /// End of the comparison window, in seconds from baseline capture start.
         #[arg(long)]
         to: Option<f64>,
-        /// Candidate scene time minus baseline scene time, in seconds.
         #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         candidate_offset: f64,
     },
+    /// Install Microsoft's app-local Direct3D 12 Agility runtime.
+    #[cfg(windows)]
+    GetD3d12,
+    /// Check the app-local Direct3D 12 Agility runtime.
+    #[cfg(windows)]
+    CheckD3d12,
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -59,8 +106,8 @@ enum Command {
         exports: bool,
     },
     /// Aggregate the imports of every PE image under the given paths and
-    /// show which ones our runtime covers. Defaults to the configured
-    /// game and test-title directories.
+    /// show which ones our runtime covers. Defaults to the game directory
+    /// (`LARP_GAME_DIR`).
     Census {
         paths: Vec<PathBuf>,
         /// Do not count host pass-through as covered.
@@ -92,7 +139,7 @@ enum Command {
     /// translator and report what it cannot handle yet.
     Translate {
         paths: Vec<PathBuf>,
-        /// Check emitted DXIL with dxil.dll's validator (`SIXSEVEN_DXIL`,
+        /// Check emitted DXIL with dxil.dll's validator (`LARP_DXIL`,
         /// else the newest Windows SDK's).
         #[arg(long)]
         validate: bool,
@@ -104,45 +151,7 @@ enum Command {
         list: bool,
         /// Worker threads (default: every logical core).
         #[arg(long)]
-        jobs: Option<usize>,
-        /// Warm the run's shader cache: a file of shader hashes (the 16
-        /// hex digits a run's log names a shader by, anywhere in a line);
-        /// the containers with those hashes are translated into the
-        /// cache and nothing else is done. Set `SIXSEVEN_HOST_WAVE` and
-        /// `SIXSEVEN_VIEW_LIMIT` to what the run's log says of the host.
-        #[arg(long)]
-        warm: Option<PathBuf>,
-    },
-    /// Translate every shader found (as `translate` finds them) into the
-    /// shader cache, so that no run has to: a few minutes, once per change
-    /// of the translator.
-    Shaders {
-        paths: Vec<PathBuf>,
-        /// Worker threads (default: every logical core).
-        #[arg(long)]
-        jobs: Option<usize>,
-    },
-    /// Make the host pipelines of every pipeline the title ever created
-    /// (runs with `SIXSEVEN_PIPELINE_BOOK=1` write them down), so that the
-    /// driver's cache on disk has them before a run needs one: once per change
-    /// of the translator or the driver. Goes on where it was stopped.
-    #[cfg(windows)]
-    Warm {
-        /// Processes at once (default: two thirds of the logical cores).
-        #[arg(long)]
-        jobs: Option<usize>,
-        /// At most this many pipelines.
-        #[arg(long)]
-        limit: Option<usize>,
-        /// Those made before too.
-        #[arg(long)]
-        again: bool,
-        /// Only the pipelines earlier runs drew with.
-        #[arg(long)]
-        used: bool,
-        /// (What the processes it starts are given.)
-        #[arg(long, hide = true)]
-        these: Option<String>,
+        jobs: Option<std::num::NonZeroUsize>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -156,50 +165,60 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
+        /// The console model the title sees (device type, memory). Without
+        /// it, the one chosen in the settings menu, else Series X.
+        #[arg(long, value_enum)]
+        console: Option<Console>,
+        /// The title's budget for streamed memory (texture levels and
+        /// geometry) in MB, in place of the one it sets for the console it
+        /// sees: for a card with less memory than that console. Lower
+        /// only; the title drops levels to fit.
+        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        stream_budget: Option<u64>,
+        /// The budget of the card's memory the layer goes by, in MB, in
+        /// place of the system's where it is lower: for a card other
+        /// programs share, or to run as a smaller card.
+        #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
+        card_budget: Option<u64>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Run a captured frame's GPU work again (diagnostics builds; see
-    /// docs/replay.md).
-    #[cfg(all(windows, feature = "diagnostics"))]
-    Replay(Box<replay::Replay>),
-    /// Show the resolved configuration and check it.
-    Config {
-        /// Also identify the input files and host translation settings for a shader scan.
-        #[cfg(windows)]
+    /// Show the paths the environment gives (`LARP_GAME_DIR`,
+    /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
+    Config,
+    /// Show the settings that work best on this PC (card, memory, processor,
+    /// display) beside what is set now, each with its reason. Changes nothing
+    /// unless `--apply` is given.
+    Recommend {
+        /// The title's executable or folder (default: `LARP_GAME_DIR`).
+        exe: Option<PathBuf>,
+        /// Write the recommended lines to `settings.ini` and the menu's file.
         #[arg(long)]
-        shader_inputs: Option<PathBuf>,
+        apply: bool,
     },
-    /// Fetch Microsoft's D3D12 Agility SDK runtime (`D3D12Core.dll`, from
-    /// nuget.org, kept only when Microsoft signed it) into `D3D12` beside
-    /// this program: Windows 10 needs it (see agility.rs).
+    /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
+    ZipLogs,
+    /// Report startup timings from the latest play.log without starting the game.
+    StartupReport {
+        /// Use a specific log instead of looking in the usual logs folders.
+        #[arg(long, value_name = "FILE")]
+        log: Option<PathBuf>,
+    },
+    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
+    /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
-    GetD3d12,
-    /// Check the app-local Direct3D 12 Agility SDK without loading it.
-    #[cfg(windows)]
-    CheckD3d12,
-    /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
-    /// without the title (`SIXSEVEN_STREAMLINE_DIR`, `SIXSEVEN_DLSS_MODE`,
-    /// `SIXSEVEN_DLSS_PRESET`): what loads and what this GPU supports; with
-    /// --device, the host device handed over and DLSS run three times on
-    /// stand-in textures; with --present too, three seconds of presents with
-    /// frame generation in a window of ours.
-    #[cfg(windows)]
-    UpscalerCheck {
-        /// The output size, `<width>x<height>`.
-        #[arg(long, default_value = "2560x1440")]
-        output: String,
-        /// Make the host device and run DLSS on it.
-        #[arg(long)]
-        device: bool,
-        /// Present for three seconds with frame generation (with --device).
-        #[arg(long)]
-        present: bool,
+    NvProfile {
+        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
+        #[arg(long, value_name = "MB")]
+        mb: Option<u32>,
+        /// Remove the "Larp (shader heap)" profile (requires Administrator).
+        #[arg(long, conflicts_with_all = ["mb", "exes"])]
+        remove: bool,
+        /// Extra executables to check by name or full path; --mb installs by basename.
+        #[arg(long = "exe", value_name = "EXE")]
+        exes: Vec<String>,
     },
 }
 
@@ -209,27 +228,41 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
 }
 
-fn main() -> Result<()> {
-    // Before anything uses Direct3D 12: the Agility SDK version it reads (agility.rs).
-    #[cfg(windows)]
-    let app_sdk = agility::match_d3d12_core();
-    sixseven_core::logging::init("info");
-    // The audio recorder `run` starts for `SIXSEVEN_AUDIO_CAPTURE`.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if sixseven_hle::modules::audio::capture::child() {
-        return Ok(());
+const MAX_BUDGET_MB: u64 = 1_048_576;
+
+fn parse_budget_mb(value: &str) -> Result<u64, String> {
+    let mb = value
+        .parse::<u64>()
+        .map_err(|_| format!("budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"))?;
+    if (1..=MAX_BUDGET_MB).contains(&mb) {
+        Ok(mb)
+    } else {
+        Err(format!(
+            "budget must be a positive integer in MB (1..={MAX_BUDGET_MB})"
+        ))
     }
+}
+
+fn main() -> Result<()> {
+    agility::choose();
+    larp_core::logging::init();
+    larp_tracy::thread_name("larp-main");
+    larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
+    larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
-        Command::BenchReport { baseline, candidate, from, to, candidate_offset } => {
-            bench_report::run(&baseline, &candidate, from, to, candidate_offset)
-        }
+        Command::BenchReport { baseline, candidate, from, to, candidate_offset } =>
+            bench_report::run(&baseline, &candidate, from, to, candidate_offset),
+        #[cfg(windows)]
+        Command::GetD3d12 => agility::get_d3d12(),
+        #[cfg(windows)]
+        Command::CheckD3d12 => agility::check_d3d12(),
         Command::Inspect {
             file,
             imports,
@@ -252,147 +285,324 @@ fn main() -> Result<()> {
             pipelines,
             list,
             jobs,
-            warm,
         } => {
-            // `SIXSEVEN_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
-            if let Some(n) = std::env::var("SIXSEVEN_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
-                sixseven_shader::emit::set_view_heap_limit(n);
+            // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
+            // there, with the end of the title's slots that follows from it.
+            if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
+                larp_hle::translate_as_host(n);
             }
-            // `SIXSEVEN_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
-            if let Some(n) = std::env::var("SIXSEVEN_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
-                sixseven_shader::emit::set_host_max_wave(n);
-            }
-            if let Some(file) = warm {
-                return translate::warm(paths, &file, jobs);
-            }
-            translate::run(paths, validate, pipelines, list, jobs)
+            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
         }
-        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
-        #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         Command::Run {
             exe,
             unimplemented,
             strict,
             execute,
             console,
+            stream_budget,
+            card_budget,
             title_args,
         } => {
-            sixseven_hle::runtime::set_title_args(title_args);
-            load_mods();
-            run::run(&exe, unimplemented, strict, execute, console)
-        }
-        #[cfg(all(windows, feature = "diagnostics"))]
-        Command::Replay(options) => replay::run(*options),
-        Command::Config { #[cfg(windows)] shader_inputs } => {
-            show_config()?;
+            // The log's first lines: which larp this is and what it runs on.
+            header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            // Save the real executable path, then apply the mod alias before
+            // querying the driver. Loading `nvapi64.dll` can pull in a
+            // `winmm.dll` proxy beside larp.exe as its own dependency.
+            // A proxy or mod reads the process' name once, in its
+            // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
+            // be in place by then, or a patch gated on that name stays off.
             #[cfg(windows)]
-            if let Some(path) = shader_inputs {
-                let key = translate::preparation_key(&path)?;
-                println!("shader_preparation_key: {key}");
+            let own = nvprofile::own_path();
+            let mods_enabled = std::env::var("LARP_NO_MODS").is_ok_and(|value| value.trim() == "0");
+            let host = (execute && mods_enabled).then(host_name::apply);
+            #[cfg(windows)]
+            let read = nvprofile::startup_heap(own);
+            #[cfg(not(windows))]
+            let read: Option<(Option<u32>, bool)> = None;
+            larp_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
+            // The start options chosen in the settings menu, where the
+            // environment and the command line leave them.
+            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            if execute {
+                advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
+                if let Some(host) = host {
+                    mods::load_all(host);
+                }
             }
-            Ok(())
+            run::run(
+                &exe,
+                unimplemented,
+                strict,
+                execute,
+                console,
+                stream_budget,
+                card_budget,
+                &title_args,
+            )
         }
+        Command::Recommend { exe, apply } => {
+            #[cfg(windows)]
+            // The effective profile of this larp.exe by its full path, as at start (#4313).
+            let heap = nvprofile::startup_heap(nvprofile::own_path()).map(|(mb, _)| mb);
+            #[cfg(not(windows))]
+            let heap = None;
+            recommend::run(exe.as_deref(), apply, heap)
+        }
+        Command::Config => show_config(),
+        Command::ZipLogs => ziplogs::run(),
+        Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
-        Command::GetD3d12 => agility::get_d3d12(),
-        #[cfg(windows)]
-        Command::CheckD3d12 => agility::check_d3d12(app_sdk),
-        #[cfg(windows)]
-        Command::UpscalerCheck { output, device, present } => {
-            let size = output
-                .split_once(['x', 'X'])
-                .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
-                .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
-            for line in sixseven_hle::streamline::check(size, device || present, present) {
-                println!("{line}");
+        Command::NvProfile { mb, remove, exes } => {
+            if remove {
+                nvprofile::remove()
+            } else if let Some(mb) = mb {
+                let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
+                nvprofile::install(mb, &names)
+            } else {
+                nvprofile::status(&exes)
             }
-            Ok(())
         }
     }
 }
 
-fn show_config() -> Result<()> {
-    let cfg = sixseven_core::Config::load()?;
-    let status = |p: &Option<PathBuf>| match p {
-        Some(p) if p.exists() => format!("{}", p.display()),
+#[cfg(test)]
+mod tests {
+    use super::{describe_game_dir, parse_budget_mb, title_profile_paths, Cli};
+    use clap::Parser;
+
+    #[test]
+    fn budget_parser_accepts_positive_values_without_shift_overflow() {
+        assert_eq!(parse_budget_mb("1").unwrap(), 1);
+        assert_eq!(parse_budget_mb("1048576").unwrap(), 1_048_576);
+        assert!(parse_budget_mb("0").is_err());
+        assert!(parse_budget_mb("1048577").is_err());
+        assert!(parse_budget_mb("18446744073709551615").is_err());
+    }
+
+    #[test]
+    fn run_budgets_reject_zero_and_values_above_one_tib() {
+        for option in ["--stream-budget", "--card-budget"] {
+            for value in ["0", "1048577"] {
+                let parsed = Cli::try_parse_from(["larp", "run", "game.exe", option, value]);
+                assert!(parsed.is_err(), "{option} {value} should be rejected");
+            }
+        }
+        assert!(Cli::try_parse_from([
+            "larp",
+            "run",
+            "game.exe",
+            "--stream-budget",
+            "1048576",
+            "--card-budget",
+            "1"
+        ])
+        .is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nv_profile_remove_rejects_install_and_executable_arguments() {
+        for args in [["--mb", "1024"], ["--exe", "other.exe"]] {
+            let parsed = Cli::try_parse_from(["larp", "nv-profile", "--remove", args[0], args[1]]);
+            assert_eq!(
+                parsed.err().unwrap().kind(),
+                clap::error::ErrorKind::ArgumentConflict
+            );
+        }
+        assert!(Cli::try_parse_from(["larp", "nv-profile", "--remove"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["larp", "nv-profile", "--mb", "1024", "--exe", "other.exe"])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn config_distinguishes_a_game_file_from_its_directory() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
+        assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
+    }
+
+    #[test]
+    fn config_resolves_title_specific_save_and_storage_paths() {
+        let data_dir = std::path::PathBuf::from("data");
+        let manifest = "<Game><TitleId>7952987A</TitleId></Game>";
+        let (title_id, profile, saves, storage) =
+            title_profile_paths(&data_dir, manifest).expect("manifest has a title id");
+        assert_eq!(title_id, 0x7952_987A);
+        assert_eq!(profile, data_dir.join("7952987A"));
+        assert_eq!(saves, profile.join("saves"));
+        assert_eq!(storage, profile.join("storage"));
+    }
+
+    #[test]
+    fn config_does_not_guess_save_paths_without_a_title_id() {
+        assert!(title_profile_paths(std::path::Path::new("data"), "<Game/>").is_none());
+    }
+}
+
+/// `larp run`'s options in words, for the log's `launch` line: the ones
+/// given, without the title's path or its arguments' text.
+fn run_options(
+    unimplemented: Unimplemented,
+    strict: bool,
+    execute: bool,
+    console: Option<Console>,
+    stream_budget: Option<u64>,
+    card_budget: Option<u64>,
+    title_args: usize,
+) -> String {
+    let mut options = Vec::new();
+    match console {
+        Some(Console::SeriesX) => options.push("--console series-x".to_owned()),
+        Some(Console::SeriesS) => options.push("--console series-s".to_owned()),
+        None => options.push("no --console (the settings menu's choice, else Series X)".to_owned()),
+    }
+    if execute {
+        options.push("--execute".to_owned());
+    }
+    if strict {
+        options.push("--strict".to_owned());
+    }
+    if matches!(unimplemented, Unimplemented::Zero) {
+        options.push("--unimplemented zero".to_owned());
+    }
+    if let Some(mb) = stream_budget {
+        options.push(format!("--stream-budget {mb}"));
+    }
+    if let Some(mb) = card_budget {
+        options.push(format!("--card-budget {mb}"));
+    }
+    if title_args > 0 {
+        options.push(format!("{title_args} arguments for the title"));
+    }
+    options.join(" ")
+}
+
+#[cfg(test)]
+#[test]
+fn run_options_are_said_without_the_titles_path() {
+    assert_eq!(
+        run_options(Unimplemented::Trap, false, true, Some(Console::SeriesS), None, Some(6144), 0),
+        "--console series-s --execute --card-budget 6144"
+    );
+    assert_eq!(
+        run_options(Unimplemented::Zero, true, false, None, Some(2500), None, 2),
+        "no --console (the settings menu's choice, else Series X) --strict --unimplemented zero --stream-budget 2500 2 arguments for the title"
+    );
+}
+
+fn describe_game_dir(path: Option<&std::path::Path>) -> String {
+    match path {
+        Some(p) if p.is_dir() => p.display().to_string(),
+        Some(p) if p.is_file() => format!("{}  (expected a directory, got a file)", p.display()),
         Some(p) => format!("{}  (does not exist)", p.display()),
         None => "(not set)".to_owned(),
-    };
-    println!(
-        "config file : {}",
-        cfg.source
-            .as_ref()
-            .map_or("(none)".into(), |p| p.display().to_string())
-    );
-    println!("game_dir    : {}", status(&cfg.game_dir));
+    }
+}
+
+fn title_profile_paths(
+    data_dir: &Path,
+    manifest: &str,
+) -> Option<(u32, PathBuf, PathBuf, PathBuf)> {
+    let title_id = larp_hle::runtime::Title::from_manifest(manifest).id;
+    (title_id != 0).then(|| {
+        let profile = data_dir.join(format!("{title_id:08X}"));
+        (
+            title_id,
+            profile.clone(),
+            profile.join("saves"),
+            profile.join("storage"),
+        )
+    })
+}
+
+fn show_config() -> Result<()> {
+    let cfg = larp_core::Config::load()?;
+    let game = describe_game_dir(cfg.game_dir.as_deref());
+    let tag = larp_core::i18n::language();
+    let lang_name = larp_core::i18n::language_name(tag).unwrap_or(tag);
+    println!("language    : {tag} ({lang_name})");
+    println!("game_dir    : {game}");
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
-    for t in &cfg.test_titles {
-        println!("test_title  : {}", status(&Some(t.clone())));
-    }
-    for p in cfg
+    let title_paths = cfg
         .game_dir
-        .iter()
-        .chain(&cfg.test_titles)
-        .chain([&cfg.cache_dir, &cfg.data_dir])
-    {
-        if let Err(e) = sixseven_core::ensure_outside_repo(p) {
+        .as_deref()
+        .and_then(|dir| std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok())
+        .and_then(|manifest| title_profile_paths(&cfg.data_dir, &manifest));
+    if let Some((title_id, profile, saves, storage)) = title_paths {
+        println!("title_id    : {title_id:08X}");
+        println!("profile_dir : {}", profile.display());
+        println!("saves_dir   : {}", saves.display());
+        println!("storage_dir : {}", storage.display());
+    } else {
+        println!(
+            "save_paths  : (unresolved; LARP_GAME_DIR must contain MicrosoftGame.config with Game/TitleId)"
+        );
+    }
+    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
+        if let Err(e) = larp_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
     }
     Ok(())
 }
 
-/// Paths given on the command line, or the configured game + test titles.
-pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    if !paths.is_empty() {
-        return Ok(paths);
-    }
-    let cfg = sixseven_core::Config::load()?;
-    let all: Vec<PathBuf> = cfg.game_dir.into_iter().chain(cfg.test_titles).collect();
-    anyhow::ensure!(
-        !all.is_empty(),
-        "no paths given and none configured (see sixseven.example.toml)"
-    );
-    Ok(all)
+#[cfg(test)]
+#[test]
+fn translate_requires_a_positive_worker_count() {
+    let zero = Cli::try_parse_from(["larp", "translate", "--jobs", "0"]);
+    assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
+    assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
+    assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
 }
 
-/// Loads every DLL of `%LOCALAPPDATA%\SixSeven\mods`, by name, before the title runs: a mod's own
-/// way in, with no system DLL impersonated and nothing injected from outside. Each is named
-/// whether it loaded or not, and one that does not load costs the run nothing.
-#[cfg(windows)]
-fn load_mods() {
-    use std::os::windows::ffi::OsStrExt;
-    unsafe extern "system" {
-        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+/// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
+pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    use anyhow::Context;
+
+    let paths = if paths.is_empty() {
+        vec![larp_core::Config::load()?.game_dir.context("no paths given and LARP_GAME_DIR is not set")?]
+    } else {
+        paths
+    };
+    for root in &paths {
+        std::fs::metadata(root).with_context(|| format!("opening scan root {}", root.display()))?;
     }
-    let Some(dir) = std::env::var_os("LOCALAPPDATA")
-        .map(|d| std::path::PathBuf::from(d).join("SixSeven").join("mods"))
-    else {
-        return;
-    };
-    let Ok(listed) = std::fs::read_dir(&dir) else {
-        return;
-    };
-    let mut dlls: Vec<std::path::PathBuf> = listed
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-        })
-        .collect();
-    dlls.sort();
-    for dll in dlls {
-        let wide: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
-        // SAFETY: `wide` is a NUL-terminated path that outlives the call.
-        if unsafe { LoadLibraryW(wide.as_ptr()) }.is_null() {
-            println!("Mod {} did not load: running without it.", dll.display());
-        } else {
-            println!("Mod {} loaded.", dll.display());
+    Ok(paths)
+}
+
+#[cfg(test)]
+#[test]
+fn scans_report_a_missing_root_even_when_another_exists() {
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let missing = file.join("missing");
+    assert!(default_paths(vec![file.clone()]).is_ok());
+    let err = default_paths(vec![file, missing.clone()]).unwrap_err();
+    assert!(err.to_string().contains(&*missing.to_string_lossy()));
+}
+
+/// Parses the diagnostic null-slot override. Trim shell-added whitespace, as other LARP switches do.
+fn view_limit_from_env(value: Option<&str>) -> Option<u32> {
+    value.and_then(|value| value.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod view_limit_tests {
+    use super::view_limit_from_env;
+
+    #[test]
+    fn view_limit_accepts_shell_whitespace() {
+        assert_eq!(view_limit_from_env(Some(" 1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("1024 ")), Some(1024));
+        assert_eq!(view_limit_from_env(Some("\t1024\n")), Some(1024));
+    }
+
+    #[test]
+    fn view_limit_ignores_missing_or_invalid_values() {
+        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
+            assert_eq!(view_limit_from_env(value), None, "{value:?}");
         }
     }
 }
-
-#[cfg(not(windows))]
-fn load_mods() {}

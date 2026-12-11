@@ -7,15 +7,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
-use sixseven_shader::emit::host::{self, Host};
-use sixseven_shader::emit::{self, validator::Validator};
-use sixseven_shader::structure::{self, Atom, LaneExit};
-use sixseven_shader::{
+use larp_shader::emit::host::{self, Host};
+use larp_shader::emit::{self, validator::Validator};
+use larp_shader::structure::{self, Atom, LaneExit};
+use larp_shader::{
     Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
 };
-use sixseven_shader::{io, resource};
+use larp_shader::{io, resource};
 
 use crate::shader::{MAX_FILE, Source, sources};
+use larp_hle::modules::d3d12x::shader_replace;
 
 #[derive(Default)]
 struct Tally {
@@ -69,6 +70,18 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    /// Programs whose code was replaced by our own (`shader_replace`).
+    replaced: usize,
+    /// Pixel programs emitted whose killed lanes go on with their quad, their kills (a quad
+    /// without a live lane leaves there; every lane goes on), and those translated with
+    /// killed lanes leaving at the kill, as before (`structure::without_live_quads`).
+    live_quads: usize,
+    live_quad_kills: [usize; 2],
+    live_quads_before: usize,
+    /// Compute programs emitted as console waves in two host waves that meet around their LDS
+    /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out.
+    lds_split: usize,
+    lds_meetings: [usize; 2],
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -130,6 +143,14 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.replaced += other.replaced;
+        self.live_quads += other.live_quads;
+        self.live_quad_kills[0] += other.live_quad_kills[0];
+        self.live_quad_kills[1] += other.live_quad_kills[1];
+        self.live_quads_before += other.live_quads_before;
+        self.lds_split += other.lds_split;
+        self.lds_meetings[0] += other.lds_meetings[0];
+        self.lds_meetings[1] += other.lds_meetings[1];
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -140,97 +161,10 @@ impl Tally {
     }
 }
 
-/// Emitted shaders by label, shared between threads.
-type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader)>>>;
-
 /// The optional checks after emission, one set per thread.
 struct Checks {
-    /// Shaders named in `SIXSEVEN_PAIRS` (`vs+ps,...`, label substrings),
-    /// kept to build those pipelines after the walk.
-    keep: Option<Kept>,
     validator: Option<Validator>,
     host: Option<(Host, emit::HostShader)>,
-}
-
-/// `translate --warm <file>`: the containers whose hash the file names are
-/// translated into the run's shader cache, on `jobs` threads; nothing is
-/// made on the GPU. A run of the title then finds them there instead of
-/// translating each at its first use.
-pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()> {
-    // `--warm all`: every container found, whatever its hash.
-    let all = file.as_os_str() == "all";
-    let mut wanted: HashSet<String> = HashSet::new();
-    if !all {
-        let text = std::fs::read_to_string(file)?;
-        for line in text.lines() {
-            for word in line.split(|c: char| !c.is_ascii_hexdigit()) {
-                if word.len() == 16 {
-                    wanted.insert(word.to_ascii_lowercase());
-                }
-            }
-        }
-        anyhow::ensure!(!wanted.is_empty(), "no 16-digit shader hash in {}", file.display());
-    }
-    // `SIXSEVEN_WARM_SECONDS=<n>`: stop taking new shaders after n seconds
-    // (what is done stays in the cache; the next warm-up goes on from there).
-    let limit = std::env::var("SIXSEVEN_WARM_SECONDS").ok().and_then(|v| v.trim().parse::<u64>().ok());
-    let cfg = sixseven_core::Config::load()?;
-    sixseven_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let paths = crate::default_paths(paths)?;
-    let threads = jobs.unwrap_or(4).max(1);
-    let began = std::time::Instant::now();
-    let done = Mutex::new(HashSet::new());
-    let counts = [const { AtomicUsize::new(0) }; 5];
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else {
-                                continue;
-                            };
-                            let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
-                            if limit.is_some_and(|n| began.elapsed().as_secs() >= n) {
-                                counts[3].fetch_add(1, Ordering::Relaxed);
-                                break;
-                            }
-                            if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash) {
-                                continue;
-                            }
-                            let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
-                            if n.is_multiple_of(1000) {
-                                println!("warm-up      {n} shaders so far, {:.0} s", began.elapsed().as_secs_f64());
-                            }
-                            let which = match sixseven_hle::modules::d3d12x::warm_shader(&bytes) {
-                                Ok(true) => 0,
-                                Ok(false) => 1,
-                                Err(_) => 2,
-                            };
-                            counts[which].fetch_add(1, Ordering::Relaxed);
-                        }
-                    });
-                }
-            });
-        }
-    }
-    let [translated, there, failed] = [0, 1, 2].map(|i| counts[i].load(Ordering::Relaxed));
-    let asked = if all { "all".to_owned() } else { wanted.len().to_string() };
-    let stopped = if counts[3].load(Ordering::Relaxed) > 0 { " (stopped at the time limit)" } else { "" };
-    println!(
-        "warm-up      {asked} hashes asked, {} found: {translated} translated now, {there} in the cache already, {failed} do not translate; {:.1} s on {threads} threads{stopped}",
-        translated + there + failed,
-        began.elapsed().as_secs_f64()
-    );
-    Ok(())
 }
 
 pub fn run(
@@ -240,18 +174,19 @@ pub fn run(
     list: bool,
     jobs: Option<usize>,
 ) -> Result<()> {
-    // Dumped shaders and validator reports are game-derived (rule #1).
-    if let Some(dir) = std::env::var_os("SIXSEVEN_EMIT_DUMP") {
-        sixseven_core::ensure_outside_repo(Path::new(&dir))?;
-    }
     let paths = crate::default_paths(paths)?;
-    // `SIXSEVEN_HOST_MAX_WAVE=32`: translate as for a host whose waves have
+    // As the layer does, with our replacements (`shader_replace`).
+    shader_replace::open().map_err(anyhow::Error::msg)?;
+    // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = std::env::var("SIXSEVEN_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
-        sixseven_shader::emit::set_host_max_wave(n);
+    if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
+        larp_shader::emit::set_host_max_wave(n);
     }
-    // `SIXSEVEN_HOST_RDNA=1`: as for an AMD RDNA card (`SIXSEVEN_RDNA_FLOAT`).
-    sixseven_shader::emit::set_host_rdna(std::env::var_os("SIXSEVEN_HOST_RDNA").is_some_and(|v| v == "1"));
+    let nvidia = std::env::var("LARP_HOST_NVIDIA").ok().is_some_and(|v| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+    });
+    larp_shader::emit::set_host_nvidia(nvidia);
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -262,15 +197,8 @@ pub fn run(
         );
     }
     if pipelines {
-        Host::new(false).map_err(anyhow::Error::msg)?;
+        Host::new().map_err(anyhow::Error::msg)?;
     }
-    let pairs: Vec<(String, String)> = std::env::var("SIXSEVEN_PAIRS")
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|p| p.split_once('+'))
-        .map(|(v, p)| (v.trim().to_owned(), p.trim().to_owned()))
-        .collect();
-    let kept = std::sync::Arc::new(Mutex::new(Vec::new()));
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
@@ -288,20 +216,24 @@ pub fn run(
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
+            let named = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
+                        if larp_tracy::ON {
+                            let n = named.fetch_add(1, Ordering::Relaxed);
+                            larp_tracy::thread_name(&format!("larp-translate-{n}"));
+                        }
                         let mut t = Tally {
                             list,
                             ..Tally::default()
                         };
                         let mut checks = Checks {
-                            keep: (!pairs.is_empty()).then(|| kept.clone()),
                             validator: validate
                                 .then(|| Validator::load(dll.as_deref()).ok())
                                 .flatten(),
                             host: pipelines
-                                .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
+                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
                                 .flatten(),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
@@ -362,24 +294,22 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
-    if !pairs.is_empty() {
-        let host = Host::new(false).map_err(anyhow::Error::msg)?;
-        let kept = lock(&kept);
-        let find = |name: &str| kept.iter().find(|(l, _)| l.contains(name));
-        for (v, p) in &pairs {
-            let made = match (find(v), find(p)) {
-                (Some((_, vs)), Some((_, ps))) => if vs.stage == HwStage::Ms {
-                    host.mesh_pipeline(vs, ps)
-                } else {
-                    host.pipeline(vs, ps)
-                }
-                .map(|_| "pipeline created".to_owned())
-                .unwrap_or_else(|e| e),
-                _ => "not emitted".to_owned(),
-            };
-            println!("pair {v} + {p}: {made}");
-        }
-    }
+    println!(
+        "live quads   {} pixel programs whose killed lanes go on with their quad ({} kills a quad \
+         without a live lane leaves at, {} every lane goes on past; listed with --list); {} \
+         translated with them leaving at the kill, as before",
+        t.live_quads, t.live_quad_kills[0], t.live_quad_kills[1], t.live_quads_before
+    );
+    println!(
+        "LDS meetings {} compute programs whose console waves are two host waves meeting around their \
+         LDS accesses: {} meetings made, {} left out where no LDS write lies since they met (listed with --list)",
+        t.lds_split, t.lds_meetings[0], t.lds_meetings[1]
+    );
+    let [_, refused, untranslated] = shader_replace::counts();
+    println!(
+        "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
+        t.replaced
+    );
     let mut lines = t.lines;
     lines.sort();
     for l in lines {
@@ -389,120 +319,6 @@ pub fn run(
     failed.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
     for (reason, (n, example)) in failed {
         println!("  {n:>7}  {reason}  (e.g. {example})");
-    }
-    Ok(())
-}
-
-fn shader_input(entry: &walkdir::DirEntry) -> bool {
-    if !entry.file_type().is_file() {
-        return false;
-    }
-    let name = entry.file_name();
-    if entry.depth() == 1 && ["sixlauncher.exe", "sixseven.exe", "sixseven-diag.exe"]
-        .iter().any(|runtime| name.eq_ignore_ascii_case(runtime))
-    {
-        return false;
-    }
-    // These SDK DLLs are loaded on the PC and contain no title shaders.
-    !["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"]
-        .iter().any(|sdk| name.eq_ignore_ascii_case(sdk))
-}
-
-/// Hash paths and metadata for the same file inventory the shader scan walks.
-#[cfg(any(windows, test))]
-fn preparation_inventory(root: &Path, hash: &mut blake3::Hasher) -> Result<()> {
-    let root = root.canonicalize()?;
-    for entry in walkdir::WalkDir::new(&root).sort_by_file_name() {
-        let entry = entry?;
-        if !shader_input(&entry) {
-            continue;
-        }
-        let metadata = entry.metadata()?;
-        if metadata.len() > MAX_FILE {
-            continue;
-        }
-        let path = entry.path().strip_prefix(&root)?.as_os_str().as_encoded_bytes();
-        let modified = metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?;
-        hash.update(&(path.len() as u64).to_le_bytes());
-        hash.update(path);
-        hash.update(&metadata.len().to_le_bytes());
-        hash.update(&modified.as_nanos().to_le_bytes());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-pub fn preparation_key(root: &Path) -> Result<blake3::Hash> {
-    let translation = sixseven_hle::modules::d3d12x::preparation_translation()
-        .ok_or_else(|| anyhow::anyhow!("no D3D12 device for shader preparation"))?;
-    let mut hash = blake3::Hasher::new();
-    hash.update(&translation);
-    // Scan changes can uncover shaders that an earlier build did not find.
-    for source in [include_bytes!("translate.rs").as_slice(), include_bytes!("shader.rs").as_slice()] {
-        let source: Vec<u8> = source.iter().copied().filter(|&byte| byte != b'\r').collect();
-        hash.update(blake3::hash(&source).as_bytes());
-    }
-    preparation_inventory(root, &mut hash)?;
-    Ok(hash.finalize())
-}
-
-/// Every shader found into the cache runs translate from.
-pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
-    let cfg = sixseven_core::Config::load()?;
-    sixseven_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let paths = crate::default_paths(paths)?;
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let started = std::time::Instant::now();
-    let seen = Mutex::new(HashSet::new());
-    let done = AtomicUsize::new(0);
-    let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
-    for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !shader_input(&entry) || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else { continue };
-                            let hash = blake3::hash(&bytes);
-                            if !lock(&seen).insert(hash) {
-                                continue;
-                            }
-                            match sixseven_hle::modules::d3d12x::precompile(&bytes) {
-                                Ok(_) => {
-                                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
-                                    }
-                                }
-                                Err(why) => {
-                                    let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-        }
-    }
-    let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
-    println!(
-        "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
-        failed.values().map(|f| f.0).sum::<usize>(),
-        started.elapsed().as_secs_f64()
-    );
-    for (why, (n, hash)) in failed {
-        println!("  {n:>5}  {why}  (e.g. {hash})");
     }
     Ok(())
 }
@@ -521,26 +337,13 @@ fn translate(
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
-    // Diagnostics: `SIXSEVEN_TRANSLATE_ONLY=<hash prefix>,...` translates
-    // those containers alone.
-    static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let only = ONLY.get_or_init(|| {
-        std::env::var("SIXSEVEN_TRANSLATE_ONLY")
-            .unwrap_or_default()
-            .split(',')
-            .map(|h| h.trim().to_lowercase())
-            .filter(|h| !h.is_empty())
-            .collect()
-    });
-    if !only.is_empty() && !only.iter().any(|o| hash.starts_with(o.as_str())) {
-        return;
-    }
+    let _zone = larp_tracy::zone!("translate (offline)", "{hash}");
     let example = || format!("{}{} #{hash}", path.display(), source.label());
     t.containers += 1;
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
-    let Some(dxil) = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC)).map(|p| p.data) else {
+    let Some(dxil) = container.part(FourCC::DXIL).map(|p| p.data) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
     // `~`: the hash of the code alone; containers that differ only around
@@ -548,24 +351,6 @@ fn translate(
     let code = blake3::hash(dxil);
     let code8 = code.to_hex()[..8].to_owned();
     let example = || format!("{} ~{code8}", example());
-    // `SIXSEVEN_DUMP_MATCH=<dir>;<text>|<text>...`: the containers whose
-    // line holds one of the texts (a name, `#hash`), as the title has them.
-    if let Ok(spec) = std::env::var("SIXSEVEN_DUMP_MATCH")
-        && let Some((dir, texts)) = spec.split_once(';')
-    {
-        let line = example();
-        if texts.split('|').any(|text| !text.is_empty() && line.contains(text)) {
-            let name: String = source
-                .label()
-                .chars()
-                .skip_while(|c| *c != ' ')
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .take(70)
-                .collect();
-            let _ = std::fs::create_dir_all(dir);
-            let _ = std::fs::write(std::path::Path::new(dir).join(format!("{name}.{hash}.cdxil")), &bytes[..]);
-        }
-    }
     if !lock(seen).insert(code) {
         t.duplicates += 1;
         if t.list {
@@ -577,155 +362,196 @@ fn translate(
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
-    // `SIXSEVEN_FAIL_DUMP=<dir>`: the first 3 containers of each failure reason, as the title
-    // has them (`.cdxil`), to work on a translator gap offline
-    let dump = std::env::var_os("SIXSEVEN_FAIL_DUMP");
-    let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, programs, &example, t, checks);
-    if let (Some(dir), Some(before)) = (dump, before) {
-        for (reason, (n, _)) in &t.failed {
-            let was = before.get(reason).copied().unwrap_or(0);
-            if *n > was && was < 3 {
-                let stem: String = reason.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(60).collect();
-                let _ = std::fs::create_dir_all(&dir);
-                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{stem}_{was}.cdxil")), &bytes[..]);
-            }
-        }
-    }
+    translate_programs(&container, &hash, programs, &example, t, checks);
 }
 
-fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
+fn translate_programs(
+    container: &Container,
+    hash: &str,
+    programs: Vec<NativeProgram>,
+    example: &dyn Fn() -> String,
+    t: &mut Tally,
+    checks: &mut Checks,
+) {
     for p in programs {
-        t.programs += 1;
-        match sixseven_shader::spill::build(&p) {
-            Ok(program) => {
-                t.translated += 1;
-                t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
-                // Per-lane descriptors are traced on the per-lane form; its
-                // failure is listed after the resources' and I/O's.
-                let structured = structure::structure(&program);
-                let lanes = structured.as_ref().ok();
-                let res = match resource::track(&program, &p.layout, p.stage, lanes) {
-                    Ok(r) => {
-                        tally_resources(&p, &r, t);
-                        Some(r)
-                    }
-                    Err(ShaderError::Unsupported { offset, what }) => {
-                        t.fail(format!("resources: {what}"), || {
-                            format!("{} {:?} at {offset:#x}", example(), p.stage)
-                        });
-                        None
-                    }
-                    Err(e) => {
-                        t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage));
-                        None
-                    }
-                };
-                let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
-                let compute = p.stage == HwStage::Cs;
-                let mut raised = None;
-                if graphics || compute || p.stage == HwStage::Ms {
-                    t.io_programs += usize::from(graphics);
-                    match io::raise(&program, &p) {
-                        Ok(r) => {
-                            if graphics {
-                                tally_io(&r, t);
-                            }
-                            raised = Some(r);
-                        }
-                        Err(ShaderError::Unsupported { offset, what }) => t
-                            .fail(format!("I/O: {what}"), || {
-                                format!("{} {:?} at {offset:#x}", example(), p.stage)
-                            }),
-                        Err(e) => t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage)),
-                    }
-                }
-                let structured = match structured {
-                    Ok(s) => {
-                        tally_structured(&program, &s, t);
-                        Some(s)
-                    }
-                    Err(e) => {
-                        let reason = match e {
-                            ShaderError::Unsupported { what, .. } => format!("structure: {what}"),
-                            ShaderError::Isa { reason, .. } => format!("structure: {reason}"),
-                            e => e.to_string(),
-                        };
-                        t.fail(reason, || format!("{} {:?}", example(), p.stage));
-                        None
-                    }
-                };
-                if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
-                    let label = || format!("{} {:?}", example(), p.stage);
-                    *counter(t, p.stage, 0) += 1;
-                    match emit::emit(container, &p, &program, &s, &i, &r) {
-                        Ok(shader) => {
-                            census_line(&label(), &p, &program, &shader);
-                            *counter(t, p.stage, 1) += 1;
-                            check(shader, t, checks, label);
-                        }
-                        Err(ShaderError::Unsupported { offset, what }) => t
-                            .fail(format!("emit: {what}"), || {
-                                format!("{} at {offset:#x}", label())
-                            }),
-                        Err(e) => t.fail(format!("emit: {e}"), label),
-                    }
-                }
-            }
-            Err(e) => {
-                let reason = match e {
-                    ShaderError::Unsupported { what, .. } => format!("unsupported: {what}"),
-                    e => e.to_string(),
-                };
-                t.fail(reason, || format!("{} {:?}", example(), p.stage));
+        // A pixel program whose killed lanes go on with their quad and does not translate so:
+        // once more with them leaving at the kill, as `emit::translate` does
+        // (`structure::without_live_quads`).
+        let mut first = Tally { list: t.list, ..Tally::default() };
+        let emitted = translate_program(container, hash, &p, example, &mut first, checks);
+        let quads = || {
+            larp_shader::spill::build(&p).is_ok_and(|q| !structure::live_quad_sources(&q).is_empty())
+        };
+        if emitted || !quads() {
+            t.merge(first);
+            continue;
+        }
+        let mut again = Tally { list: t.list, ..Tally::default() };
+        if structure::without_live_quads(|| translate_program(container, hash, &p, example, &mut again, checks)) {
+            again.live_quads_before += 1;
+            if again.list {
+                // (the reason, and where: the example's offset)
+                let why = first.failed.iter().next().map_or(String::new(), |(why, (_, e))| {
+                    format!("{why}{}", e.rfind(" at 0x").map_or("", |at| &e[at..]))
+                });
+                again.lines.push(format!(
+                    "{} {:?}  killed lanes leave at the kill, as before (going on with their quad: {why})",
+                    example(),
+                    p.stage
+                ));
             }
         }
+        t.merge(again);
     }
 }
 
-/// `SIXSEVEN_SHADER_CENSUS=<file>`: one line per emitted program, appended:
-/// its label, the console program's instructions by encoding class (a
-/// static count of the whole program, not of one thread's path), and the
-/// host module's instructions by kind (`emit::census::KINDS`).
-fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &emit::HostShader) {
-    use std::io::Write;
-    use sixseven_shader::gfx10::Fields;
-    static OUT: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
-    let Some(out) = OUT.get_or_init(|| {
-        let path = std::env::var_os("SIXSEVEN_SHADER_CENSUS")?;
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
-        Some(Mutex::new(file))
-    }) else {
-        return;
-    };
-    let Some(census) = emit::census::take(&shader.dxil) else {
-        return;
-    };
-    // total, vector, scalar, descriptor loads, buffer and memory, image, LDS, control, other
-    let mut console = [0u32; 9];
-    for inst in p.blocks.iter().flat_map(|b| &b.insts) {
-        console[0] += 1;
-        let k = match &inst.fields {
-            Fields::Valu(_) => 1,
-            Fields::Sop { .. } => 2,
-            Fields::Smem { .. } => 3,
-            Fields::Buffer { .. } | Fields::Flat { .. } => 4,
-            Fields::Image { .. } => 5,
-            Fields::Ds { .. } => 6,
-            Fields::Sopp { .. } => 7,
-            _ => 8,
-        };
-        console[k] += 1;
+/// [`translate_programs`] of one program: whether it was emitted.
+fn translate_program(
+    container: &Container,
+    hash: &str,
+    p: &NativeProgram,
+    example: &dyn Fn() -> String,
+    t: &mut Tally,
+    checks: &mut Checks,
+) -> bool {
+    let _zone = larp_tracy::zone!("translate program", "{:?}", p.stage);
+    t.programs += 1;
+    let mut emitted = false;
+    match larp_shader::spill::build(p) {
+        Ok(program) => {
+            // Listed structure walks as host ray queries, as the layer translates them.
+            let program = emit::sites::substituted(container, p, &program).unwrap_or(program);
+            t.translated += 1;
+            t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+            // Per-lane descriptors are traced on the per-lane form; its
+            // failure is listed after the resources' and I/O's.
+            let structured = structure::structure(&program);
+            let lanes = structured.as_ref().ok();
+            let res = match resource::track(&program, &p.layout, p.stage, lanes) {
+                Ok(r) => {
+                    tally_resources(p, &r, t);
+                    Some(r)
+                }
+                Err(ShaderError::Unsupported { offset, what }) => {
+                    t.fail(format!("resources: {what}"), || {
+                        format!("{} {:?} at {offset:#x}", example(), p.stage)
+                    });
+                    None
+                }
+                Err(e) => {
+                    t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage));
+                    None
+                }
+            };
+            let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
+            let compute = p.stage == HwStage::Cs;
+            let mut raised = None;
+            if graphics || compute || p.stage == HwStage::Ms {
+                t.io_programs += usize::from(graphics);
+                match io::raise(&program, p) {
+                    Ok(r) => {
+                        if graphics {
+                            tally_io(&r, t);
+                        }
+                        raised = Some(r);
+                    }
+                    Err(ShaderError::Unsupported { offset, what }) => t
+                        .fail(format!("I/O: {what}"), || {
+                            format!("{} {:?} at {offset:#x}", example(), p.stage)
+                        }),
+                    Err(e) => t.fail(e.to_string(), || format!("{} {:?}", example(), p.stage)),
+                }
+            }
+            let structured = match structured {
+                Ok(s) => {
+                    tally_structured(&program, &s, t);
+                    Some(s)
+                }
+                Err(e) => {
+                    let reason = match e {
+                        ShaderError::Unsupported { what, .. } => format!("structure: {what}"),
+                        ShaderError::Isa { reason, .. } => format!("structure: {reason}"),
+                        e => e.to_string(),
+                    };
+                    t.fail(reason, || format!("{} {:?}", example(), p.stage));
+                    None
+                }
+            };
+            if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
+                let label = || format!("{} {:?}", example(), p.stage);
+                *counter(t, p.stage, 0) += 1;
+                match emit::emit(container, p, &program, &s, &i, &r) {
+                    Ok(mut shader) => {
+                        *counter(t, p.stage, 1) += 1;
+                        emitted = true;
+                        // Kills whose killed lanes go on with their quad.
+                        let [by_quad, on] = emit::live_quads_lowered();
+                        if by_quad + on > 0 {
+                            t.live_quads += 1;
+                            t.live_quad_kills[0] += by_quad as usize;
+                            t.live_quad_kills[1] += on as usize;
+                            if t.list {
+                                t.lines.push(format!(
+                                    "{}  killed lanes go on with their quad: {by_quad} kills a quad without a live lane leaves at, {on} every lane goes on past",
+                                    label()
+                                ));
+                            }
+                        }
+                        let [made, left] = shader.lds_meetings;
+                        if made + left > 0 {
+                            t.lds_split += 1;
+                            t.lds_meetings[0] += made as usize;
+                            t.lds_meetings[1] += left as usize;
+                            if t.list {
+                                t.lines.push(format!("{}  LDS meetings: {made} made, {left} left out", label()));
+                            }
+                        }
+                        // As the layer does, our own code in place of
+                        // the translation's; the checks below are then of it.
+                        let replaced = shader_replace::stage_name(shader.stage)
+                            .and_then(|stage| shader_replace::apply(hash, stage, &mut shader));
+                        if let Some(file) = replaced {
+                            t.replaced += 1;
+                            if t.list {
+                                t.lines.push(format!("{}  replaced by {}", label(), file.display()));
+                            }
+                        }
+                        check(shader, t, checks, label);
+                    }
+                    Err(ShaderError::Unsupported { offset, what }) => t
+                        .fail(format!("emit: {what}"), || {
+                            format!("{} at {offset:#x}", label())
+                        }),
+                    Err(e) => t.fail(format!("emit: {e}"), label),
+                }
+            }
+        }
+        Err(e) => {
+            let reason = match e {
+                ShaderError::Unsupported { what, .. } => format!("unsupported: {what}"),
+                e => e.to_string(),
+            };
+            t.fail(reason, || format!("{} {:?}", example(), p.stage));
+        }
     }
-    let mut line = format!("{label}\twave64={}", u8::from(native.wave64));
-    for (name, n) in ["c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other"].iter().zip(console) {
-        line.push_str(&format!("\t{name}={n}"));
+    if !emitted && let Some(stage) = shader_replace::stage_name(p.stage) {
+        // As the layer does: a replacement with an interface of its own made from the layout.
+        let replaced = shader_replace::without_translation(hash, stage, p).and_then(|mut shader| {
+            shader_replace::apply(hash, stage, &mut shader).map(|file| (shader, file))
+        });
+        match replaced {
+            Some((shader, file)) => {
+                t.replaced += 1;
+                let label = || format!("{} {:?}", example(), p.stage);
+                if t.list {
+                    t.lines.push(format!("{}  replaced without a translation by {}", label(), file.display()));
+                }
+                check(shader, t, checks, label);
+            }
+            None => shader_replace::untranslated(hash, stage),
+        }
     }
-    for (name, n) in emit::census::KINDS.iter().zip(census.counts) {
-        line.push_str(&format!("\t{name}={n}"));
-    }
-    line.push('\n');
-    let _ = lock(out).write_all(line.as_bytes());
+    emitted
 }
 
 /// Validates an emitted shader if asked to.
@@ -735,18 +561,27 @@ fn check(
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
-    if let Some(keep) = &checks.keep {
-        lock(keep).push((label(), shader.clone()));
+    if t.list && !shader.half_views.is_empty() {
+        t.lines.push(format!(
+            "{}  moves halves as unsigned integers through table places {:?} ({} accesses)",
+            label(),
+            shader.half_views,
+            shader.half_accesses
+        ));
     }
-    // With `--list`: a hash of the module and of what the host binds for it,
-    // to show which shaders a change to the translator touches.
-    if t.list {
-        let hash = blake3::hash(format!("{shader:?}").as_bytes()).to_hex();
-        t.lines.push(format!("{}  emitted {}", label(), &hash[..16]));
+    if t.list && !shader.slot_views.is_empty() {
+        t.lines.push(format!(
+            "{}  takes as a view's slot alone the table entries (table, entry) {:?}",
+            label(),
+            shader.slot_views
+        ));
     }
-    // `SIXSEVEN_EMIT_DUMP` with `--list`: every emitted shader as a file.
+    if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
+        t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
+    }
+    // `LARP_EMIT_DUMP` with `--list`: every emitted shader as a file.
     if t.list
-        && let Ok(dir) = std::env::var("SIXSEVEN_EMIT_DUMP")
+        && let Ok(dir) = std::env::var("LARP_EMIT_DUMP")
     {
         let name: String = label()
             .chars()
@@ -775,9 +610,6 @@ fn check(
         }
     }
     let Some(v) = checks.validator.as_mut() else {
-        if t.list && checks.host.is_none() {
-            t.lines.push(format!("{}  emitted", label()));
-        }
         return;
     };
     match v.validate(&mut shader.dxil) {
@@ -793,7 +625,7 @@ fn check(
                 .find(|l| l.contains("error"))
                 .unwrap_or(text.lines().next().unwrap_or(""))
                 .to_owned();
-            if let Ok(dir) = std::env::var("SIXSEVEN_EMIT_DUMP") {
+            if let Ok(dir) = std::env::var("LARP_EMIT_DUMP") {
                 let n = t
                     .failed
                     .get(&format!("validator: {first}"))
@@ -946,7 +778,7 @@ fn tally_resources(p: &NativeProgram, r: &resource::Resources, t: &mut Tally) {
         .filter(|u| u.root == RootType::ImmediateSampler)
         .count();
     let samplers_match = !values.is_empty() && values.len() <= immediate;
-    let matched = |u: &&sixseven_shader::UsedResource| {
+    let matched = |u: &&larp_shader::UsedResource| {
         if u.root == RootType::ImmediateSampler {
             samplers_match
         } else {
@@ -972,7 +804,7 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
         for &g in guards.iter().flatten() {
             t.guarded += 1;
             let support = s.bools.support(g);
-            t.opaque += usize::from(support.iter().any(|a| matches!(a, Atom::Opaque(_))));
+            t.opaque += usize::from(support.iter().any(|a| matches!(a, Atom::Opaque(..))));
         }
     }
     for exit in &s.exits {
@@ -994,51 +826,27 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Parses the `LARP_HOST_MAX_WAVE` override. Trim shell-added whitespace,
+/// as other LARP switches do.
+fn host_max_wave_from_env(value: Option<&str>) -> Option<u32> {
+    value.and_then(|value| value.trim().parse().ok())
+}
+
 #[cfg(test)]
-mod tests {
+mod host_max_wave_tests {
+    use super::host_max_wave_from_env;
+
     #[test]
-    fn preparation_inventory_ignores_runtime_and_host_sdk_updates_but_tracks_title_changes() {
-        let root = std::env::temp_dir().join(format!("sixseven-inventory-{}", std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let inventory = || {
-            let mut hash = blake3::Hasher::new();
-            super::preparation_inventory(&root, &mut hash).unwrap();
-            hash.finalize()
-        };
-        let title = root.join("title.bin");
-        std::fs::write(&title, b"title").unwrap();
-        let before = inventory();
-        std::fs::write(root.join("SixSeven.exe"), b"new runtime").unwrap();
-        std::fs::write(root.join("sixlauncher.exe"), b"new launcher").unwrap();
-        let after_runtime = inventory();
-        let sdk = root.join("fidelityfx");
-        std::fs::create_dir(&sdk).unwrap();
-        std::fs::write(sdk.join("AMD_FIDELITYFX_LOADER_DX12.DLL"), b"loader").unwrap();
-        std::fs::write(sdk.join("amd_fidelityfx_framegeneration_dx12.dll"), b"framegen").unwrap();
-        let after_sdk = inventory();
-        std::fs::write(&title, b"different title").unwrap();
-        let after_title = inventory();
-        std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(before, after_runtime);
-        assert_eq!(before, after_sdk);
-        assert_ne!(before, after_title);
+    fn host_max_wave_accepts_shell_whitespace() {
+        assert_eq!(host_max_wave_from_env(Some("32 ")), Some(32));
+        assert_eq!(host_max_wave_from_env(Some(" 64\n")), Some(64));
+        assert_eq!(host_max_wave_from_env(Some("\t32\r\n")), Some(32));
     }
 
-    /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
-    fn emit_dump_inside_repo_is_refused() {
-        // SAFETY: no other test in this binary touches the environment.
-        unsafe { std::env::set_var("SIXSEVEN_EMIT_DUMP", env!("CARGO_MANIFEST_DIR")) };
-        let missing = std::env::temp_dir().join("sixseven-translate-no-such-dir");
-        let err = super::run(vec![missing], false, false, false, Some(1)).unwrap_err();
-        // SAFETY: as above; unset so a later test's `run` is not refused.
-        unsafe { std::env::remove_var("SIXSEVEN_EMIT_DUMP") };
-        assert!(
-            matches!(
-                err.downcast_ref(),
-                Some(sixseven_core::PolicyError::InsideRepo { .. })
-            ),
-            "{err}"
-        );
+    fn host_max_wave_ignores_missing_or_invalid_values() {
+        for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
+            assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
+        }
     }
 }

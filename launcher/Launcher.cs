@@ -39,8 +39,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("SixSeven")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
 [assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.35")]
-[assembly: AssemblyInformationalVersion("0.1.0-preview.35")]
+[assembly: AssemblyFileVersion("0.1.0.36")]
+[assembly: AssemblyInformationalVersion("0.1.0-preview.36")]
 
 namespace SixSeven
 {
@@ -485,18 +485,10 @@ namespace SixSeven
                     new string[] { "auto", "6", "8", "10", "12", "16", "20", "24" },
                     new string[] { "Auto (Windows budget; " + card.Description + ")", "6 GB", "8 GB", "10 GB", "12 GB", "16 GB", "20 GB", "24 GB" },
                     "Auto follows the budget reported by Windows. A lower limit leaves more headroom for other programs."),
-                new Opt("textures", "Texture loading", false, "auto",
+                new Opt("textures", "Texture detail", false, "auto",
                     new string[] { "auto", "sharp", "ondemand" },
-                    new string[] { "Auto (all detail)", "All detail loaded (sharp)", "Detail on demand (less VRAM, blurry or missing textures)" },
-                    "All detail loaded: every texture level is put on the card. On demand: levels are loaded as they are needed; less memory, but on a full card textures stay blurry or missing (Series S test at 6 GB, 2026-11-28). Auto: all detail on every card."),
-                new Opt("water", "Water", false, "light",
-                    new string[] { "light", "nopatches" },
-                    new string[] { "With its light (dark patches can show)", "No dark patches (darker water, faster)" },
-                    "The water's see-through light is made tile by tile by two of the game's programs whose translation for NVIDIA cards leaves some tiles black: dark patches around boats, people and floating objects. Leaving them out removes every patch and about 15 ms of the card's work a frame in water scenes, and the water looks darker and bluer (no teal glow). A real fix of the translation would bring the light back without the patches."),
-                new Opt("ambient", "Dark areas", false, "0.8",
-                    new string[] { "0.6", "0.8", "1.0", "1.3", "1.6" },
-                    new string[] { "Darker (0.6)", "As tested (0.8)", "Brighter (1.0)", "Bright (1.3)", "Brightest (1.6)" },
-                    "Ray tracing is off: an estimate stands in for the light that reaches rooms and shadows indirectly. This is the share of that estimate that is used; a higher value lifts dark rooms and shadows."),
+                    new string[] { "Auto (full detail)", "Full detail", "One mip level lower" },
+                    "Lower texture detail reduces VRAM use and can make some surfaces look softer."),
                 new Opt("fps", "Render FPS target", false, "title",
                     new string[] { "title", "40", "60" },
                     new string[] { "30 fps (title default)", "40 fps (experimental)", "60 fps (experimental)" },
@@ -624,15 +616,12 @@ namespace SixSeven
             // (auto was "on demand under 11 GB" until 2026-11-28: on a 6 GB card it left the opening's textures and
             // models missing, ~19,600 waiting; off, as the layer's default, they load)
             if (textures == "ondemand") env["SIXSEVEN_LEVELS_ON_DEMAND"] = "1";
-            env["SIXSEVEN_AMBIENT"] = s.Get("ambient", "0.8");
             env["SIXSEVEN_DISPLAY"] = s.Get("display", "fullscreen");
-            // Water without its tiled light (the two programs that leave black tiles on NVIDIA).
-            if (s.Get("water", "light") == "nopatches") env["SIXSEVEN_LEAVE_OUT"] = env["SIXSEVEN_LEAVE_OUT"] + ",5dc3b25986622949,6f225b641c5b0708";
             // Lossless Scaling (an app the player starts): DLSS Frame Generation off (the DLSS block above sets it only
             // for 1, 3 and 4), borderless full screen, and frames shown at the next refresh, so its capture of the
             // window gets whole frames.
             // AMD FSR 3 frame generation (the layer checks AMD's signatures; without the files it stays off and says so).
-            if (s.Get("framegen", "0") == "fsr" && (SeriesS(s) || env.ContainsKey("SIXSEVEN_DLSS")))
+            if (s.Get("framegen", "0") == "fsr")
             {
                 env["SIXSEVEN_FSR_FRAMEGEN"] = "1";
                 string sdk = s.Get("fidelityfx_dir", "");
@@ -652,8 +641,6 @@ namespace SixSeven
                 if (!env.ContainsKey("SIXSEVEN_VRAM_BUDGET_MB") && card.Gb > 4) env["SIXSEVEN_VRAM_BUDGET_MB"] = ((int)((card.Gb - 2.5) * 1024)).ToString();
             }
             env["SIXSEVEN_LAUNCHER_KEYS"] = "1";
-            if (!File.Exists(ControlSet.FilePath)) new ControlSet().Save();
-            env["SIXSEVEN_CONTROLS_FILE"] = ControlSet.FilePath;
             if (CacheDir(s).Length > 0) env["SIXSEVEN_CACHE_DIR"] = CacheDir(s);
             string fps = s.Get("fps", "title");
             if (fps == "40") env["SIXSEVEN_FRAME_INTERVAL_MS"] = "25";
@@ -845,9 +832,6 @@ namespace SixSeven
             picks.Add(new KeyValuePair<string, string>("fps", "title"));
             picks.Add(new KeyValuePair<string, string>("vram", "auto"));
             picks.Add(new KeyValuePair<string, string>("textures", "auto"));
-            picks.Add(new KeyValuePair<string, string>("ambient", "0.8"));
-            // v0.8.2 fixed the water's dark blocks: its lighting is on again for everyone.
-            picks.Add(new KeyValuePair<string, string>("water", "light"));
             if (card.Amd) notes.Add("The title uses its own FidelityFX upscaling on AMD.");
             return picks;
         }
@@ -1182,8 +1166,6 @@ namespace SixSeven
                     fidelityFxStatus.Text = found ? "FidelityFX files found" : "FidelityFX files missing";
                     fidelityFxStatus.ForeColor = found ? Theme.Good : Theme.Accent;
                     frameGenerationHelp.Text = "Adds one generated frame between rendered frames.";
-                    if (!Settings.SeriesS(store) && (!Settings.DlssUsable(store, card) || store.Get("dlss", "balanced") == "off"))
-                        frameGenerationHelp.Text += Environment.NewLine + "Series X requires DLSS upscaling.";
                     break;
                 case "lossless":
                     frameGenerationHelp.Text = "Start the Lossless Scaling app separately and enable LSFG there.";
@@ -1297,6 +1279,7 @@ namespace SixSeven
     class ControlSet
     {
         public static readonly string FilePath = Path.Combine(Store.Dir, "controls.txt");
+        public static readonly string RuntimePath = Path.Combine(Store.Dir, "controls.ini");
         public static readonly string[] Names = {
             "menu", "view", "a", "b", "x", "y", "up", "down", "left", "right", "lb", "rb",
             "ls", "rs", "lt", "rt", "move_up", "move_down", "move_left", "move_right",
@@ -1358,6 +1341,41 @@ namespace SixSeven
             }
             catch (IOException) { }
             return c;
+        }
+
+        public static void MigrateRuntimeBindings()
+        {
+            if (File.Exists(RuntimePath) || !File.Exists(FilePath)) return;
+            var old = Load();
+            var map = new[] { "menu", "view", "a", "b", "x", "y", "dpad_up", "dpad_down", "dpad_left", "dpad_right",
+                "lb", "rb", "ls", "rs", "lt", "rt", "move_up", "move_down", "move_left", "move_right",
+                "right_stick_up", "right_stick_down", "right_stick_left", "right_stick_right" };
+            var ini = new StringBuilder("profile = custom\n");
+            for (int i = 0; i < map.Length; i++)
+            {
+                int first = old.Keys[2 * i], second = old.Keys[2 * i + 1];
+                if (i == 14 || i == 15) { first = first == 0 ? second : first; second = 0; }
+                var keys = new List<string>(2);
+                if (first != 0) keys.Add("0x" + first.ToString("X2", CultureInfo.InvariantCulture));
+                if (second != 0 && second != first) keys.Add("0x" + second.ToString("X2", CultureInfo.InvariantCulture));
+                ini.Append(map[i]).Append(" = ").AppendLine(keys.Count == 0 ? "none" : string.Join(", ", keys.ToArray()));
+            }
+            ini.AppendFormat(CultureInfo.InvariantCulture, "sensitivity = {0:0.##}\ninvert_y = {1}\n",
+                old.Sensitivity, old.InvertY ? 1 : 0);
+            string temporary = RuntimePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temporary, ini.ToString(), new UTF8Encoding(false));
+                File.Move(temporary, RuntimePath);
+            }
+            catch (IOException)
+            {
+                if (!File.Exists(RuntimePath)) throw;
+            }
+            finally
+            {
+                if (File.Exists(temporary)) File.Delete(temporary);
+            }
         }
 
         public void Save()
@@ -1735,7 +1753,7 @@ namespace SixSeven
             extraBox.Font = Scaling.Font("Consolas", 9f);
             extraBox.Location = new Point(x + 130, y); extraBox.Size = new Size(w - 130, 50);
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
-            extraBox.Enter += delegate { panel.Hint.Text = "One NAME=value a line, for example AMBIENT=0.6 (SIXSEVEN_ is put in front). The switches are described in the README and in the code where each is read. They override the lists above."; };
+            extraBox.Enter += delegate { panel.Hint.Text = "One runtime switch per line, for example LARP_EXPOSURE=0.5. These override the lists above."; };
             extraBox.Leave += delegate { RefreshAdapter(); };
             y += 60;
             status = new Label();
@@ -1746,7 +1764,7 @@ namespace SixSeven
             play.Location = new Point(x, y); play.Size = new Size(200, 40);
             Button keys = Theme.Button("Controls", false);
             keys.Location = new Point(x + 212, y + 3); keys.Width = 104;
-            keys.Click += delegate { using (ControlsForm f = new ControlsForm(false)) f.ShowDialog(this); };
+            keys.Click += delegate { MessageBox.Show(this, "Press F10 in game and open Controls to change bindings.", "SixSeven Controls"); };
             play.Click += delegate { Play(); };
             Button shortcut = Theme.Button("Desktop shortcut", false);
             shortcut.Location = new Point(x + 324, y + 3); shortcut.Width = 128;
@@ -2040,86 +2058,26 @@ namespace SixSeven
             return false;
         }
 
-        // (Worker thread.) Runtime check, shaders, pipelines, then the title.
+        // The runtime owns shader and pipeline preparation for this release.
         void Prepare(string exe, string console, Dictionary<string, string> env)
         {
             try
             {
                 Directory.CreateDirectory(Store.LogDir);
+                ControlSet.MigrateRuntimeBindings();
                 if (!PrepareD3d12(env)) return;
-                Dictionary<string, string> toolEnv = new Dictionary<string, string>(env, StringComparer.OrdinalIgnoreCase);
-                // The tools cannot ask the card as a run does: NVIDIA and Intel cards run waves of
-                // 32 lanes, AMD cards the console's 64.
-                if (!card.Amd && !toolEnv.ContainsKey("SIXSEVEN_HOST_WAVE")) toolEnv["SIXSEVEN_HOST_WAVE"] = "32";
-                string runtimeHash = RuntimeHash(RuntimeExecutable);
-                string titleFolder = QuotePath(Path.GetDirectoryName(exe));
-                string stamp = "";
-                string prepLog = Path.Combine(Store.LogDir, "prepare.log");
-                File.WriteAllText(prepLog, "");
-                string cacheLine = "";
-                int config = RunTool("config --shader-inputs " + titleFolder, toolEnv, prepLog, delegate(string line)
-                {
-                    if (line.StartsWith("cache_dir   : ", StringComparison.Ordinal)) cacheLine = line;
-                    const string key = "shader_preparation_key: ";
-                    if (line.StartsWith(key, StringComparison.Ordinal)) stamp = line.Substring(key.Length);
-                });
-                if (preparation.Cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
-                string stampFile = config == 0 && stamp.Length > 0 ? ShaderPreparationStamp(here, cacheLine) : "";
-                bool shadersPrepared = HasShaderPreparation(stampFile, stamp);
-                DateTime began = DateTime.Now;
-                if (!shadersPrepared)
-                {
-                    int total = 0;
-                    int.TryParse(store.Get("shader_total", "0"), out total);
-                    // The title 1.0.2.1 has 25,758 (before a first pass has counted them here).
-                    if (total == 0) total = 25758;
-                    int last = 0;
-                    Stage("Translating the title's shaders", "Preparing shaders for the title and graphics settings.", -1, 0);
-                    int code = RunTool("shaders " + titleFolder, toolEnv, prepLog, delegate(string line)
-                    {
-                        Match m = Regex.Match(line, @"^(\d+) shaders in the cache");
-                        if (!m.Success) return;
-                        last = int.Parse(m.Groups[1].Value);
-                        Stage("Translating the title's shaders", string.Format("{0:N0} shaders done, {1:0} s.", last, (DateTime.Now - began).TotalSeconds), last, total);
-                    });
-                    if (preparation.Cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
-                    if (code != 0) { Ui(delegate { BackToLauncher("The shaders could not be translated (see prepare.log under Logs). Is the game folder right?"); }); return; }
-                    if (stampFile.Length > 0)
-                    {
-                        try { File.WriteAllText(stampFile, stamp); }
-                        catch (IOException e) { File.AppendAllText(prepLog, "# " + e.Message + Environment.NewLine); }
-                        catch (UnauthorizedAccessException e) { File.AppendAllText(prepLog, "# " + e.Message + Environment.NewLine); }
-                    }
-                    if (last > 0) { int t = last; Ui(delegate { store.Set("shader_total", t.ToString()); store.Save(); }); }
-                }
-                began = DateTime.Now;
-                Stage("Compiling pipelines", prepareOnly ? "Preparing all known pipelines." : "Preparing pipelines used in earlier sessions.", -1, 0);
-                int known = -1;
-                Ui(delegate { if (loading != null) loading.CanSkip(true); });
-                RunTool(prepareOnly ? "warm" : "warm --used", toolEnv, prepLog, delegate(string line)
-                {
-                    Match k = Regex.Match(line, @"^(\d+) pipelines known");
-                    if (k.Success) known = int.Parse(k.Groups[1].Value);
-                    Match m = Regex.Match(line, @"^(\d+) of (\d+), ");
-                    if (!m.Success) return;
-                    int done = int.Parse(m.Groups[1].Value), all = int.Parse(m.Groups[2].Value);
-                    double spent = (DateTime.Now - began).TotalSeconds;
-                    double left = done > 0 ? spent * (all - done) / done : 0;
-                    string rest = left >= 90 ? string.Format("about {0:0} minutes left", left / 60) : string.Format("about {0:0} s left", left);
-                    string slow = left >= 600 ? " The graphics driver is compiling them anew (after an update, or the first time from this folder). Skip starts the game now; they are then compiled as scenes need them, with a slow picture at first." : "";
-                    Stage("Compiling pipelines", string.Format("{0:N0} of {1:N0}, {2}.", done, all, rest) + slow, done, all);
-                }, warming: true);
-                Ui(delegate { if (loading != null) loading.CanSkip(false); });
                 if (preparation.Cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
                 if (prepareOnly)
                 {
-                    Ui(delegate { if (loading != null) { loading.Close(); loading = null; } Application.Exit(); });
+                    string prepLog = Path.Combine(Store.LogDir, "prepare.log");
+                    File.WriteAllText(prepLog, "");
+                    int code = RunTool("config", env, prepLog, delegate(string line) { });
+                    Ui(delegate { if (code == 0) Application.Exit(); else BackToLauncher("Configuration failed. See prepare.log in Logs."); });
                     return;
                 }
-                Stage("Starting the title", known == 0
-                    ? "First run on this PC: every scene compiles its pipelines the first time it is shown. The first scene keeps the loading picture while they are made (up to two minutes); later ones can be slow and miss objects for about a minute. This is remembered; the next start compiles them here, ahead. F1 while playing: settings."
-                    : "The window appears in about half a minute. F1 while playing: settings, restart, quit.", -1, 0);
-                Ui(delegate { Start(exe, console, env, runtimeHash, shadersPrepared); });
+                string runtimeHash = RuntimeHash(RuntimeExecutable);
+                Stage("Starting the title", "The runtime prepares shaders and pipelines. F9 shows performance and F10 opens settings in game.", -1, 0);
+                Ui(delegate { Start(exe, console, env, runtimeHash); });
             }
             catch (Exception e)
             {
@@ -2158,19 +2116,77 @@ namespace SixSeven
             catch (UnauthorizedAccessException) { return false; }
         }
 
-        static ProcessStartInfo Info(string exe, string arguments, string folder, Dictionary<string, string> env)
+        internal static Dictionary<string, string> RuntimeEnvironment(Store store, Dictionary<string, string> launch)
+        {
+            var runtime = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string key in new[] { "GAME_DIR", "DATA_DIR", "GAMERTAG", "LOG", "BENCH_CSV", "BENCH_CPU_MODEL", "BENCH_RAM_GIB", "BENCH_WINDOWS_BUILD" })
+            {
+                string value;
+                if (launch.TryGetValue("SIXSEVEN_" + key, out value)) runtime["LARP_" + key] = value;
+            }
+            string cache = Settings.CacheDir(store);
+            runtime["LARP_CACHE_DIR"] = Path.Combine(cache.Length == 0 ? Path.Combine(Store.Dir, "cache") : cache, "runtime36");
+            string resolution = store.Get("resolution", "1440");
+            runtime["LARP_RESOLUTION"] = resolution == "4k" ? "3840x2160" : resolution == "1080" ? "1920x1080" : "2560x1440";
+            string display;
+            runtime["LARP_DISPLAY_MODE"] = launch.TryGetValue("SIXSEVEN_DISPLAY", out display) ? display : "fullscreen";
+            runtime["LARP_UPSCALER"] = "off";
+            if (Settings.Diag(store)) runtime["LARP_CAPTURE"] = Settings.CaptureDir;
+            if (store.Get("framegen", "0") == "lossless") runtime["LARP_NO_TEARING"] = "1";
+            string adapter;
+            if (launch.TryGetValue("SIXSEVEN_ADAPTER", out adapter)) runtime["LARP_ADAPTER"] = adapter;
+            string fps = store.Get("fps", "title");
+            if (fps != "title") runtime["LARP_FRAME_RATE"] = fps;
+            runtime["LARP_TEXTURE_DETAIL"] = store.Get("textures", "auto") == "ondemand" ? "1 level down" : "full";
+            runtime["LARP_NO_MODS"] = "1";
+            runtime["LARP_CONTROLS_INI"] = ControlSet.RuntimePath;
+
+            string dlss;
+            if (launch.TryGetValue("SIXSEVEN_DLSS_MODE", out dlss))
+            {
+                runtime["LARP_UPSCALER"] = "dlss";
+                runtime["LARP_UPSCALER_SCALE"] = dlss == "dlaa" ? "native" : dlss;
+                runtime["LARP_DLSS_PATH"] = launch["SIXSEVEN_STREAMLINE_DIR"];
+            }
+            runtime["LARP_FRAME_GENERATION"] = "off";
+            if (launch.ContainsKey("SIXSEVEN_FSR_FRAMEGEN"))
+            {
+                runtime["LARP_FRAME_GENERATION"] = "2x";
+                runtime["LARP_FRAME_GENERATOR"] = "fsr";
+                runtime["LARP_FSR_PATH"] = Settings.FidelityFxDir(store);
+            }
+            else if (launch.ContainsKey("SIXSEVEN_FRAMEGEN"))
+            {
+                string frames;
+                runtime["LARP_FRAME_GENERATION"] = (launch.TryGetValue("SIXSEVEN_FRAMEGEN_FRAMES", out frames) ? frames : "2") + "x";
+                runtime["LARP_FRAME_GENERATOR"] = "dlss";
+                runtime["LARP_FG_BACKEND"] = "streamline";
+            }
+            // Only explicitly entered switches carry over. The previous base used
+            // different memory and rendering defaults.
+            foreach (var item in Settings.Switches(store))
+            {
+                string name = item.Key.Substring("SIXSEVEN_".Length);
+                if (name == "FIDELITYFX_DIR") continue;
+                if (name.StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)) name = name.Substring(5);
+                runtime["LARP_" + name] = item.Value;
+            }
+            return runtime;
+        }
+
+        ProcessStartInfo Info(string exe, string arguments, string folder, Dictionary<string, string> env)
         {
             ProcessStartInfo i = new ProcessStartInfo(exe, arguments);
             i.UseShellExecute = false; i.CreateNoWindow = true;
             i.RedirectStandardOutput = true; i.RedirectStandardError = true;
             i.StandardOutputEncoding = Encoding.UTF8; i.StandardErrorEncoding = Encoding.UTF8;
             i.WorkingDirectory = folder;
-            // Switches left over in this session do not reach the run.
+            // Start with settings selected by the launcher.
             List<string> old = new List<string>();
             foreach (System.Collections.DictionaryEntry e in i.EnvironmentVariables)
-                if (e.Key.ToString().StartsWith("SIXSEVEN_", StringComparison.OrdinalIgnoreCase)) old.Add(e.Key.ToString());
+                if (e.Key.ToString().StartsWith("SIXSEVEN_", StringComparison.OrdinalIgnoreCase) || e.Key.ToString().StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)) old.Add(e.Key.ToString());
             foreach (string k in old) i.EnvironmentVariables.Remove(k);
-            foreach (KeyValuePair<string, string> p in env) i.EnvironmentVariables[p.Key] = p.Value;
+            foreach (KeyValuePair<string, string> p in RuntimeEnvironment(store, env)) i.EnvironmentVariables[p.Key] = p.Value;
             return i;
         }
 
@@ -2255,7 +2271,7 @@ namespace SixSeven
             if (windowsBuild > 0) env["SIXSEVEN_BENCH_WINDOWS_BUILD"] = windowsBuild.ToString(CultureInfo.InvariantCulture);
         }
 
-        void Start(string exe, string console, Dictionary<string, string> env, string runtimeHash, bool shadersPrepared)
+        void Start(string exe, string console, Dictionary<string, string> env, string runtimeHash)
         {
             if (preparation.Cancelled) { BackToLauncher("Cancelled."); return; }
             try
@@ -2268,8 +2284,6 @@ namespace SixSeven
                 // capture this run's first frame, and a run takes one capture: F2 then did nothing (2026-11-29).
                 try { File.Delete(Path.Combine(Settings.CaptureDir, "go")); } catch (IOException) { } catch (UnauthorizedAccessException) { }
                 // Let the launcher own priority for both startup and live changes.
-                if (!env.ContainsKey("SIXSEVEN_PROCESS_PRIORITY"))
-                    env["SIXSEVEN_PROCESS_PRIORITY"] = "normal";
                 string run = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N");
                 logPath = Path.Combine(Store.LogDir, "sixseven-" + run + ".log");
                 string cpu = ProcessorName();
@@ -2279,11 +2293,11 @@ namespace SixSeven
                 log = new StreamWriter(new FileStream(logPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read), new UTF8Encoding(false));
                 log.AutoFlush = true;
                 List<string> parts = new List<string>();
-                foreach (KeyValuePair<string, string> p in env) if (p.Key != "SIXSEVEN_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
+                foreach (KeyValuePair<string, string> p in RuntimeEnvironment(store, env)) if (p.Key != "LARP_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
                 log.WriteLine("# launcher {0}; card: {1}; adapter_vendor=0x{2:X4}; runtime={3}",
                     Application.ProductVersion, card.Description, card.VendorId, Path.GetFileName(RuntimeExecutable));
-                log.WriteLine("# runtime_sha256={0}; shader_preparation={1}", runtimeHash, shadersPrepared ? "reused" : "ran");
+                log.WriteLine("# runtime_sha256={0}; shader_preparation=runtime-managed", runtimeHash);
                 log.WriteLine("# session={0}; launch_utc={1}", run,
                     DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
                 log.WriteLine("# system windows_build={0}; cpu={1}; logical_processors={2}; ram_gib={3}",
@@ -2292,7 +2306,10 @@ namespace SixSeven
                     ram > 0 ? ram.ToString("0.00", CultureInfo.InvariantCulture) : "unknown");
                 log.WriteLine("# settings " + RunSettings(console, env) + "; switches: " + string.Join(" ", parts.ToArray()));
                 Process p2 = new Process();
-                p2.StartInfo = Info(RuntimeExecutable, "run " + QuotePath(exe) + " --console " + console + " --execute", here, env);
+                string budget;
+                string budgetArgument = env.TryGetValue("SIXSEVEN_VRAM_BUDGET_MB", out budget) && Regex.IsMatch(budget, @"^[0-9]+$")
+                    ? " --card-budget " + budget : "";
+                p2.StartInfo = Info(RuntimeExecutable, "run " + QuotePath(exe) + " --console " + console + budgetArgument + " --execute", here, env);
                 StreamWriter w = log;
                 DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
                 {
@@ -2497,7 +2514,7 @@ namespace SixSeven
                 {
                     if (!first)
                     {
-                        MessageBox.Show("SixSeven is running already (press F1 in the game for its settings).", "SixSeven", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        MessageBox.Show("SixSeven is running already (press F10 in the game for its settings).", "SixSeven", MessageBoxButtons.OK, MessageBoxIcon.Information);
                         return 0;
                     }
                     Application.Run(new MainForm(args, false));
