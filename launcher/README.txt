@@ -11,6 +11,9 @@ Settings
 --------
 - Automatic profile chooses defaults from the graphics adapter, CPU,
   memory and display. Frame Generation is off by default.
+- Pipeline warmup defaults to Full. Selective prepares compute pipelines
+  and previously drawn graphics pipelines. New effects can pause on first
+  use. Unsupported builds and explicit preload runs use Full.
 - F9 opens the in-game performance panel. F10 opens settings and controls.
   Saved keyboard bindings are imported into controls.ini on first launch.
 - Optional DLSS needs the NVIDIA Streamline libraries. Optional AMD FSR

@@ -495,6 +495,10 @@ namespace SixSeven
                     new string[] { "title", "40", "60" },
                     new string[] { "30 fps (title default)", "40 fps (experimental)", "60 fps (experimental)" },
                     "Actual rendered FPS varies by scene and hardware. Frame Generation adds interpolated frames to the output."),
+                new Opt("warmup", "Pipeline warmup", false, "full",
+                    new string[] { "full", "selective" },
+                    new string[] { "Full (default)", "Selective (experimental)" },
+                    "Selective prepares compute pipelines and previous draws. New effects may pause briefly on first use."),
                 new Opt("profile", "Profile", false, "1",
                     new string[] { "1", "2", "3", "4" },
                     new string[] { "Profile 1 (the saves so far)", "Profile 2", "Profile 3", "Profile 4" },
@@ -2377,6 +2381,7 @@ namespace SixSeven
                 if (launch.TryGetValue("SIXSEVEN_" + key, out value)) runtime["LARP_" + key] = value;
             }
             runtime["LARP_CACHE_DIR"] = Settings.RuntimeCacheDir(store);
+            runtime["LARP_LAZY_PIPELINES"] = store.Get("warmup", "full") == "selective" ? "1" : "0";
             string resolution = store.Get("resolution", "1440");
             runtime["LARP_RESOLUTION"] = resolution == "4k" ? "3840x2160" : resolution == "1080" ? "1920x1080" : "2560x1440";
             string display;

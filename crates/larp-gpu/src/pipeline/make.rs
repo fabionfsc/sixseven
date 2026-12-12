@@ -1632,6 +1632,41 @@ fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
     warmed && !world
 }
 
+// Selective warmup defers unseen graphics permutations to their first
+// request. A request must be able to wait for a real pipeline without
+// dropping a draw. Explicit preload runs always populate the full cache.
+fn selective_warmup() -> bool {
+    static SELECTIVE: OnceLock<bool> = OnceLock::new();
+    *SELECTIVE.get_or_init(|| {
+        if !larp_core::switch::on("LARP_LAZY_PIPELINES") {
+            return false;
+        }
+        let enabled = !preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
+            && PHASES_HOOKED.load(Ordering::Acquire)
+            && waits_for_all()
+            && pipeline_wait_budget().is_none();
+        tracing::info!(enabled, "pipelines: selective warmup requested");
+        enabled
+    })
+}
+
+fn prepare_early(selective: bool, compute: bool, previously_drawn: bool) -> bool {
+    !selective || compute || previously_drawn
+}
+
+fn should_queue(p: &Pending) -> bool {
+    let selective = selective_warmup();
+    prepare_early(selective, p.computes(), selective && !p.computes() && drawn_before(&p.key))
+}
+
+#[test]
+fn selective_warmup_keeps_dispatches_and_prior_draws() {
+    assert!(prepare_early(false, false, false));
+    assert!(prepare_early(true, true, false));
+    assert!(prepare_early(true, false, true));
+    assert!(!prepare_early(true, false, false));
+}
+
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
@@ -1657,7 +1692,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    if should_queue(&p) {
+        queue(&p);
+    }
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
@@ -1781,14 +1818,18 @@ fn listed() {
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
-        let [mut queued, mut variants] = [0u64; 2];
+        let [mut queued, mut variants, mut deferred] = [0u64; 3];
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
-            queue(&p);
-            queued += 1;
+            if should_queue(&p) {
+                queue(&p);
+                queued += 1;
+            } else {
+                deferred += 1;
+            }
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
             // an earlier run's draw asked a variant of. An unseen variant is
@@ -1823,7 +1864,8 @@ fn listed() {
             None => 0,
         };
         tracing::info!(
-            listed = queued + without_shader,
+            listed = queued + deferred + without_shader,
+            deferred,
             queued,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
@@ -1977,6 +2019,8 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
+        let mut last_progress = Instant::now();
+        let mut last_finished = 0;
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
@@ -2010,6 +2054,20 @@ fn progress() {
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
             let loading_cache = loaded > 0 && loaded >= compiled;
             let hold = HOLD.load(Ordering::Relaxed);
+            if (hold || waiting >= SHOWN_FROM) && last_progress.elapsed() >= Duration::from_secs(15) {
+                let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
+                let finished = FINISHED.load(Ordering::Relaxed);
+                let per_second = finished.saturating_sub(last_finished) as f64 / last_progress.elapsed().as_secs_f64();
+                tracing::info!(
+                    finished, waiting, compiled, loaded, shader_cache_hits, shader_cache_misses,
+                    pipelines_per_second = format_args!("{per_second:.2}"),
+                    busy_workers = BUSY.load(Ordering::Relaxed),
+                    pending_writes = super::blobs::queued_writes(),
+                    "pipelines: warmup progress"
+                );
+                last_progress = Instant::now();
+                last_finished = finished;
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
