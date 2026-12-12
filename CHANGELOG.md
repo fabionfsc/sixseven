@@ -11,6 +11,13 @@ SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-release
 - Recognize current and previous build headers in startup reports and name diagnostic archives `sixseven-logs-*.zip` (`48c5ea`, `4f165d`).
 - Package both executables, `README.txt`, and a single `LICENSE` file containing all bundled notices (`3a6892`).
 
+## v0.1.0-preview.36
+
+- Update texture streaming, pipeline caching, and frame pacing (`3711db`, `f5ca21`).
+- Check for the FidelityFX upscaler DLL when Frame Generation runs without DLSS and show a specific warning if it is missing (`3159ac`).
+- Let `bench-report` read captures with empty presentation results or missing memory pressure columns (`3711db`).
+- Embed a dark, cropped 67 graffiti background in SixLauncher (`293122`).
+
 ## v0.1.0-preview.35
 
 - Use the original FidelityFX prepare descriptor and camera extension when the installed provider rejects the newer descriptor (`01ad7c`).
