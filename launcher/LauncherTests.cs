@@ -244,7 +244,7 @@ namespace SixSeven
                 { "SIXSEVEN_FSR_FRAMEGEN", "1" }
             };
             var runtime = MainForm.RuntimeEnvironment(store, launch);
-            Check(runtime["LARP_CACHE_DIR"].EndsWith(Path.Combine("cache", "runtime36")), "The new cache cannot overlap the previous runtime.");
+            Check(runtime["LARP_CACHE_DIR"] == Settings.DefaultCacheDir, "The launcher must use the shared cache root.");
             Check(runtime["LARP_DATA_DIR"] == "another-profile", "Saves must keep the selected profile.");
             Check(runtime["LARP_RESOLUTION"] == "1920x1080" && runtime["LARP_FRAME_RATE"] == "40"
                 && runtime["LARP_TEXTURE_DETAIL"] == "1 level down" && runtime["LARP_DISPLAY_MODE"] == "windowed",

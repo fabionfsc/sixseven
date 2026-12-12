@@ -278,10 +278,10 @@ mod tests {
 
     #[test]
     fn keeps_the_folder() {
-        let full: Vec<u16> = "C:\\games\\larp\\bin\\larp.exe".encode_utf16().collect();
+        let full: Vec<u16> = "C:\\games\\larp\\bin\\sixseven.exe".encode_utf16().collect();
         let out = String::from_utf16(&with_file_name(&full, "host.exe")).unwrap();
         assert_eq!(out, "C:\\games\\larp\\bin\\host.exe");
-        let bare: Vec<u16> = "larp.exe".encode_utf16().collect();
+        let bare: Vec<u16> = "sixseven.exe".encode_utf16().collect();
         assert_eq!(
             String::from_utf16(&with_file_name(&bare, "host.exe")).unwrap(),
             "host.exe"

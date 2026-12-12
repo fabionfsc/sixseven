@@ -34,7 +34,7 @@ pub(crate) fn run(log: Option<PathBuf>) -> Result<()> {
         Some(path) => path,
         None => {
             let cwd = std::env::current_dir().context("locating the current folder")?;
-            let exe = std::env::current_exe().context("locating larp.exe")?;
+            let exe = std::env::current_exe().context("locating sixseven.exe")?;
             find_log(&cwd, exe.parent().unwrap_or(&cwd)).context(
                 "No logs/play.log found in the current folder, beside the executable or at the package root. Use --log FILE for a custom location.",
             )?

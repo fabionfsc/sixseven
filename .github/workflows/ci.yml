@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   pull_request:
   push:
-    branches: [main, preview36]
+    branches: [main, preview37]
 
 permissions:
   contents: read
@@ -47,9 +47,18 @@ jobs:
             throw "Runtime version check failed: $version"
           }
           $config = & $runtime config
-          if ($LASTEXITCODE -ne 0 -or ($config -join [Environment]::NewLine) -notmatch 'SixSeven\\cache\\runtime36') {
+          if ($LASTEXITCODE -ne 0 -or ($config -join [Environment]::NewLine) -notmatch 'SixSeven\\cache(?:\r?\n|$)') {
             throw "Runtime configuration check failed: $config"
           }
+          $zip = '.\target\sixseven-windows-x64.zip'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
+          try {
+            $wanted = @('LICENSE', 'README.txt', 'sixlauncher.exe', 'sixseven.exe')
+            if (($archive.Entries.Count -ne 4) -or (Compare-Object -ReferenceObject $wanted -DifferenceObject @($archive.Entries.FullName))) {
+              throw "Unexpected package contents: $($archive.Entries.FullName -join ', ')"
+            }
+          } finally { $archive.Dispose() }
       - name: Upload Windows release package
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4

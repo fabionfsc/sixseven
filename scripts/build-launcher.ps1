@@ -62,13 +62,13 @@ if ($Package) {
     Copy-Item $exe $dir
     Copy-Item $sixseven (Join-Path $dir 'sixseven.exe')
     Copy-Item (Join-Path $repo 'launcher\README.txt') $dir
-    Copy-Item (Join-Path $repo 'LICENSE') $dir
-    Copy-Item (Join-Path $repo 'NOTICE.md') $dir
-    Copy-Item (Join-Path $repo 'crates\larp-gpu\d3d12ma\LICENSE.txt') (Join-Path $dir 'LICENSE-D3D12MA.txt')
-    Copy-Item (Join-Path $repo 'crates\larp-gpu\src\nis\LICENSE.txt') (Join-Path $dir 'LICENSE-NIS.txt')
-    # Windows-10-Patch: the Agility SDK runtime beside sixseven.exe (see apps\sixseven\src\agility.rs)
-    $agility = Join-Path $repo 'agility\D3D12'
-    if (Test-Path $agility) { Copy-Item -Recurse $agility $dir }
+    # One file carries the project license, source notices, and dependency licenses.
+    $licenseParts = @(
+        'LICENSE', 'NOTICE.md', 'crates\larp-gpu\d3d12ma\LICENSE.txt',
+        'crates\larp-gpu\d3d12ma\NOTICES.txt', 'crates\larp-gpu\src\nis\LICENSE.txt'
+    )
+    $license = ($licenseParts | ForEach-Object { Get-Content -LiteralPath (Join-Path $repo $_) -Raw -Encoding UTF8 }) -join "`r`n`r`n"
+    [IO.File]::WriteAllText((Join-Path $dir 'LICENSE'), $license, [Text.UTF8Encoding]::new($false))
     $zip = "$dir.zip"
     Remove-Item $zip -ErrorAction SilentlyContinue
     Compress-Archive -Path (Join-Path $dir '*') -DestinationPath $zip

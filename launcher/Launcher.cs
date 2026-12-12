@@ -41,8 +41,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("SixSeven")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
 [assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.36")]
-[assembly: AssemblyInformationalVersion("0.1.0-preview.36")]
+[assembly: AssemblyFileVersion("0.1.0.37")]
+[assembly: AssemblyInformationalVersion("0.1.0-preview.37")]
 
 namespace SixSeven
 {
@@ -572,7 +572,7 @@ namespace SixSeven
         public static string RuntimeCacheDir(Store store)
         {
             string root = CacheDir(store);
-            return Path.Combine(root.Length == 0 ? DefaultCacheDir : root, "runtime36");
+            return root.Length == 0 ? DefaultCacheDir : root;
         }
 
         public static string FidelityFxDir(Store s)
@@ -1988,7 +1988,7 @@ namespace SixSeven
         {
             using (FolderBrowserDialog d = new FolderBrowserDialog())
             {
-                d.Description = "Choose a cache location with several GB free. SixSeven stores translated shaders and compiled pipelines in runtime36 under the selected folder.";
+                d.Description = "Choose a cache location with several GB free. SixSeven stores translated shaders and compiled pipelines under the selected folder.";
                 d.ShowNewFolderButton = true;
                 if (d.ShowDialog(this) != DialogResult.OK) return;
                 string chosen = Path.GetFullPath(d.SelectedPath);

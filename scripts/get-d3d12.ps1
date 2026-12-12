@@ -5,7 +5,7 @@
 # c00)"). sixseven.exe exports D3D12SDKVersion and D3D12SDKPath (apps\sixseven\src\agility.rs), so Direct3D 12
 # loads a newer runtime from a D3D12 folder beside it when there is one. Windows 11 needs none of this.
 #
-#   .\scripts\get-d3d12.ps1                 into agility\D3D12 (git-ignored; build-launcher.ps1 -Package copies it)
+#   .\scripts\get-d3d12.ps1                 into agility\D3D12 (git-ignored; for local builds)
 #   .\scripts\get-d3d12.ps1 -Dir <folder>   into <folder>\D3D12, e.g. the folder of the SixSeven runtime
 #
 # The package comes from nuget.org (Microsoft.Direct3D.D3D12, about 20 MB); the DLL is kept only when it is

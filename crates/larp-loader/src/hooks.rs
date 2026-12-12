@@ -146,7 +146,7 @@ mod tests {
     #[test]
     fn another_module_build_or_address_is_not_known() {
         // The same number in a module of ours, or in the host's, is not the title's.
-        assert!(known_end("larp.exe", 0x2279daa).is_none());
+        assert!(known_end("sixseven.exe", 0x2279daa).is_none());
         assert!(known_end("ntdll.dll", 0x2279daa).is_none());
         // Another build of the title has other code there.
         assert!(known_end("larp-image-0000000000000000.dll", 0x2279daa).is_none());

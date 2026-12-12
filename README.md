@@ -1,8 +1,8 @@
 # SixSeven
 
-SixSeven is an experimental Windows x64 compatibility layer descended from VIctory.
+SixSeven is an experimental Windows x64 compatibility layer.
 
-[Latest release](https://github.com/fabionfsc/sixseven/releases/tag/v0.1.0-preview.36) · [Changelog](CHANGELOG.md) · [Launcher guide](launcher/README.txt)
+[Latest release](https://github.com/fabionfsc/sixseven/releases/tag/v0.1.0-preview.37) · [Changelog](CHANGELOG.md) · [Launcher guide](launcher/README.txt)
 
 ## Start
 
@@ -16,4 +16,4 @@ Press **F9** in game for performance and **F10** for settings and controls. The 
 
 Run `scripts/build-launcher.ps1 -Package` from Windows PowerShell with the pinned Rust toolchain and the Visual Studio C++ build tools installed. To build and test the launcher alone, use `scripts/build-launcher.ps1 -Test`.
 
-See [architecture](docs/architecture.md), [third-party notices](NOTICE.md) and [asset policy](docs/asset-policy.md).
+See [architecture](docs/architecture.md), [license](LICENSE) and [asset policy](docs/asset-policy.md).

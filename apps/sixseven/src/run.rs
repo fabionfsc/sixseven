@@ -43,6 +43,7 @@ pub fn run(
         keep_env.as_deref(),
         keep.as_deref(),
     ));
+    cfg.prepare_cache()?;
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
     // Our replacement shaders, before the title starts.
@@ -217,11 +218,6 @@ pub fn run(
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
-    // A new install: the recommended settings for this PC are offered once
-    // (asked, never applied unasked).
-    if execute {
-        larp_hle::settings::recommend::offer();
-    }
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if uses_native_ultrawide(res) {
@@ -574,7 +570,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
 /// has neither, and then no upscaler or frame generation of the layer's.
 fn runtimes_hint(exe_dir: &Path) -> Option<&'static str> {
     (!exe_dir.join("fsr").is_dir() && !exe_dir.join("dlss").is_dir()).then_some(
-        "neither an fsr nor a dlss folder is beside larp.exe: the FULL package carries both, the UPDATE package neither (it goes over a FULL install)",
+        "select the optional FidelityFX or Streamline libraries in the SixSeven launcher",
     )
 }
 

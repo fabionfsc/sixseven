@@ -400,7 +400,7 @@ pub fn plan(optiscaler: Option<Option<&OptiScaler>>, run: Run) -> Plan {
             say(
                 Level::Info,
                 format!(
-                    "OptiScaler is beside larp.exe without an OptiScaler.ini: it generates no frames until its menu (Insert) or that file says so ({GUIDE})"
+                    "OptiScaler is beside sixseven.exe without an OptiScaler.ini: it generates no frames until its menu (Insert) or that file says so ({GUIDE})"
                 ),
             );
             plan.note = Some(
@@ -420,7 +420,7 @@ pub fn plan(optiscaler: Option<Option<&OptiScaler>>, run: Run) -> Plan {
                     say(
                         Level::Info,
                         format!(
-                            "OptiScaler is beside larp.exe with frame generation off in OptiScaler.ini ([FrameGen] Enabled={}, FGInput={input}, FGOutput={output}): larp's frame generation is as without it",
+                            "OptiScaler is beside sixseven.exe with frame generation off in OptiScaler.ini ([FrameGen] Enabled={}, FGInput={input}, FGOutput={output}): larp's frame generation is as without it",
                             ini.enabled.map_or("auto".to_owned(), |b| b.to_string())
                         ),
                     );
@@ -458,7 +458,7 @@ pub fn plan(optiscaler: Option<Option<&OptiScaler>>, run: Run) -> Plan {
                         say(
                             Level::Warn,
                             format!(
-                                "OptiScaler: Streamline's {} was not found (looked in: {}), so frame generation stays on larp's own NGX path, where OptiScaler (FGInput={input}) sees none\n  put sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll and sl.pcl.dll in the streamline folder beside larp.exe ({GUIDE})",
+                                "OptiScaler: Streamline's {} was not found (looked in: {}), so frame generation stays on larp's own NGX path, where OptiScaler (FGInput={input}) sees none\n  put sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll and sl.pcl.dll in the streamline folder beside sixseven.exe ({GUIDE})",
                                 missing.file,
                                 if searched.is_empty() {
                                     "no folder".to_owned()
@@ -501,7 +501,7 @@ pub fn plan(optiscaler: Option<Option<&OptiScaler>>, run: Run) -> Plan {
         say(
             Level::Warn,
             format!(
-                "MFG Unlocker on an RTX 20/30 card without OptiScaler answering for DLSS frame generation: the unlocker's own DLSS-G start can fail on these cards (its message: \"DLSS frame generation could not start on this GPU\", #4478), and its XeSS route needs OptiScaler\n  add OptiScaler beside larp.exe with [FrameGen] Enabled=true, FGInput=dlssg, FGOutput=xefg, or set the frame generator to FSR ({GUIDE})"
+                "MFG Unlocker on an RTX 20/30 card without OptiScaler answering for DLSS frame generation: the unlocker's own DLSS-G start can fail on these cards (its message: \"DLSS frame generation could not start on this GPU\", #4478), and its XeSS route needs OptiScaler\n  add OptiScaler beside sixseven.exe with [FrameGen] Enabled=true, FGInput=dlssg, FGOutput=xefg, or set the frame generator to FSR ({GUIDE})"
             ),
         );
     }

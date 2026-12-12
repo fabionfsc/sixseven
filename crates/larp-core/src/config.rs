@@ -24,9 +24,54 @@ pub struct Config {
 impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
-        let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache").map(|path| path.join("runtime36")), Ok)?;
+        let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
+    }
+
+    /// Lifts cached data from the previous layout into the configured cache root.
+    pub fn prepare_cache(&self) -> Result<()> {
+        let previous = self.cache_dir.join("runtime36");
+        if !previous.is_dir() {
+            return Ok(());
+        }
+        ensure_outside_repo(&previous)?;
+        let archive = self.cache_dir.join("legacy-cache");
+        ensure_outside_repo(&archive)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.cache_dir.join(".migration.lock"))?;
+        lock.lock().context("locking the cache during migration")?;
+
+        for name in ["images", "shaders", "pipelines", "dstorage"] {
+            let source = previous.join(name);
+            if !source.is_dir() {
+                continue;
+            }
+            let destination = self.cache_dir.join(name);
+            ensure_outside_repo(&source)?;
+            ensure_outside_repo(&destination)?;
+            if destination.exists() {
+                let backup = archive.join(name);
+                ensure_outside_repo(&backup)?;
+                if backup.exists() {
+                    // A previous migration already promoted this component.
+                    // Keep both generations if a later run recreated the old directory.
+                    continue;
+                }
+                std::fs::create_dir_all(&archive)?;
+                std::fs::rename(&destination, &backup)
+                    .with_context(|| format!("preserving the previous {}", destination.display()))?;
+            }
+            std::fs::rename(&source, &destination)
+                .with_context(|| format!("moving the cache to {}", destination.display()))?;
+        }
+        // Only remove the directory if no files or unknown components remain.
+        let _ = std::fs::remove_dir(&previous);
+        Ok(())
     }
 
     /// Returns `<cache>/<sub>`, creating it, after checking that it is outside the source tree.
@@ -133,6 +178,30 @@ mod tests {
 
     fn env(v: &str) -> Option<&OsStr> {
         Some(OsStr::new(v))
+    }
+
+    #[test]
+    fn the_versioned_cache_is_promoted_without_merging_older_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "sixseven-cache-layout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let cache = root.join("cache");
+        let previous = cache.join("runtime36");
+        std::fs::create_dir_all(previous.join("shaders")).unwrap();
+        std::fs::create_dir_all(cache.join("shaders")).unwrap();
+        std::fs::write(previous.join("shaders/entry"), "matching translation").unwrap();
+        std::fs::write(cache.join("shaders/entry"), "older cache").unwrap();
+
+        let config = Config { cache_dir: cache.clone(), data_dir: root.join("data"), game_dir: None };
+        config.prepare_cache().unwrap();
+        assert!(config.prepare_cache().is_ok());
+        assert_eq!(std::fs::read_to_string(cache.join("shaders/entry")).unwrap(), "matching translation");
+        assert_eq!(std::fs::read_to_string(cache.join("legacy-cache/shaders/entry")).unwrap(), "older cache");
+        assert!(!previous.exists());
+        assert!(!config.data_dir.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

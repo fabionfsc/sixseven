@@ -31,7 +31,7 @@ pub fn check(heap: Option<Option<u32>>) {
 /// PowerShell starts in `System32`, where a bare `larp.exe` is not found.
 #[cfg(any(windows, test))]
 fn nv_heap_fix(exe: Option<&std::path::Path>) -> String {
-    let exe = exe.map_or_else(|| "larp.exe".to_owned(), |path| path.display().to_string());
+    let exe = exe.map_or_else(|| "sixseven.exe".to_owned(), |path| path.display().to_string());
     larp_core::i18n::format("advisor.nv_heap_fix", &[&nv_heap_command(&exe)])
 }
 
@@ -148,34 +148,34 @@ mod tests {
     #[test]
     fn heap_command_is_the_bare_path_when_no_quoting_is_needed() {
         assert_eq!(
-            nv_heap_command(r"D:\Games\Larp\bin\larp.exe"),
-            r"D:\Games\Larp\bin\larp.exe nv-profile --mb 2048"
+            nv_heap_command(r"D:\Games\Larp\bin\sixseven.exe"),
+            r"D:\Games\Larp\bin\sixseven.exe nv-profile --mb 2048"
         );
     }
 
     #[test]
     fn heap_command_single_quotes_a_path_with_a_space() {
         assert_eq!(
-            nv_heap_command(r"C:\Games\My Larp\Larp\bin\larp.exe"),
-            r"& 'C:\Games\My Larp\Larp\bin\larp.exe' nv-profile --mb 2048"
+            nv_heap_command(r"C:\Games\My Larp\Larp\bin\sixseven.exe"),
+            r"& 'C:\Games\My Larp\Larp\bin\sixseven.exe' nv-profile --mb 2048"
         );
     }
 
     #[test]
     fn heap_command_keeps_dollar_literal_and_doubles_single_quotes() {
         assert_eq!(
-            nv_heap_command(r"D:\$old\O'Neil\larp.exe"),
-            r"& 'D:\$old\O''Neil\larp.exe' nv-profile --mb 2048"
+            nv_heap_command(r"D:\$old\O'Neil\sixseven.exe"),
+            r"& 'D:\$old\O''Neil\sixseven.exe' nv-profile --mb 2048"
         );
         assert_eq!(
-            nv_heap_command("D:\\a`b\\O\u{2019}s\\larp.exe"),
-            "& 'D:\\a`b\\O\u{2019}\u{2019}s\\larp.exe' nv-profile --mb 2048"
+            nv_heap_command("D:\\a`b\\O\u{2019}s\\sixseven.exe"),
+            "& 'D:\\a`b\\O\u{2019}\u{2019}s\\sixseven.exe' nv-profile --mb 2048"
         );
     }
 
     #[test]
     fn heap_fix_without_a_path_still_gives_a_command() {
-        assert!(super::nv_heap_fix(None).ends_with("larp.exe nv-profile --mb 2048"));
+        assert!(super::nv_heap_fix(None).ends_with("sixseven.exe nv-profile --mb 2048"));
     }
 
     fn type17(mem_size: u16, rated: u16, configured: u16, strings: &[u8]) -> Vec<u8> {

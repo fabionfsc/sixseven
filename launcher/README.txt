@@ -1,8 +1,7 @@
 SixSeven
 ========
 
-SixSeven is an experimental Windows x64 compatibility layer. It descends
-from VIctory. See NOTICE.md for runtime and dependency credits.
+SixSeven is an experimental Windows x64 compatibility layer. See LICENSE for license terms.
 
 Extract the ZIP, keep sixlauncher.exe and sixseven.exe together, and open
 sixlauncher.exe. Select your own copy of the title and press Play.
@@ -13,13 +12,13 @@ Settings
 - Automatic profile chooses defaults from the graphics adapter, CPU,
   memory and display. Frame Generation is off by default.
 - F9 opens the in-game performance panel. F10 opens settings and controls.
-  Preview 36 imports saved keyboard bindings into controls.ini on first launch.
+  Saved keyboard bindings are imported into controls.ini on first launch.
 - Optional DLSS needs the NVIDIA Streamline libraries. Optional AMD FSR
   Frame Generation needs the signed FidelityFX loader and frame-generation
   DLLs. When DLSS upscaling is off, include the FidelityFX upscaler DLL
   as well. Select their folder with Locate FidelityFX files in the launcher.
-- Cache files are in %LOCALAPPDATA%\SixSeven\cache\runtime36 or the same
-  runtime36 subfolder of the custom cache location.
+- Cache files are in %LOCALAPPDATA%\SixSeven\cache or the custom cache
+  location. Existing compatible cached data is moved on first launch.
 - Saves stay in the selected profile's data directory.
 
 Performance captures

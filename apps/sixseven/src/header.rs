@@ -50,7 +50,7 @@ fn flavor(build: &str) -> &'static str {
 
 /// `larp ...`: the build's name, its release line and its commit.
 fn larp_line(build: &str, commit: &str) -> String {
-    format!("larp           build {build} ({}), commit {commit}", flavor(build))
+    format!("SixSeven       build {build} ({}), commit {commit}", flavor(build))
 }
 
 /// `exe ...`: the program's size and SHA-256, to compare with a release's
@@ -164,7 +164,7 @@ pub fn print(options: &str) {
         .map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()))
         .collect();
     let system = system();
-    larp_core::runinfo::set("larp", format!("build {} ({}), commit {}", build_name(), flavor(build_name()), commit()));
+    larp_core::runinfo::set("SixSeven", format!("build {} ({}), commit {}", build_name(), flavor(build_name()), commit()));
     for line in lines(build_name(), commit(), exe.as_deref().and_then(hash_file), &system, options, &env) {
         println!("{line}");
     }
@@ -390,7 +390,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "larp           build v1.3.0-amd (AMD build), commit 0123456789ab",
+                "SixSeven       build v1.3.0-amd (AMD build), commit 0123456789ab",
                 "exe            sixseven.exe 3 bytes, SHA-256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
                 "os             Windows 10.0 build 26100",
                 "cpu            AMD Ryzen 7 7800X3D 8-Core Processor, 16 logical processors",
@@ -431,7 +431,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "larp           build dev (a development build, not a release), commit unknown",
+                "SixSeven       build dev (a development build, not a release), commit unknown",
                 "exe            sixseven.exe could not be read for its SHA-256",
                 "os             version unknown",
                 "cpu            model unknown",

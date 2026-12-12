@@ -40,7 +40,7 @@ accepted.
 
 ## Where data lives
 
-Outside the repository. The runtime reads the title from `LARP_GAME_DIR` and derived data from `LARP_CACHE_DIR`. The default cache is `%LOCALAPPDATA%\SixSeven\cache\runtime36`.
+Outside the repository. The runtime reads the title from `LARP_GAME_DIR` and derived data from `LARP_CACHE_DIR`. The default cache is `%LOCALAPPDATA%\SixSeven\cache`.
 
 ## Enforcement
 

@@ -102,8 +102,8 @@ fn mfg_candidates() -> Vec<PathBuf> {
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        dirs.push(local.join("larp").join("mfg"));
-        dirs.push(local.join("larp").join("mfg-unlocker"));
+        dirs.push(local.join("SixSeven").join("mfg"));
+        dirs.push(local.join("SixSeven").join("mfg-unlocker"));
         dirs.push(local.join("darner").join("mfg"));
         // Darner's packaged layout uses `mfg-unlocker\` (not only `mfg\`).
         dirs.push(local.join("darner").join("mfg-unlocker"));
@@ -179,7 +179,7 @@ fn fg_warning(missing: Missing, streamline: Option<&larp_hle::slfg::MissingFile>
             "MFG Unlocker: its winmm.dll was not found (looked for: {}), so it is not loaded",
             folders(proxy)
         ));
-        lines.push("put it in the mfg folder beside larp.exe, or set LARP_MFG_UNLOCKER_DLL to the file".to_owned());
+        lines.push("put it in the mfg folder beside sixseven.exe, or set LARP_MFG_UNLOCKER_DLL to the file".to_owned());
     }
     if matches!(missing, Missing::Streamline | Missing::Both) {
         let nowhere: &[PathBuf] = &[];
@@ -191,7 +191,7 @@ fn fg_warning(missing: Missing, streamline: Option<&larp_hle::slfg::MissingFile>
         ));
         lines.push(
             "put sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll and sl.pcl.dll in the streamline \
-             folder beside larp.exe, or set LARP_STREAMLINE_DIR to their folder"
+             folder beside sixseven.exe, or set LARP_STREAMLINE_DIR to their folder"
                 .to_owned(),
         );
     }
@@ -257,7 +257,7 @@ pub fn load_mfg() {
         }
         tracing::info!(
             path = %proxy.display(),
-            "MFG Unlocker active via winmm.dll proxy already loaded beside larp.exe (Backspace opens its menu)"
+            "MFG Unlocker active via winmm.dll proxy already loaded beside sixseven.exe (Backspace opens its menu)"
         );
         eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
         warn_ampere_external_unlocker_dlss();
@@ -307,7 +307,7 @@ fn note_fg_tools() {
         return;
     }
     if let Some((dll, ini)) = &found.optiscaler {
-        tracing::info!(path = %dll.display(), ini = ini.is_some(), "OptiScaler found beside larp.exe (not part of larp; docs/frame-generation.md)");
+        tracing::info!(path = %dll.display(), ini = ini.is_some(), "OptiScaler found beside sixseven.exe (not part of larp; docs/frame-generation.md)");
     }
     let backend = std::env::var("LARP_FG_BACKEND").ok().filter(|v| !v.trim().is_empty());
     let streamline = larp_hle::slfg::find_runtime();
@@ -450,7 +450,7 @@ pub fn load_mods() {
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        dirs.push(local.join("larp").join("mods"));
+        dirs.push(local.join("SixSeven").join("mods"));
     }
 
     let folders: Vec<Vec<PathBuf>> = dirs
@@ -569,8 +569,8 @@ fn load_winmm(host_name: Option<&str>) {
         );
     }
     if is_system && beside.is_some() {
-        tracing::warn!("a winmm.dll beside larp.exe exists, but Windows' own is the one loaded");
-        println!("mods           winmm.dll beside larp.exe NOT in use: Windows' own was loaded first");
+        tracing::warn!("a winmm.dll beside sixseven.exe exists, but Windows' own is the one loaded");
+        println!("mods           winmm.dll beside sixseven.exe NOT in use: Windows' own was loaded first");
     }
 }
 

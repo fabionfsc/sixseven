@@ -106,12 +106,12 @@ pub fn own_name() -> String {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "larp.exe".to_owned())
+        .unwrap_or_else(|| "sixseven.exe".to_owned())
 }
 
 pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let candidates = std::iter::once("larp.exe")
+    let candidates = std::iter::once("sixseven.exe")
         .chain(own)
         .chain(extra.iter().map(String::as_str));
     for name in candidates {
@@ -500,24 +500,24 @@ mod tests {
 
     #[test]
     fn status_distinguishes_two_installations_from_the_bare_name() {
-        let own = r"C:\Games\larp.exe";
-        let extra = [r"D:\Games\larp.exe".to_owned(), "larp.exe".to_owned()];
-        assert_eq!(status_names(own, &extra).unwrap(), [own, r"D:\Games\larp.exe", "larp.exe"]);
-        assert_eq!(exe_names(Some(own), &extra), ["larp.exe"]); // --mb still registers basenames
+        let own = r"C:\Games\sixseven.exe";
+        let extra = [r"D:\Games\sixseven.exe".to_owned(), "sixseven.exe".to_owned()];
+        assert_eq!(status_names(own, &extra).unwrap(), [own, r"D:\Games\sixseven.exe", "sixseven.exe"]);
+        assert_eq!(exe_names(Some(own), &extra), ["sixseven.exe"]); // --mb still registers basenames
     }
 
     #[test]
     fn driver_keys_use_dos_and_unc_paths_without_verbatim_prefixes() {
         for (input, expected) in [
-            (r"\\?\C:\Games ü\larp.exe", r"C:\Games ü\larp.exe"),
-            ("C:/Games ü/larp.exe", r"C:\Games ü\larp.exe"),
-            (r"\\?\UNC\server\share\larp.exe", r"\\server\share\larp.exe"),
-            ("//server/share/larp.exe", r"\\server\share\larp.exe"),
+            (r"\\?\C:\Games ü\sixseven.exe", r"C:\Games ü\sixseven.exe"),
+            ("C:/Games ü/sixseven.exe", r"C:\Games ü\sixseven.exe"),
+            (r"\\?\UNC\server\share\sixseven.exe", r"\\server\share\sixseven.exe"),
+            ("//server/share/sixseven.exe", r"\\server\share\sixseven.exe"),
             ("runner", "runner.exe"),
         ] {
             assert_eq!(lookup_name(input).unwrap(), expected);
         }
-        for invalid in [r"C:larp.exe", r"\Games\larp.exe", r"\\.\pipe\larp", r"\\?\GLOBALROOT\Device\larp", r"\\?\C:\Games.\larp.exe", "foo\0bar.exe"] {
+        for invalid in [r"C:sixseven.exe", r"\Games\sixseven.exe", r"\\.\pipe\larp", r"\\?\GLOBALROOT\Device\larp", r"\\?\C:\Games.\sixseven.exe", "foo\0bar.exe"] {
             assert!(lookup_name(invalid).is_err(), "{invalid:?}");
         }
     }
@@ -531,11 +531,11 @@ mod tests {
 
     #[test]
     fn the_effective_match_is_not_replaced_by_the_install_targets_match() {
-        let path = r"C:\Games\larp.exe";
+        let path = r"C:\Games\sixseven.exe";
         let app = |id, name: &str| MatchedApp { profile: std::ptr::without_provenance_mut(id), name: name.to_owned() };
         for (actual, bare, same) in [(1, 2, false), (2, 1, false), (1, 1, true), (0, 1, false), (1, 0, false), (0, 0, true)] {
             let (found, can_install) = effective_application(path, |key| {
-                let id = if key == path { actual } else { assert_eq!(key, "larp.exe"); bare };
+                let id = if key == path { actual } else { assert_eq!(key, "sixseven.exe"); bare };
                 Ok((id != 0).then(|| app(id, key)))
             }).unwrap();
             assert_eq!(found.as_ref().map(|a| a.name.as_str()), (actual != 0).then_some(path));
