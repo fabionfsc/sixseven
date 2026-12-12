@@ -215,6 +215,9 @@ pub fn run(
                 continue;
             };
             let jobs = sources(&data);
+            if jobs.is_empty() {
+                continue;
+            }
             let next = AtomicUsize::new(0);
             let named = AtomicUsize::new(0);
             std::thread::scope(|s| {

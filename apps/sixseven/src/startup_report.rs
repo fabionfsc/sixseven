@@ -20,8 +20,8 @@ const MARKERS: [(&str, &str); 4] = [
         "larp_gpu::pipeline::make: pipelines: those of the title's creations in earlier runs are queued",
     ),
     (
-        "Menu input released",
-        "larp_gpu::pipeline::make: pipelines: every queued one is made, the title gets its input",
+        "Pipeline warmup complete",
+        "larp_gpu::pipeline::make: pipelines: every queued one is made",
     ),
     (
         "Title render phases ready",
@@ -289,7 +289,7 @@ fn summarize(log: &str) -> Result<String> {
             render_wait = count(message, "ms");
         }
     }
-    let Some(last) = events.iter().rposition(Option::is_some) else {
+    let Some((last, _)) = events.iter().enumerate().filter_map(|(i, at)| at.map(|t| (i, t))).max_by_key(|&(_, t)| t) else {
         bail!("no timestamped SixSeven startup markers found (use a launcher log with INFO messages)");
     };
     let first = first.context("no timestamped lines")?;
@@ -304,29 +304,27 @@ fn summarize(log: &str) -> Result<String> {
         }
     }
     lines.push_str("\nStartup\n");
-    let mut previous = first;
-    for ((label, _), at) in MARKERS.into_iter().zip(events) {
-        if let Some(at) = at {
-            ensure!(at >= previous, "startup timestamps are out of order");
-            previous = at;
-            let _ = writeln!(lines, "  {label:35} +{:.2} s", secs(at, first));
-        }
-    }
+    // The menu can now advance to render setup during the three-second
+    // idle period before the warmup worker pool winds down.
+    let mut milestones: Vec<_> = MARKERS.into_iter().zip(events)
+        .filter_map(|((label, _), at)| at.map(|time| (time, label)))
+        .collect();
     if let Some((at, _)) = &scene {
-        let _ = writeln!(
-            lines,
-            "  {:35} +{:.2} s",
-            "First 3D activity observed",
-            secs(*at, first)
-        );
+        milestones.push((*at, "First 3D activity observed"));
+    }
+    milestones.sort_by_key(|&(time, _)| time);
+    for (at, label) in milestones {
+        ensure!(at >= first, "startup timestamps are out of order");
+        let _ = writeln!(lines, "  {label:35} +{:.2} s", secs(at, first));
     }
     if events[2].is_some() || render_wait.is_some() {
         lines.push_str("\nPipeline cache\n");
-        if let [_, Some(queued), Some(input), _] = events {
+        if let [_, Some(queued), Some(warmup), _] = events {
+            ensure!(warmup >= queued, "warmup completed before pipelines were queued");
             let _ = writeln!(
                 lines,
-                "  Earlier pipelines queued to menu input release: {:.2} s",
-                secs(input, queued)
+                "  Earlier pipelines queued to warmup completion: {:.2} s",
+                secs(warmup, queued)
             );
         }
         for ((_, label), value) in CACHE_FIELDS.into_iter().zip(fields) {
@@ -365,16 +363,18 @@ fn summarize(log: &str) -> Result<String> {
         });
     }
     if fields[2] == Some(0) && fields[3] == Some(0) {
-        lines.push_str("  No pipelines were made without a blob and no shader cache misses were reported before input release.\n");
+        lines.push_str("  No pipelines were made without a blob and no shader cache misses were reported during warmup.\n");
     }
     if render_wait == Some(0) {
         lines.push_str("  No pipeline wait was recorded during render setup.\n");
     }
-    if let [_, _, Some(input), Some(render)] = events {
+    if let [_, _, Some(warmup), Some(render)] = events
+        && render >= warmup
+    {
         let _ = writeln!(
             lines,
-            "  The {:.2} s from input release to render setup may include time in the menu.",
-            secs(render, input)
+            "  The {:.2} s from warmup completion to render setup may include time in the menu.",
+            secs(render, warmup)
         );
     }
     if device_lost {
@@ -416,11 +416,21 @@ mod tests {
                 .any(|line| line.trim_start().starts_with("D3D12 device ready")
                     && line.ends_with("+0.92 s"))
         );
-        assert!(report.contains("Earlier pipelines queued to menu input release: 1114.27 s"));
-        assert!(report.contains("The 22.96 s from input release to render setup"));
+        assert!(report.contains("Earlier pipelines queued to warmup completion: 1114.27 s"));
+        assert!(report.contains("The 22.96 s from warmup completion to render setup"));
         assert!(report.contains("Pipelines made without a blob: 90274"));
         assert!(report.contains("Pipeline wait during render setup: 0 ms"));
         assert!(!report.contains("private"));
+    }
+
+    #[test]
+    fn render_setup_can_finish_before_warmup_is_reported() {
+        let log = LOG
+            .replace("the title gets its input", "startup warmup complete")
+            .replace("12:05:20.548661Z", "12:04:56.548661Z");
+        let report = summarize(&log).unwrap();
+        assert!(report.find("Title render phases ready").unwrap() < report.find("Pipeline warmup complete").unwrap());
+        assert!(!report.contains("from warmup completion to render setup"));
     }
 
     #[test]
@@ -428,7 +438,7 @@ mod tests {
         let partial = LOG.lines().take(3).collect::<Vec<_>>().join("\n");
         let report = summarize(&partial).unwrap();
         assert!(report.contains("Last startup marker observed: Earlier pipelines queued"));
-        assert!(!report.contains("Menu input released"));
+        assert!(!report.contains("Pipeline warmup complete"));
         assert!(!report.contains("Title exit code"));
         assert!(!report.contains("Shader cache misses"));
         assert!(summarize("").is_err());
