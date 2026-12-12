@@ -2,6 +2,15 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.37
+
+- Keep automatic recommendations in SixLauncher and show shader and pipeline compilation progress in-game (`3a6892`).
+- Restore keyboard and mouse editing in SixLauncher and save changes to `controls.ini` (`72c106`).
+- Use `%LOCALAPPDATA%\SixSeven\cache` by default and migrate existing cache data on first launch (`3a6892`).
+- Fix startup with older Visual C++ runtime DLLs and allow startup when the optional shader override folder is absent (`b2060d`).
+- Recognize current and previous build headers in startup reports and name diagnostic archives `sixseven-logs-*.zip` (`48c5ea`, `4f165d`).
+- Package both executables, `README.txt`, and a single `LICENSE` file containing all bundled notices (`3a6892`).
+
 ## v0.1.0-preview.35
 
 - Use the original FidelityFX prepare descriptor and camera extension when the installed provider rejects the newer descriptor (`01ad7c`).
