@@ -290,11 +290,11 @@ fn summarize(log: &str) -> Result<String> {
         }
     }
     let Some(last) = events.iter().rposition(Option::is_some) else {
-        bail!("no timestamped LARP startup markers found (use a launcher log with INFO messages)");
+        bail!("no timestamped SixSeven startup markers found (use a launcher log with INFO messages)");
     };
     let first = first.context("no timestamped lines")?;
     let secs = |end: u64, start: u64| (end - start) as f64 / 1000.0;
-    let mut lines = String::from("LARP Startup Report\n");
+    let mut lines = String::from("SixSeven Startup Report\n");
     if system.iter().any(Option::is_some) {
         lines.push_str("\nSystem\n");
         for ((_, label), value) in SYSTEM_FIELDS.into_iter().zip(system) {
@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn reports_current_and_previous_build_headers() {
         for prefix in ["SixSeven       ", "larp           "] {
-            let report = summarize(&format!("{prefix}build v37, commit abcdef")).unwrap();
+            let report = summarize(&format!("{prefix}build v37, commit abcdef\n{LOG}")).unwrap();
             assert!(report.contains("Build") && report.contains("build v37, commit abcdef"), "{report}");
         }
     }
