@@ -24,6 +24,7 @@ namespace SixSeven
             }
             if (args.Length != 0) throw new ArgumentException("Unexpected test child arguments.");
 
+            RuntimeControls();
             BeforeStart();
             DuringRun(cancel: false);
             DuringRun(cancel: true);
@@ -45,6 +46,39 @@ namespace SixSeven
             Check(MainForm.GameKeyFromLog("sixseven-key F2") == "F2", "The launcher reads the runtime's capture key.");
             Check(MainForm.GameKeyFromLog("frame 100") == null, "Ordinary output does not act as a key.");
             Console.WriteLine("Launcher tests passed.");
+        }
+
+        static void RuntimeControls()
+        {
+            string folder = Path.Combine(Path.GetTempPath(), "sixseven-controls-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            try
+            {
+                string path = Path.Combine(folder, "controls.ini");
+                var controls = ControlSet.ReadRuntime(path);
+                Check(controls.Keys[4] == 0x20, "A fresh launcher shows the runtime's Classic A key.");
+                controls.Sensitivity = 1.6;
+                controls.WriteRuntime(path, null, true);
+                Check(!File.ReadAllText(path).Contains("profile"), "Mouse edits must preserve automatic layout selection.");
+                controls.Keys[6] = 'R';
+                controls.WriteRuntime(path, 3, false);
+                string text = File.ReadAllText(path);
+                Check(text.Contains("profile = custom") && text.Contains("map = none") && text.Contains("flight_pitch_up = NUM5, K"),
+                    "The first binding edit must preserve the rest of the Classic layout.");
+                controls = ControlSet.ReadRuntime(path);
+                Check(controls.Keys[6] == 'R' && controls.Keys[4] == 0x20 && controls.Sensitivity == 1.6,
+                    "The edited binding and mouse settings must survive reopening.");
+                File.WriteAllText(path, "; keep this comment\nprofile = custom\na = NUM5\nsprint = X\nwalk_scale = 0.8\n");
+                controls = ControlSet.ReadRuntime(path);
+                Check(controls.Keys[4] == 0x65 && controls.Keys[8] == 0x20, "Custom aliases and unedited runtime defaults must be shown.");
+                controls.Keys[4] = 'J';
+                controls.WriteRuntime(path, 2, false);
+                text = File.ReadAllText(path);
+                Check(!text.Contains("a = NUM5") && text.Contains("sprint = 0x4A") &&
+                    text.Contains("walk_scale = 0.8") && text.Contains("; keep this comment"),
+                    "Editing an alias must remove shadowing keys and preserve unrelated entries.");
+            }
+            finally { Directory.Delete(folder, true); }
         }
 
         static void AdapterSettings()

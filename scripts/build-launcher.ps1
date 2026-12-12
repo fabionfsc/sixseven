@@ -14,8 +14,9 @@ $out = Join-Path $repo 'target\launcher'
 New-Item -ItemType Directory -Force $out | Out-Null
 $exe = Join-Path $out 'sixlauncher.exe'
 $icon = Join-Path $repo 'launcher\sixseven.ico'
+$controls = Join-Path $repo 'docs\controls.example.ini'
 $graffiti = Join-Path $repo 'launcher\sixseven-graffiti.png'
-& $csc -nologo "-win32icon:$icon" "-resource:$graffiti,SixSeven.Graffiti.png" -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Xml.dll (Join-Path $repo 'launcher\Launcher.cs')
+& $csc -nologo "-win32icon:$icon" "-resource:$graffiti,SixSeven.Graffiti.png" "-resource:$controls,SixSeven.Controls.ini" -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Xml.dll (Join-Path $repo 'launcher\Launcher.cs')
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"
 if ($Test) {
@@ -31,7 +32,7 @@ if ($Test) {
     }
     'Launcher startup check passed.'
     $testExe = Join-Path $out 'launcher-tests.exe'
-    & $csc -nologo -target:exe -platform:x64 -optimize+ "-out:$testExe" -main:SixSeven.LauncherTests -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Xml.dll (Join-Path $repo 'launcher\Launcher.cs') (Join-Path $repo 'launcher\LauncherTests.cs')
+    & $csc -nologo "-resource:$controls,SixSeven.Controls.ini" -target:exe -platform:x64 -optimize+ "-out:$testExe" -main:SixSeven.LauncherTests -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll -r:System.Xml.dll (Join-Path $repo 'launcher\Launcher.cs') (Join-Path $repo 'launcher\LauncherTests.cs')
     if ($LASTEXITCODE -ne 0) { throw 'the launcher tests did not compile' }
     & $testExe
     if ($LASTEXITCODE -ne 0) { throw 'the launcher tests failed' }

@@ -1396,15 +1396,196 @@ namespace SixSeven
             }
         }
 
-        public void Save()
+        static readonly string[][] RuntimeNames = {
+            new[] { "menu", "start" }, new[] { "view", "back", "select" },
+            new[] { "a", "sprint" }, new[] { "b", "reload" }, new[] { "x", "jump" }, new[] { "y", "enter_vehicle" },
+            new[] { "dpadup", "dpad_up" }, new[] { "dpaddown", "dpad_down" },
+            new[] { "dpadleft", "dpad_left" }, new[] { "dpadright", "dpad_right" },
+            new[] { "lb", "weapon_wheel" }, new[] { "rb", "cover" }, new[] { "ls", "crouch" }, new[] { "rs", "look_behind" },
+            new[] { "lt", "aim_key" }, new[] { "rt", "shoot_key" },
+            new[] { "moveup", "move_up" }, new[] { "movedown", "move_down" },
+            new[] { "moveleft", "move_left" }, new[] { "moveright", "move_right" },
+            new[] { "rightstickup", "right_stick_up" }, new[] { "rightstickdown", "right_stick_down" },
+            new[] { "rightstickleft", "right_stick_left" }, new[] { "rightstickright", "right_stick_right" },
+        };
+
+        static readonly int[] RuntimeDefaults = {
+            0x1B, 0, 'V', 'M', 0x20, 0, 0x11, 0, 'B', 0, 'F', 'E',
+            0x26, 'T', 0x28, 0, 0x25, 0, 0x27, 0, 0x09, 0, 'Q', 0x04, 0x10, 0, 'C', 0,
+            'Z', 0, 'X', 0, 'W', 0, 'S', 0, 'A', 0, 'D', 0, 'I', 0, 'K', 0, 'J', 0, 'L', 0,
+        };
+
+        static readonly int[] BuiltInDefaults = {
+            0x1B, 0, 'V', 0, 0x10, 0, 'R', 0, 0x20, 0, 'F', 0,
+            0x26, 0, 0x28, 0, 0x25, 0, 0x27, 0, 0x09, 0, 'Q', 0, 0x11, 0, 'C', 0,
+            'Z', 0, 'X', 0, 'W', 0, 'S', 0, 'A', 0, 'D', 0, 'I', 0, 'K', 0, 'J', 0, 'L', 0,
+        };
+
+        static Dictionary<string, string> ReadEntries(IEnumerable<string> lines)
         {
-            StringBuilder b = new StringBuilder();
-            for (int i = 0; i < Names.Length; i++)
-                b.AppendFormat(CultureInfo.InvariantCulture, "{0} {1:X2} {2:X2}\n", Names[i], Keys[2 * i], Keys[2 * i + 1]);
-            b.AppendFormat(CultureInfo.InvariantCulture, "mouse {0}\nsensitivity {1:0.##}\ninvert_y {2}\ndeadzone {3:0.##}\n",
-                Mouse ? 1 : 0, Sensitivity, InvertY ? 1 : 0, Deadzone);
-            try { Directory.CreateDirectory(Store.Dir); File.WriteAllText(FilePath, b.ToString()); }
-            catch (IOException) { }
+            var entries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string line in lines)
+            {
+                string name = IniKey(line);
+                if (name.Length == 0) continue;
+                string value = line.Substring(line.IndexOf('=') + 1).Split(new[] { ';', '#' }, 2)[0].Trim();
+                if (value.Length > 0) entries[name] = value;
+            }
+            return entries;
+        }
+
+        static readonly Dictionary<string, string> ClassicBindings = ReadClassicBindings();
+
+        static Dictionary<string, string> ReadClassicBindings()
+        {
+            var lines = new List<string>();
+            using (var stream = typeof(ControlSet).Assembly.GetManifestResourceStream("SixSeven.Controls.ini"))
+            using (var reader = new StreamReader(stream))
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null) lines.Add(line);
+            }
+            var entries = ReadEntries(lines);
+            entries.Remove("profile");
+            return entries;
+        }
+
+        static bool UsesClassic(Dictionary<string, string> entries)
+        {
+            string profile;
+            if (entries.TryGetValue("profile", out profile))
+                return profile.Equals("classic", StringComparison.OrdinalIgnoreCase);
+            if (Array.Exists(RuntimeNames, names => Array.Exists(names, entries.ContainsKey)) || entries.ContainsKey("melee"))
+                return false;
+            foreach (string key in ClassicBindings.Keys)
+                if (entries.ContainsKey(key)) return false;
+            return true;
+        }
+
+        public void ResetRuntime()
+        {
+            Array.Copy(RuntimeDefaults, Keys, Keys.Length);
+            Sensitivity = 1.0;
+            InvertY = false;
+        }
+
+        static string IniKey(string line)
+        {
+            string entry = line.Split(new[] { ';', '#' }, 2)[0];
+            int separator = entry.IndexOf('=');
+            return separator < 0 ? "" : entry.Substring(0, separator).Trim();
+        }
+
+        static int ReadVirtualKey(string name)
+        {
+            name = name.Trim().ToUpperInvariant();
+            if (name.Length == 1 && ((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= '0' && name[0] <= '9')))
+                return name[0];
+            int number;
+            if (name.StartsWith("0X", StringComparison.Ordinal) &&
+                int.TryParse(name.Substring(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out number))
+                return number > 0 && number < 256 ? number : 0;
+            if (name.Length == 4 && name.StartsWith("NUM", StringComparison.Ordinal) && name[3] >= '0' && name[3] <= '9')
+                return 0x60 + name[3] - '0';
+            switch (name)
+            {
+                case "MOUSE1": case "LMB": case "LEFTMOUSE": return 1;
+                case "MOUSE2": case "RMB": case "RIGHTMOUSE": return 2;
+                case "MOUSE3": case "MMB": return 4;
+                case "MOUSE4": case "XBUTTON1": return 5;
+                case "MOUSE5": case "XBUTTON2": return 6;
+                case "CTRL": case "CONTROL": return 0x11;
+                case "ALT": return 0x12;
+                case "SHIFT": return 0x10;
+                case "ESC": case "ESCAPE": return 0x1B;
+                case "ENTER": case "RETURN": return 0x0D;
+                case "SPACE": case "SPACEBAR": return 0x20;
+            }
+            Keys key;
+            return Enum.TryParse<Keys>(name, true, out key) && (int)key > 0 && (int)key < 256 ? (int)key : 0;
+        }
+
+        internal static ControlSet ReadRuntime(string path)
+        {
+            var controls = new ControlSet();
+            controls.ResetRuntime();
+            if (!File.Exists(path)) return controls;
+            var entries = ReadEntries(File.ReadAllLines(path));
+            if (!UsesClassic(entries)) Array.Copy(BuiltInDefaults, controls.Keys, controls.Keys.Length);
+            for (int row = 0; row < RuntimeNames.Length; row++)
+            {
+                foreach (string name in RuntimeNames[row])
+                {
+                    string value;
+                    if (!entries.TryGetValue(name, out value)) continue;
+                    string[] parts = value.Split(',');
+                    controls.Keys[2 * row] = ReadVirtualKey(parts[0]);
+                    controls.Keys[2 * row + 1] = parts.Length > 1 && HasAlternate(row) ? ReadVirtualKey(parts[1]) : 0;
+                    break;
+                }
+            }
+            string setting;
+            double amount;
+            if ((entries.TryGetValue("sensitivity", out setting) || entries.TryGetValue("mouse_sensitivity", out setting)) && double.TryParse(setting, NumberStyles.Float, CultureInfo.InvariantCulture, out amount)
+                && amount >= 0.1 && amount <= 5.0) controls.Sensitivity = amount;
+            if (entries.TryGetValue("invert_y", out setting)) controls.InvertY = setting == "1" || setting.Equals("true", StringComparison.OrdinalIgnoreCase) || setting.Equals("on", StringComparison.OrdinalIgnoreCase);
+            return controls;
+        }
+
+        public static bool HasAlternate(int row) { return row != 14 && row != 15; }
+
+        internal void WriteRuntime(string path, int? changedRow, bool writeMouseOptions)
+        {
+            var lines = File.Exists(path) ? new List<string>(File.ReadAllLines(path)) : new List<string>();
+            if (changedRow.HasValue || !writeMouseOptions)
+            {
+                var entries = ReadEntries(lines);
+                if (UsesClassic(entries))
+                {
+                    foreach (var binding in ClassicBindings)
+                    {
+                        string[] aliases = Array.Find(RuntimeNames, names => Array.IndexOf(names, binding.Key) >= 0);
+                        bool present = aliases == null ? entries.ContainsKey(binding.Key) : Array.Exists(aliases, entries.ContainsKey);
+                        if (!present) lines.Add(binding.Key + " = " + binding.Value);
+                    }
+                    if (!entries.ContainsKey("keyboard_driving")) lines.Add("keyboard_driving = 1");
+                }
+                WriteEntry(lines, new[] { "profile" }, "custom");
+                int start = changedRow ?? 0;
+                int end = changedRow.HasValue ? start + 1 : RuntimeNames.Length;
+                for (int row = start; row < end; row++)
+                {
+                    var bindings = new List<string>(2);
+                    int first = Keys[2 * row], second = HasAlternate(row) ? Keys[2 * row + 1] : 0;
+                    if (first != 0) bindings.Add("0x" + first.ToString("X2", CultureInfo.InvariantCulture));
+                    if (second != 0 && second != first) bindings.Add("0x" + second.ToString("X2", CultureInfo.InvariantCulture));
+                    WriteEntry(lines, RuntimeNames[row], bindings.Count > 0 ? string.Join(", ", bindings.ToArray()) : "none");
+                }
+            }
+            if (writeMouseOptions || !changedRow.HasValue)
+            {
+                WriteEntry(lines, new[] { "sensitivity" }, Sensitivity.ToString("0.##", CultureInfo.InvariantCulture));
+                WriteEntry(lines, new[] { "invert_y" }, InvertY ? "1" : "0");
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllLines(temporary, lines, new UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(temporary, path, null);
+                else File.Move(temporary, path);
+            }
+            finally
+            {
+                if (File.Exists(temporary)) File.Delete(temporary);
+            }
+        }
+
+        static void WriteEntry(List<string> lines, string[] aliases, string value)
+        {
+            int first = lines.FindIndex(line => Array.Exists(aliases, a => a.Equals(IniKey(line), StringComparison.OrdinalIgnoreCase)));
+            lines.RemoveAll(line => Array.Exists(aliases, a => a.Equals(IniKey(line), StringComparison.OrdinalIgnoreCase)));
+            lines.Insert(first < 0 ? lines.Count : first, aliases[aliases.Length - 1] + " = " + value);
         }
 
         public static string KeyName(int vk)
@@ -1448,17 +1629,29 @@ namespace SixSeven
     // is saved at once (a running game takes it within half a second).
     class ControlsForm : ScaledForm
     {
-        readonly ControlSet set = ControlSet.Load();
+        readonly ControlSet set;
         readonly Button[] cells = new Button[48];
         readonly Label hint;
-        readonly CheckBox mouse, invert;
+        readonly CheckBox invert;
         readonly NumericUpDown sensitivity;
         Button listening;
         bool justBound;
         bool filling;   // (setting the boxes saves nothing)
 
+        public static void ShowEditor(IWin32Window owner, bool overGame, Label status)
+        {
+            try
+            {
+                using (var form = new ControlsForm(overGame)) form.ShowDialog(owner);
+            }
+            catch (IOException) { status.Text = "Could not read controls.ini."; }
+            catch (UnauthorizedAccessException) { status.Text = "Could not access controls.ini."; }
+        }
+
         public ControlsForm(bool overGame)
         {
+            ControlSet.MigrateRuntimeBindings();
+            set = ControlSet.ReadRuntime(ControlSet.RuntimePath);
             Text = "SixSeven controls";
             FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false; MinimizeBox = false;
             ShowInTaskbar = false; TopMost = overGame; KeyPreview = true;
@@ -1483,6 +1676,7 @@ namespace SixSeven
                     b.Height = 28; b.Width = 118;
                     b.Location = new Point(x + 170 + k * 126, y);
                     b.Tag = 2 * i + k;
+                    b.Enabled = k == 0 || ControlSet.HasAlternate(i);
                     b.Click += delegate(object sender, EventArgs e) { Clicked((Button)sender); };
                     b.MouseDown += delegate(object sender, MouseEventArgs e) { Pressed((Button)sender, e); };
                     cells[2 * i + k] = b;
@@ -1490,25 +1684,22 @@ namespace SixSeven
                 }
             }
             int my = 84 + 12 * 32 + 14;
-            mouse = new CheckBox(); mouse.Text = "The mouse turns the camera (the cursor is hidden over the game)";
-            mouse.AutoSize = true; mouse.ForeColor = Theme.Text; mouse.Location = new Point(26, my);
-            mouse.CheckedChanged += delegate { if (filling) return; set.Mouse = mouse.Checked; set.Save(); };
             Label sl = Theme.Label("Sensitivity", Theme.Body, Theme.Text);
             sl.Location = new Point(26, my + 34);
             sensitivity = new NumericUpDown();
             sensitivity.DecimalPlaces = 1; sensitivity.Increment = 0.1m; sensitivity.Minimum = 0.1m; sensitivity.Maximum = 5m;
             sensitivity.Width = 70; sensitivity.Location = new Point(110, my + 31);
-            sensitivity.ValueChanged += delegate { if (filling) return; set.Sensitivity = (double)sensitivity.Value; set.Save(); };
+            sensitivity.ValueChanged += delegate { if (filling) return; set.Sensitivity = (double)sensitivity.Value; Save(null, true); };
             invert = new CheckBox(); invert.Text = "Invert vertical"; invert.AutoSize = true; invert.ForeColor = Theme.Text;
             invert.Location = new Point(210, my + 33);
-            invert.CheckedChanged += delegate { if (filling) return; set.InvertY = invert.Checked; set.Save(); };
+            invert.CheckedChanged += delegate { if (filling) return; set.InvertY = invert.Checked; Save(null, true); };
             Button defaults = Theme.Button("Defaults", false);
             defaults.Width = 120; defaults.Location = new Point(24 + 880 - 254, my + 26);
-            defaults.Click += delegate { set.Reset(); set.Save(); Fill(); };
+            defaults.Click += delegate { set.ResetRuntime(); Save(null, false); Fill(); };
             Button done = Theme.Button("Done", true);
             done.Width = 120; done.Location = new Point(24 + 880 - 120, my + 26);
             done.Click += delegate { Close(); };
-            Controls.AddRange(new Control[] { mouse, sl, sensitivity, invert, defaults, done });
+            Controls.AddRange(new Control[] { sl, sensitivity, invert, defaults, done });
             ClientSize = new Size(24 + 880 + 24, my + 26 + 34 + 20);
             Fill();
         }
@@ -1517,7 +1708,6 @@ namespace SixSeven
         {
             filling = true;
             for (int n = 0; n < 48; n++) cells[n].Text = ControlSet.KeyName(set.Keys[n]);
-            mouse.Checked = set.Mouse;
             sensitivity.Value = Math.Max(sensitivity.Minimum, Math.Min(sensitivity.Maximum, (decimal)set.Sensitivity));
             invert.Checked = set.InvertY;
             filling = false;
@@ -1546,13 +1736,21 @@ namespace SixSeven
         {
             int n = (int)listening.Tag;
             set.Keys[n] = vk;
-            set.Save();
+            bool saved = Save(n / 2, false);
             listening.Text = ControlSet.KeyName(vk);
             listening = null;
             string also = "";
             for (int m = 0; m < 48; m++)
                 if (vk != 0 && m != n && set.Keys[m] == vk) also += (also.Length > 0 ? ", " : "") + ControlSet.Labels[m / 2];
-            hint.Text = also.Length > 0 ? ControlSet.KeyName(vk) + " is also: " + also + "." : "Saved.";
+            if (saved) hint.Text = also.Length > 0 ? ControlSet.KeyName(vk) + " is also: " + also + "." : "Saved.";
+        }
+
+        bool Save(int? row, bool mouseOnly)
+        {
+            try { set.WriteRuntime(ControlSet.RuntimePath, row, mouseOnly); return true; }
+            catch (IOException) { hint.Text = "Could not save controls.ini."; }
+            catch (UnauthorizedAccessException) { hint.Text = "Could not write controls.ini."; }
+            return false;
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -1560,9 +1758,9 @@ namespace SixSeven
             if (listening != null)
             {
                 Keys k = keyData & System.Windows.Forms.Keys.KeyCode;
-                if (k == System.Windows.Forms.Keys.F1 || k == System.Windows.Forms.Keys.F2)
+                if (k == System.Windows.Forms.Keys.F9 || k == System.Windows.Forms.Keys.F10)
                 {
-                    hint.Text = "F1 and F2 belong to the launcher (settings, frame capture).";
+                    hint.Text = "F9 and F10 are reserved for performance and settings.";
                     return true;
                 }
                 Bind(k == System.Windows.Forms.Keys.Delete ? 0 : (int)k & 0xFF);
@@ -1605,7 +1803,7 @@ namespace SixSeven
             back.Location = new Point(28, by); back.Width = 160;
             Button keys = Theme.Button("Controls", false);
             keys.Location = new Point(198, by); keys.Width = 130;
-            keys.Click += delegate { using (ControlsForm f = new ControlsForm(true)) f.ShowDialog(this); };
+            keys.Click += delegate { ControlsForm.ShowEditor(this, true, waiting); };
             back.Click += delegate { if (Back != null) Back(); };
             Button restart = Theme.Button("Restart the game", false);
             restart.Location = new Point(338, by); restart.Width = 150;
@@ -1777,7 +1975,7 @@ namespace SixSeven
             play.Location = new Point(x, y); play.Size = new Size(200, 40);
             Button keys = Theme.Button("Controls", false);
             keys.Location = new Point(x + 212, y + 3); keys.Width = 104;
-            keys.Click += delegate { MessageBox.Show(this, "Press F10 in game and open Controls to change bindings.", "SixSeven Controls"); };
+            keys.Click += delegate { ControlsForm.ShowEditor(this, false, status); };
             play.Click += delegate { Play(); };
             Button shortcut = Theme.Button("Desktop shortcut", false);
             shortcut.Location = new Point(x + 324, y + 3); shortcut.Width = 128;
