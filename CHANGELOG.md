@@ -2,6 +2,15 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.38
+
+- Allow menu input during pipeline warmup once the cached list is queued and the render setup wait is installed. Gameplay still waits for queued pipelines (`f4f3ec`).
+- Report pipeline warmup and render setup separately, including when render setup finishes first (`f4f3ec`).
+- Order ray-tracing structure writes against reads and writes on the other GPU queue (`80fed6`).
+- Skip repeated texture maintenance on split submissions in the same frame and keep per-texture memory limits in effect (`80fed6`).
+- Avoid creating a graphics device when the CPU waits on a fence before GPU initialization (`80fed6`).
+- Skip files without shader jobs in the shader translation worker pool and cap workers at the number of shader jobs (`f4f3ec`).
+
 ## v0.1.0-preview.37
 
 - Keep automatic recommendations in SixLauncher and show shader and pipeline compilation progress in-game (`3a6892`).

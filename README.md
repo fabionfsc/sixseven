@@ -2,7 +2,7 @@
 
 SixSeven is an experimental Windows x64 compatibility layer.
 
-[Latest release](https://github.com/fabionfsc/sixseven/releases/tag/v0.1.0-preview.37) · [Changelog](CHANGELOG.md) · [Launcher guide](launcher/README.txt)
+[Latest release](https://github.com/fabionfsc/sixseven/releases/tag/v0.1.0-preview.38) · [Changelog](CHANGELOG.md) · [Launcher guide](launcher/README.txt)
 
 ## Start
 
