@@ -558,7 +558,7 @@ fn load_winmm(host_name: Option<&str>) {
     if !is_system {
         let _ = WINMM_PROXY.set(PathBuf::from(&path));
     }
-    let kind = if is_system { "Windows' own" } else { "proxy beside larp" };
+    let kind = if is_system { "Windows' own" } else { "proxy beside sixseven.exe" };
     let when = if already { "already loaded at startup" } else { "loaded now" };
     let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
     tracing::info!(path = %path, kind, when, host = %host, "winmm.dll");

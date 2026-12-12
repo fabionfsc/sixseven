@@ -1,4 +1,4 @@
-//! Frame generation tools a user put in larp's folder: MFG Unlocker and
+//! Frame generation tools a user put in SixSeven's folder: MFG Unlocker and
 //! OptiScaler (docs/frame-generation.md). larp ships neither. This finds them
 //! and says what larp does about them; `mods` acts on it.
 //!
@@ -9,7 +9,7 @@
 //! - `OptiScaler.ini` beside OptiScaler says what it does with frame
 //!   generation ([`parse_ini`], [`Route`]). With `FGInput=dlssg` (or
 //!   `nukems`) it answers for DLSS-G behind NVIDIA Streamline, so DLSS frame
-//!   generation has to go through larp's Streamline backend: on larp's own
+//!   generation has to go through SixSeven's Streamline backend: on SixSeven's own
 //!   NGX path OptiScaler sees no frame generation at all.
 //! - [`plan`] is everything decided from that, as plain data: whether the
 //!   Streamline backend is picked, what is logged, and the sentence for the
@@ -230,11 +230,11 @@ pub enum Route {
     /// None: off, or no input or output named.
     Off,
     /// It answers for DLSS-G behind Streamline (`FGInput=dlssg` or
-    /// `nukems`) and makes the frames with its output: larp's DLSS frame
+    /// `nukems`) and makes the frames with its output: SixSeven's DLSS frame
     /// generation through the Streamline backend is what feeds it.
     ThroughStreamline,
     /// It takes its inputs from the upscaler or from FSR frame generation
-    /// and presents the frames itself: larp's own frame generation is not
+    /// and presents the frames itself: SixSeven's own frame generation is not
     /// part of it.
     ItsOwn,
 }
@@ -265,7 +265,7 @@ impl OptiScaler {
     }
 }
 
-/// The tools found in larp's folder.
+/// The tools found in SixSeven's folder.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Found {
     /// MFG Unlocker, where it is.
@@ -274,7 +274,7 @@ pub struct Found {
     pub optiscaler: Option<(PathBuf, Option<OptiScaler>)>,
 }
 
-/// Where MFG Unlocker is looked for when nobody asked for it: larp's own
+/// Where MFG Unlocker is looked for when nobody asked for it: SixSeven's own
 /// folders only (`<bin>\mfg`, `<root>\mfg`, then beside `larp.exe`). The
 /// folders under `%LOCALAPPDATA%` are another program's or an older
 /// install's: those are used only when asked for (`LARP_MFG_UNLOCKER=1`).
@@ -381,7 +381,7 @@ const GUIDE: &str = "docs/frame-generation.md";
 ///   OptiScaler then never sees frame generation.
 /// - OptiScaler generating by itself: said, with what to set in F10.
 /// - A DLSS preset forced in `OptiScaler.ini`: said (it is OptiScaler's
-///   choice then, not larp's, and the first thing to undo when the picture
+///   choice then, not SixSeven's, and the first thing to undo when the picture
 ///   shimmers after installing a pack).
 /// - #4478: an external unlocker on an RTX 20/30 card without OptiScaler
 ///   answering for DLSS-G. The unlocker's own DLSS-G start on those cards
@@ -420,7 +420,7 @@ pub fn plan(optiscaler: Option<Option<&OptiScaler>>, run: Run) -> Plan {
                     say(
                         Level::Info,
                         format!(
-                            "OptiScaler is beside sixseven.exe with frame generation off in OptiScaler.ini ([FrameGen] Enabled={}, FGInput={input}, FGOutput={output}): larp's frame generation is as without it",
+                            "OptiScaler is beside sixseven.exe with frame generation off in OptiScaler.ini ([FrameGen] Enabled={}, FGInput={input}, FGOutput={output}): SixSeven's frame generation is as without it",
                             ini.enabled.map_or("auto".to_owned(), |b| b.to_string())
                         ),
                     );
@@ -445,7 +445,7 @@ pub fn plan(optiscaler: Option<Option<&OptiScaler>>, run: Run) -> Plan {
                         say(
                             Level::Warn,
                             format!(
-                                "OptiScaler: LARP_FG_BACKEND={} keeps frame generation on larp's own NGX path, where OptiScaler (FGInput={input}) sees none: unset it, or set it to streamline ({GUIDE})",
+                                "OptiScaler: LARP_FG_BACKEND={} keeps frame generation on SixSeven's own NGX path, where OptiScaler (FGInput={input}) sees none: unset it, or set it to streamline ({GUIDE})",
                                 run.backend.unwrap_or_default().trim()
                             ),
                         );
@@ -458,7 +458,7 @@ pub fn plan(optiscaler: Option<Option<&OptiScaler>>, run: Run) -> Plan {
                         say(
                             Level::Warn,
                             format!(
-                                "OptiScaler: Streamline's {} was not found (looked in: {}), so frame generation stays on larp's own NGX path, where OptiScaler (FGInput={input}) sees none\n  put sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll and sl.pcl.dll in the streamline folder beside sixseven.exe ({GUIDE})",
+                                "OptiScaler: Streamline's {} was not found (looked in: {}), so frame generation stays on SixSeven's own NGX path, where OptiScaler (FGInput={input}) sees none\n  put sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll and sl.pcl.dll in the streamline folder beside sixseven.exe ({GUIDE})",
                                 missing.file,
                                 if searched.is_empty() {
                                     "no folder".to_owned()
@@ -476,7 +476,7 @@ pub fn plan(optiscaler: Option<Option<&OptiScaler>>, run: Run) -> Plan {
                     say(
                         Level::Info,
                         format!(
-                            "OptiScaler generates frames by itself (FGInput={input}, FGOutput={output}) from what it hooks: keep larp's own frame generation off in F10, or both generate"
+                            "OptiScaler generates frames by itself (FGInput={input}, FGOutput={output}) from what it hooks: keep SixSeven's own frame generation off in F10, or both generate"
                         ),
                     );
                     plan.note = Some(format!(
@@ -491,7 +491,7 @@ pub fn plan(optiscaler: Option<Option<&OptiScaler>>, run: Run) -> Plan {
                 say(
                     Level::Warn,
                     format!(
-                        "OptiScaler.ini forces DLSS render preset {preset} ({letter}) for every quality mode ([DLSS] RenderPresetOverride=true): DLSS then runs with OptiScaler's preset, not larp's. If surfaces shimmer or flicker since OptiScaler was added, set RenderPresetOverride=auto first ({GUIDE})"
+                        "OptiScaler.ini forces DLSS render preset {preset} ({letter}) for every quality mode ([DLSS] RenderPresetOverride=true): DLSS then runs with OptiScaler's preset, not SixSeven's. If surfaces shimmer or flicker since OptiScaler was added, set RenderPresetOverride=auto first ({GUIDE})"
                     ),
                 );
             }

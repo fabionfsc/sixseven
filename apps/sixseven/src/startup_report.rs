@@ -161,7 +161,7 @@ fn has_address(text: &str) -> bool {
 }
 
 const SYSTEM_FIELDS: [(&str, &str); 6] = [
-    ("larp           ", "Build"),
+    ("SixSeven       ", "Build"),
     ("os             ", "Runtime"),
     ("console        ", "Profile"),
     ("cpu            ", "CPU"),
@@ -227,7 +227,11 @@ fn summarize(log: &str) -> Result<String> {
             .and_then(|(utc, rest)| Some((timestamp(utc)?, rest)))
         else {
             for ((prefix, _), value) in SYSTEM_FIELDS.into_iter().zip(&mut system) {
-                if let Some(text) = line.strip_prefix(prefix).map(str::trim) {
+                let text = line.strip_prefix(prefix).or_else(|| match prefix {
+                    "SixSeven       " => line.strip_prefix("larp           "),
+                    _ => None,
+                });
+                if let Some(text) = text.map(str::trim) {
                     if !text.is_empty()
                         && !text.contains(['/', '\\'])
                         && !has_address(text)
@@ -394,6 +398,14 @@ mod tests {
         "2026-12-08T12:04:57.590264Z INFO larp_gpu::pipeline::make: pipelines: every queued one is made, the title gets its input created_without_blob=90274 shader_cache_misses=0\r\n",
         "2026-12-08T12:05:20.548661Z INFO larp_gpu::pipeline::make: pipelines: the title's render phases are built, it was held until every queued pipeline was made ms=0\r\n",
     );
+
+    #[test]
+    fn reports_current_and_previous_build_headers() {
+        for prefix in ["SixSeven       ", "larp           "] {
+            let report = summarize(&format!("{prefix}build v37, commit abcdef"));
+            assert!(report.contains("Build") && report.contains("build v37, commit abcdef"), "{report}");
+        }
+    }
 
     #[test]
     fn reports_intervals_and_counters_without_copying_log_text() {
