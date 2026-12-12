@@ -4,6 +4,8 @@ SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-release
 
 ## v0.1.0-preview.38
 
+- Add an optional Selective pipeline warmup mode that prepares compute pipelines and previous draws, then compiles unseen graphics effects on demand (`209590`).
+- Log pipeline throughput, worker activity, shader cache hits and misses, and queued cache writes every 15 seconds during warmup (`209590`).
 - Allow menu input during pipeline warmup once the cached list is queued and the render setup wait is installed. Gameplay still waits for queued pipelines (`f4f3ec`).
 - Report pipeline warmup and render setup separately, including when render setup finishes first (`f4f3ec`).
 - Order ray-tracing structure writes against reads and writes on the other GPU queue (`80fed6`).
