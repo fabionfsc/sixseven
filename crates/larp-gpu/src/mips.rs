@@ -1808,10 +1808,29 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The store's look at the card's memory once a submission
-/// (`Host::mips_send`).
+// Split submissions share the same budget sample. Store::release still
+// enforces the byte ceiling on each insertion, even within a frame.
+fn claim_trim(last: &AtomicU64, frame: u64) -> bool {
+    let stamp = frame.saturating_add(1);
+    last.load(Relaxed) < stamp && last.fetch_max(stamp, Relaxed) < stamp
+}
+
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    static LAST_TRIM: AtomicU64 = AtomicU64::new(0);
+    if claim_trim(&LAST_TRIM, crate::frame::current()) {
+        with_mips(|m| m.store.trim());
+    }
+}
+
+#[test]
+fn split_submissions_claim_one_trim_per_frame() {
+    let last = AtomicU64::new(0);
+    assert!(claim_trim(&last, 0));
+    assert!(!claim_trim(&last, 0));
+    assert!(claim_trim(&last, 1));
+    assert!(!claim_trim(&last, 0));
+    assert!(!claim_trim(&last, 1));
+    assert!(claim_trim(&last, 3));
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

@@ -3570,6 +3570,8 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
+    rt_read: std::sync::atomic::AtomicBool,
+    rt_write: std::sync::atomic::AtomicBool,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
@@ -5747,6 +5749,8 @@ struct TexUse {
 /// by a computed index is not in it.
 #[derive(Default)]
 struct Touch {
+    rt_read: bool,
+    rt_write: bool,
     textures: FastMap<usize, TexUse>,
     /// By host copy (its pointer): title address ranges, sorted and joined.
     reads: FastMap<usize, Vec<(usize, usize)>>,
@@ -5779,6 +5783,8 @@ impl Touch {
             to.entry(shadow).or_default().push((from, end));
         };
         for list in runs {
+            t.rt_read |= list.rt_read.load(Ordering::Relaxed);
+            t.rt_write |= list.rt_write.load(Ordering::Relaxed);
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
             }
@@ -5903,8 +5909,28 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     if !a.card.is_empty() && !b.card.is_empty() {
         s.order = true;
     }
+    // Acceleration structures and their position data can be reached
+    // through GPU addresses outside the ordinary texture and buffer maps.
+    if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
+        s.order = true;
+    }
     s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
     s
+}
+
+#[test]
+fn rt_queue_order_requires_a_writer_and_another_rt_user() {
+    let none = Touch::default();
+    let read = Touch { rt_read: true, ..Touch::default() };
+    let write = Touch { rt_write: true, ..Touch::default() };
+    let both = Touch { rt_read: true, rt_write: true, ..Touch::default() };
+    for (left, right) in [(&write, &read), (&write, &write), (&both, &read)] {
+        assert!(meet(left, right).order);
+        assert!(meet(right, left).order);
+    }
+    assert!(!meet(&read, &read).order);
+    assert!(!meet(&none, &both).order);
+    assert!(!meet(&both, &none).order);
 }
 
 /// The textures of submission `t` that the layer takes to a copy layout
@@ -7240,7 +7266,9 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // No flights can exist before the device is published. A CPU fence
+    // must neither initialize the device nor wait for its initialization.
+    let Some(host) = host_if_initialized() else {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
@@ -8090,6 +8118,8 @@ impl Host {
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
+                rt_read: Default::default(),
+                rt_write: Default::default(),
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
@@ -11999,6 +12029,14 @@ impl Host {
 }
 
 impl HostList {
+    pub(crate) fn note_rt_read(&self) {
+        self.rt_read.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_rt_write(&self) {
+        self.rt_write.store(true, Ordering::Relaxed);
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -12202,6 +12240,8 @@ impl HostList {
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.rt_read.store(false, Ordering::Relaxed);
+        self.rt_write.store(false, Ordering::Relaxed);
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
@@ -15777,6 +15817,8 @@ mod meter_tests {
         if std::env::var_os(UNCREATED_CHILD).is_some() {
             let lines = Arc::new(Mutex::new(Vec::new()));
             let capture = Lines(lines.clone(), tracing::Level::DEBUG);
+            super::settle_for_fence();
+            assert!(HOST.get().is_none(), "CPU fence initialized the GPU");
             let budget = tracing::subscriber::with_default(capture, || {
                 let hwnd = window();
                 let mut meter = Meter::new();
@@ -19706,6 +19748,8 @@ pub(crate) mod pix_test_support {
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
             named: Mutex::default(),
+            rt_read: Default::default(),
+            rt_write: Default::default(),
             entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
