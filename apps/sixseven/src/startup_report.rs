@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn reports_current_and_previous_build_headers() {
         for prefix in ["SixSeven       ", "larp           "] {
-            let report = summarize(&format!("{prefix}build v37, commit abcdef"));
+            let report = summarize(&format!("{prefix}build v37, commit abcdef")).unwrap();
             assert!(report.contains("Build") && report.contains("build v37, commit abcdef"), "{report}");
         }
     }
