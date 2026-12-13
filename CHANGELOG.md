@@ -4,6 +4,8 @@ SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-release
 
 ## v0.1.0-preview.38
 
+- Add optional GPU crash diagnostics for Direct3D 12 command progress and page faults (`2e1932`).
+- Preserve lane order in compute shaders that use permlane instructions without other wave operations (`fdaaef`).
 - Add an optional Selective pipeline warmup mode that prepares compute pipelines and previous draws, then compiles unseen graphics effects on demand (`209590`).
 - Log pipeline throughput, worker activity, shader cache hits and misses, and queued cache writes every 15 seconds during warmup (`209590`).
 - Allow menu input during pipeline warmup once the cached list is queued and the render setup wait is installed. Gameplay still waits for queued pipelines (`f4f3ec`).
