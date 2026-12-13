@@ -1045,6 +1045,12 @@ namespace SixSeven
             BackColor = Theme.Back;
             Width = width;
             int y = 0, labelWidth = 130, tagWidth = menu ? 96 : 0;
+            // Fonts already reflect display scaling. Fit scales the layout later.
+            foreach (Opt option in options)
+            {
+                int pixels = TextRenderer.MeasureText(option.Label, Theme.Body).Width;
+                labelWidth = Math.Max(labelWidth, (int)Math.Ceiling(pixels * 96f / Scaling.Dpi) + 12);
+            }
             foreach (Opt o in options)
             {
                 Label l = Theme.Label(o.Label, Theme.Body, Theme.Text);
@@ -1188,7 +1194,7 @@ namespace SixSeven
                     bool effects = Settings.FidelityFxFilesPresent(folder);
                     bool dlss = Settings.DlssUsable(store, card) && store.Get("dlss", "balanced") != "off";
                     bool ready = effects && (dlss || Settings.FidelityFxUpscalerPresent(folder));
-                    fidelityFxStatus.Text = ready ? "FidelityFX files found" : effects ? "FidelityFX upscaler missing" : "FidelityFX files missing";
+                    fidelityFxStatus.Text = ready ? "FidelityFX files found" : effects ? "Missing amd_fidelityfx_upscaler_dx12.dll" : "FidelityFX files missing";
                     fidelityFxStatus.ForeColor = ready ? Theme.Good : Theme.Accent;
                     frameGenerationHelp.Text = dlss ? "Uses motion data from DLSS upscaling."
                         : "Uses FidelityFX upscaling. Needs all three FidelityFX DirectX 12 DLLs.";

@@ -32,6 +32,15 @@ Use **Windows x64** and a Direct3D 12 GPU with Shader Model 6.6 and enhanced bar
 
 Press **F9** for performance or **F10** for settings and controls.
 
+## AMD FSR Frame Generation (optional)
+
+Download [FidelityFX SDK 2.0.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.0.0) and extract the ZIP. Select **AMD FSR 3 — 2×** under **Frame Generation**, then use **Locate FidelityFX files…** to select the folder containing the DirectX 12 DLLs (`Kits/FidelityFX/signedbin`).
+
+- Always required — `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll`.
+- Without active DLSS upscaling — also include `amd_fidelityfx_upscaler_dx12.dll`.
+
+**FidelityFX files found** confirms the files are present. Performance CSV counts rendered frames only.
+
 ## Report a problem
 
 [Open an issue](https://github.com/fabionfsc/sixseven/issues/new) with the preview number, GPU driver, profile and steps to reproduce. Include the local time of a stutter or graphics glitch so it can be matched to the log.

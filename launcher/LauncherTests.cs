@@ -37,6 +37,7 @@ namespace SixSeven
             AdapterSettings();
             RecommendedSettings();
             FrameGenerationCapabilities();
+            OptionLabelsFitBeforeSelectors();
             FidelityFxStatusFollowsSelectedModeAndFolder();
             RunLogSettings();
             ShaderPreparationFollowsCache();
@@ -178,6 +179,28 @@ namespace SixSeven
             finally { Directory.Delete(folder, true); }
         }
 
+        static void OptionLabelsFitBeforeSelectors()
+        {
+            foreach (bool menu in new bool[] { false, true })
+            using (var panel = new OptionsPanel(new Store(), new Card(), menu, menu ? 624 : 600))
+            {
+                panel.Scale(new System.Drawing.SizeF(Scaling.Dpi / 96f, Scaling.Dpi / 96f));
+                panel.PerformLayout();
+                int checkedRows = 0;
+                foreach (System.Windows.Forms.Control box in panel.Controls)
+                {
+                    if (!(box is System.Windows.Forms.ComboBox)) continue;
+                    foreach (System.Windows.Forms.Control label in panel.Controls)
+                    {
+                        if (!(label is System.Windows.Forms.Label) || label.Text != box.AccessibleName) continue;
+                        Check(label.PreferredSize.Width + label.Left < box.Left, label.Text + " overlaps its selector.");
+                        checkedRows++;
+                    }
+                }
+                Check(checkedRows == Settings.Options(new Card()).Length, "Check every option label.");
+            }
+        }
+
         static void FidelityFxStatusFollowsSelectedModeAndFolder()
         {
             string folder = Path.Combine(Path.GetTempPath(), "sixseven-fidelityfx-" + Guid.NewGuid().ToString("N"));
@@ -198,7 +221,7 @@ namespace SixSeven
                     Check(status.Text == "FidelityFX files missing", "One DLL is insufficient.");
                     File.WriteAllText(Path.Combine(folder, "amd_fidelityfx_framegeneration_dx12.dll"), "");
                     panel.Fill();
-                    Check(status.Text == "FidelityFX upscaler missing", "Frame generation without DLSS also needs the FidelityFX upscaler.");
+                    Check(status.Text == "Missing amd_fidelityfx_upscaler_dx12.dll", "Frame generation without DLSS also needs the FidelityFX upscaler.");
                     var settings = Settings.Environment_(store, card);
                     Check(MainForm.RuntimeEnvironment(store, settings)["LARP_FRAME_GENERATION"] == "off",
                         "Missing motion-input support must keep FSR generation off.");
