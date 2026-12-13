@@ -8,6 +8,8 @@ The compute shader lane classification adapts [LarpCity 45ed524c](https://github
 
 Adapted [deferred rectangle read synchronization](https://github.com/larpcity/larp/commit/aef59fad) from LarpCity.
 
+Adapted [heap release and mip allocation lock scope](https://github.com/larpcity/larp/commit/134918fa) from LarpCity.
+
 ## Credits from earlier previews
 
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors provides the loader, runtime services, Direct3D 12 back end, and shader recompiler.
