@@ -5,24 +5,78 @@ pub(super) type Info = (usize, usize, u64, u64, u64, usize);
 
 pub(super) enum Runs {
     Direct(usize),
+    Striped { n: usize, stride: usize, order: [u8; 8] },
     Indexed(Vec<Vec<usize>>),
 }
 
 // If already in emission order and disjoint, the input itself is the sole run.
 // The destination offset must still increase across source changes.
+#[inline(always)]
 fn linear(n: usize, info: &impl Fn(usize) -> Info) -> bool {
-    let mut prev = None;
-    for i in 0..n {
+    if n == 0 {
+        return false;
+    }
+    let (mut d, mut s, at, _, len, _) = info(0);
+    let Some(mut end) = at.checked_add(len) else { return false };
+    if len == 0 {
+        return false;
+    }
+    for i in 1..n {
         let (dst, src, at, _, len, _) = info(i);
-        let Some(end) = at.checked_add(len) else {
-            return false;
-        };
-        if len == 0 || prev.is_some_and(|(d, s, e)| dst < d || (dst == d && (src < s || at < e))) {
+        if len == 0 || dst < d || (dst == d && (src < s || at < end)) {
             return false;
         }
-        prev = Some((dst, src, end));
+        let Some(next) = at.checked_add(len) else { return false };
+        (d, s, end) = (dst, src, next);
     }
-    n != 0
+    true
+}
+
+// A repeating sequence of distinct destinations needs no per-copy sort.
+// Prove the exact same (destination, source, offset) order as indexed
+// emission. Keep the indexed planner for overlaps and source changes.
+#[inline(never)]
+fn striped(n: usize, info: &impl Fn(usize) -> Info) -> Option<Runs> {
+    let mut lanes = [(0usize, 0usize, 0u64); 8];
+    let mut order = [0u8; 8];
+    let mut stride = 0;
+    let mut slot = 0;
+    for i in 0..n {
+        let (dst, src, at, _, len, _) = info(i);
+        if len == 0 {
+            return None;
+        }
+        let end = at.checked_add(len)?;
+        if stride == 0 {
+            if i > 0 && dst == lanes[0].0 {
+                if i == 1 {
+                    return None;
+                }
+                stride = i;
+            } else {
+                if i == lanes.len() || lanes[..i].iter().any(|l| l.0 == dst) {
+                    return None;
+                }
+                lanes[i] = (dst, src, end);
+                order[i] = i as u8;
+                continue;
+            }
+        }
+        let lane = &mut lanes[slot];
+        slot += 1;
+        if slot == stride {
+            slot = 0;
+        }
+        if (dst, src) != (lane.0, lane.1) || at < lane.2 {
+            return None;
+        }
+        lane.2 = end;
+    }
+    if stride == 0 {
+        return None;
+    }
+    order[..stride].sort_unstable_by_key(|&i| lanes[i as usize].0);
+    Some(Runs::Striped { n, stride, order })
 }
 
 pub(super) fn prepare(
@@ -32,6 +86,8 @@ pub(super) fn prepare(
 ) -> Runs {
     if linear(n, &info) {
         Runs::Direct(n)
+    } else if n >= 16 && info(0).0 != info(1).0 && let Some(plan) = striped(n, &info) {
+        plan
     } else {
         Runs::Indexed(fallback())
     }
@@ -40,7 +96,7 @@ pub(super) fn prepare(
 impl Runs {
     pub(super) fn len(&self) -> usize {
         match self {
-            Self::Direct(_) => 1,
+            Self::Direct(_) | Self::Striped { .. } => 1,
             Self::Indexed(r) => r.len(),
         }
     }
@@ -49,10 +105,19 @@ impl Runs {
         k: usize,
         info: impl Fn(usize) -> Info,
         batch: bool,
-        copy: impl FnMut(usize, u64),
+        mut copy: impl FnMut(usize, u64),
     ) {
         match self {
             Self::Direct(n) => send(0..*n, info, batch, copy),
+            Self::Striped { n, stride, order } => {
+                if batch {
+                    for &start in &order[..*stride] {
+                        send((start as usize..*n).step_by(*stride), &info, true, &mut copy);
+                    }
+                } else {
+                    send(0..*n, info, false, copy);
+                }
+            }
             Self::Indexed(r) => emit(&mut r[k], info, batch, copy),
         }
     }
@@ -75,6 +140,7 @@ fn emit(
 
 // Fold adjacent source and destination spans only within the same barrier
 // interval and accounting class. Never read the next descriptor twice.
+#[inline(always)]
 fn send(
     indices: impl Iterator<Item = usize>,
     info: impl Fn(usize) -> Info,
@@ -125,6 +191,39 @@ mod tests {
                 ops
             })
             .collect()
+    }
+
+    #[test]
+    fn striped_uploads_preserve_merging_order_and_fallbacks() {
+        for width in 2..=9 {
+            for n in 16..=67 {
+                let mut v: Vec<Info> = (0..n).map(|i| {
+                    let dst = width - i % width;
+                    let at = (i / width) as u64 * 64;
+                    (dst, dst + 3, at, at, 64, 0)
+                }).collect();
+                assert_eq!(striped(n, &|i| v[i]).is_some(), width <= 8);
+                for batch in [false, true] {
+                    assert_eq!(sequence(&v, true, batch), sequence(&v, false, batch));
+                }
+                if width <= 8 {
+                    assert_eq!(sequence(&v, true, true)[0].len(), width);
+                }
+                let saved = v[n - 1];
+                for change in [0, 1, 2, 3, 4] {
+                    let last = &mut v[n - 1];
+                    *last = saved;
+                    match change {
+                        0 => last.0 += 1,
+                        1 => last.1 += 1,
+                        2 => last.2 = 0,
+                        3 => last.4 = 0,
+                        _ => last.2 = u64::MAX,
+                    }
+                    assert!(striped(n, &|i| v[i]).is_none());
+                }
+            }
+        }
     }
 
     #[test]

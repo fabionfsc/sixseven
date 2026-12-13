@@ -677,6 +677,20 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
     if n == 1 {
         return vec![vec![0]];
     }
+    // An upload that replaces the entire batch makes all previous
+    // writes dead. Avoid materializing and sorting them in scratch.
+    if n >= 16 {
+        let (dst, start, len) = get(n - 1);
+        if len != 0
+            && let Some(end) = start.checked_add(len)
+            && (0..n - 1).all(|i| {
+                let (d, at, size) = get(i);
+                d == dst && at >= start && size != 0 && at.checked_add(size).is_some_and(|e| e <= end)
+            })
+        {
+            return vec![vec![n - 1]];
+        }
+    }
     thread_local! {
         static COPY_RUNS_SCRATCH: std::cell::RefCell<(
             Vec<(usize, u64, u64, u32)>,
@@ -697,9 +711,8 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
     COPY_RUNS_SCRATCH.with(|cell| {
         let (items, state, cluster_spans, run_map, scratch, gen_ctr) = &mut *cell.borrow_mut();
         items.clear();
-        if items.capacity() < n {
-            items.reserve(n - items.capacity());
-        }
+        // reserve is relative to length, which is zero after clear.
+        items.reserve(n);
         let mut any_zero = false;
         for i in 0..n {
             let (to, at, len) = get(i);
@@ -1019,6 +1032,17 @@ mod copy_runs_tests {
             }
         }
         runs
+    }
+
+    #[test]
+    fn final_upload_must_cover_every_earlier_byte_on_the_same_buffer() {
+        let mut v = vec![(1, 32, 8); 64];
+        v[63] = (1, 0, 64);
+        assert_eq!(copy_runs_core(v.len(), |i| v[i]), vec![vec![63]]);
+        for span in [(1, 57, 8), (2, 32, 8), (1, 32, 0), (1, 64, 1)] {
+            v[19] = span;
+            assert_eq!(copy_runs_core(v.len(), |i| v[i]), copy_runs_ref(&v));
+        }
     }
 
     #[test]
