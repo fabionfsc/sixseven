@@ -868,8 +868,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 
 #[cfg(test)]
 mod oversized_generation_tests {
-    use super::{downscaled, fitting_size, oversized_generation_warning, frames_generated, OUTPUT_SIZE, PRESENT_WINDOW};
-    use std::sync::atomic::Ordering;
+    use super::{downscaled, fitting_size, generation_output, oversized_generation_warning};
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
@@ -953,30 +952,16 @@ mod oversized_generation_tests {
             oversized_generation_warning((1920, 1080), (2560, 1440), OFFERED),
             None
         );
-
-/// `frames_generated` is reached only after a frame is generated, so the
-    /// states where it must say nothing are the ones before that: no window,
-    /// no output size, and the once-per-run latch. The message itself is the
-    /// helper's, covered above and by the sizing tests.
-    #[test]
-    fn frames_generated_says_nothing_before_a_frame_is_generated() {
-        // Frame generation off, or asked for on a host with no generator: no
-        // frame is generated, so this is what a run in those states shows.
-        PRESENT_WINDOW.store(0, Ordering::Relaxed);
-        OUTPUT_SIZE.store(0, Ordering::Relaxed);
-        frames_generated();
-        frames_generated();
-
-        // A window with no output size yet (the swap chain not made).
-        PRESENT_WINDOW.store(1, Ordering::Relaxed);
-        OUTPUT_SIZE.store(0, Ordering::Relaxed);
-        frames_generated();
-
-        // The once-per-run latch: the counter moves, the warning is said at
-        // most once, and nothing here asserts on the log text.
-        OUTPUT_SIZE.store(((3840u64) << 32) | 2160, Ordering::Relaxed);
-        frames_generated();
     }
+
+    #[test]
+    fn generation_warning_requires_a_window_and_both_dimensions() {
+        let size = (3840u64 << 32) | 2160;
+        assert_eq!(generation_output(0, size), None);
+        assert_eq!(generation_output(1, 0), None);
+        assert_eq!(generation_output(1, 2160), None);
+        assert_eq!(generation_output(1, 3840u64 << 32), None);
+        assert_eq!(generation_output(1, size), Some((3840, 2160)));
     }
 }
 
@@ -14738,6 +14723,11 @@ fn client_size(hwnd: isize) -> Option<(u32, u32)> {
     })
 }
 
+fn generation_output(hwnd: isize, size: u64) -> Option<(u32, u32)> {
+    let (width, height) = ((size >> 32) as u32, size as u32);
+    (hwnd != 0 && width != 0 && height != 0).then_some((width, height))
+}
+
 /// Called when frame generation made a frame: once a run, warns if the
 /// swap chain is larger than the window it is shown in
 /// ([`oversized_generation_warning`]), the window read every 256th frame
@@ -14752,10 +14742,7 @@ pub(crate) fn frames_generated() {
         PRESENT_WINDOW.load(Ordering::Relaxed),
         OUTPUT_SIZE.load(Ordering::Relaxed),
     );
-    if hwnd == 0 || size == 0 {
-        return;
-    }
-    let output = ((size >> 32) as u32, size as u32);
+    let Some(output) = generation_output(hwnd, size) else { return };
     if let Some(warning) =
         client_size(hwnd).and_then(|client| oversized_generation_warning(output, client, crate::output_mode::output_sizes()))
         && !SAID.swap(true, Ordering::Relaxed)
