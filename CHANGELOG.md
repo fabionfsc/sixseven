@@ -2,6 +2,13 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.39
+
+- Order overlapping writes and reads of shared buffers across graphics and compute queues. Independent ranges and read-only pairs can still run concurrently (`627eb1`).
+- Account for pending blocks when CPU and GPU stream allocations need separate pages. Reject oversized maps and out-of-range page indices (`18e75e`).
+- Group adjacent GPU checksum comparisons on the same buffer and reuse results for overlapping pieces within dispatch limits (`1706c2`).
+- Simplify inverted shader branches to avoid a reported Radeon shadow compiler issue (`946ff6`).
+
 ## v0.1.0-preview.38
 
 - Skip sorting for ordered, repeating upload destinations and omit earlier copies fully replaced by the final write (`94c99a`).

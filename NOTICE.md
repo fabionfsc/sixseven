@@ -18,6 +18,13 @@ The null-view allocation retry adapts [LarpCity shadow buffer handling](https://
 
 The partial float texture alias guard adapts [Vodka #443](https://github.com/skuza-oss/vodka/pull/443) by rison1337 and [ReVive #100](https://github.com/VictoryX-dev/Revive/pull/100).
 
+## Preview 39
+
+- Stream allocator bounds adapt [LarpCity 308ebaca](https://github.com/larpcity/larp/commit/308ebaca) by ExzoTikStyle.
+- Shader branch normalization follows [Vodka 7e281001](https://github.com/skuza-oss/vodka/commit/7e281001) and [tests](https://github.com/skuza-oss/vodka/commit/8e08d4f0) by VGLALALA, based on iceboerg00/larp-amd 5414ec2.
+- Buffer comparison batching adapts [DarlingLucia a6ecd261](https://github.com/Praisser/DarlingLucia/commit/a6ecd261) by Krighz, originating in [LarpCity #3392](https://github.com/larpcity/larp/pull/3392).
+- Cross-queue buffer range tracking adapts [jgoyvaerts d6e0aef6](https://github.com/jgoyvaerts/larp-upstream/commit/d6e0aef6), proposed in [LarpCity #6524](https://github.com/larpcity/larp/issues/6524).
+
 ## Credits from earlier previews
 
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors provides the loader, runtime services, Direct3D 12 back end, and shader recompiler.
