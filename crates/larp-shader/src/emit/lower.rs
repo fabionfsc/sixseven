@@ -2894,6 +2894,7 @@ impl<'a> Lower<'a> {
                 implicit_derivatives(n)
                     || n.starts_with("ds_swizzle")
                     || n.contains("permute")
+                    || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
@@ -16664,6 +16665,17 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn permlane_alone_requires_console_lane_order() {
+        // No readlane or other wave operation to force lane ordering.
+        for op in [0x377, 0x378] {
+            let mut body = vop3(op, 7, 256 + 5, 128, 128).to_vec();
+            body.push(vop1(0x006, 0, 256 + 7));
+            let names = dxil_names(&emit_image_load_cs(&body));
+            assert!(names.iter().any(|n| n.starts_with("dx.op.waveGetLaneIndex")), "{names:?}");
+        }
     }
 
     #[test]
