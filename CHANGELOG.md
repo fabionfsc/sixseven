@@ -4,6 +4,10 @@ SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-release
 
 ## v0.1.0-preview.38
 
+- Keep fence and memory waits on other queues intact when presenting a frame (`48f768`).
+- Check streamed vertex ownership at submission and skip stale rectangle data after release or reuse (`90b53f`).
+- Release retired heaps and initialize mip storage outside shared locks (`801910`).
+- Skip frame generation size warnings until both output dimensions are available (`f9758a`).
 - Add optional GPU crash diagnostics for Direct3D 12 command progress and page faults (`2e1932`).
 - Preserve lane order in compute shaders that use permlane instructions without other wave operations (`fdaaef`).
 - Add an optional Selective pipeline warmup mode that prepares compute pipelines and previous draws, then compiles unseen graphics effects on demand (`209590`).
