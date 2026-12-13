@@ -4222,22 +4222,51 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
-/// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
-/// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
+/// Keep a successful allocation. A temporary failure suppresses further
+/// attempts in this frame, including frame zero, without poisoning later frames.
+fn null_buffer<'a, T>(
+    cell: &'a std::sync::OnceLock<T>,
+    failed: &AtomicU64,
+    frame: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(ready) = cell.get() {
+        return Some(ready);
+    }
+    let stamp = frame.saturating_add(1);
+    if failed.load(Relaxed) == stamp {
+        return None;
+    }
+    let Some(buffer) = make() else {
+        failed.store(stamp, Relaxed);
+        return cell.get();
+    };
+    Some(cell.get_or_init(|| buffer))
+}
+
+/// A permanent zero-filled buffer for root views at null addresses.
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    null_buffer(&ZEROS, &FAILED, crate::frame::current(), || {
+        let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
+        crate::host::name(&buffer, || "zeros for views at a null address".into());
+        // SAFETY: a live committed resource.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, gpu))
+    })
+    .map(|z| z.1)
+}
+
+#[test]
+fn null_buffer_recovers_after_pressure_without_retrying_each_draw() {
+    let cell = std::sync::OnceLock::new();
+    let failed = AtomicU64::new(0);
+    assert_eq!(null_buffer(&cell, &failed, 0, || None::<u64>), None);
+    assert_eq!(null_buffer(&cell, &failed, 0, || panic!("retry")), None);
+    assert_eq!(null_buffer(&cell, &failed, 1, || Some(42)), Some(&42));
+    assert_eq!(null_buffer(&cell, &failed, 2, || panic!("reallocate")), Some(&42));
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in

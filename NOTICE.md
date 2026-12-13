@@ -14,6 +14,8 @@ Adapted [per-queue presentation waits](https://github.com/larpcity/larp/commit/c
 
 The AMD copy queue fallback follows [ReVive db667f86](https://github.com/VictoryX-dev/Revive/commit/db667f86) and [LarpCity #2593](https://github.com/larpcity/larp/pull/2593).
 
+The null-view allocation retry adapts [LarpCity shadow buffer handling](https://github.com/larpcity/larp/blob/c35dbc4/crates/larp-gpu/src/shadow.rs).
+
 ## Credits from earlier previews
 
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors provides the loader, runtime services, Direct3D 12 back end, and shader recompiler.
