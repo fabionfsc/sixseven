@@ -122,6 +122,7 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    batch_copy_barriers: OnceLock<bool>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -3325,6 +3326,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            batch_copy_barriers: OnceLock::new(),
         })
     }
 }
@@ -8563,7 +8565,15 @@ impl Host {
             });
         };
         let mut first_list: Option<Small> = None;
-        if opt && count > 1 {
+        // Keep overlapping runs on separate lists on AMD by default. Some
+        // SDMA queues hang on global COPY_DEST to COPY_DEST barriers.
+        if opt && count > 1 && *self.batch_copy_barriers.get_or_init(|| {
+            let choice = larp_core::switch::word("LARP_COPY_ENHANCED_BARRIER", &["0", "1"]);
+            let amd = self.is_amd();
+            let enabled = batch_copy_barriers(amd, choice);
+            tracing::info!(amd, enabled, "copy queue enhanced barrier batching");
+            enabled
+        }) {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -19849,6 +19859,22 @@ pub(crate) mod pix_test_support {
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
     }
+}
+
+fn batch_copy_barriers(amd: bool, choice: Option<&str>) -> bool {
+    match choice {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !amd,
+    }
+}
+
+#[test]
+fn copy_barrier_policy_keeps_separate_lists_on_amd() {
+    assert!(!batch_copy_barriers(true, None));
+    assert!(batch_copy_barriers(false, None));
+    assert!(batch_copy_barriers(true, Some("1")));
+    assert!(!batch_copy_barriers(false, Some("0")));
 }
 
 /// Whether an adapter with this vendor id and description is AMD's
