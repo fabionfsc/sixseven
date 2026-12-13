@@ -10,6 +10,8 @@ Adapted [deferred rectangle read synchronization](https://github.com/larpcity/la
 
 Adapted [heap release and mip allocation lock scope](https://github.com/larpcity/larp/commit/134918fa) from LarpCity.
 
+Adapted [per-queue presentation waits](https://github.com/larpcity/larp/commit/c9d026b0) from LarpCity.
+
 ## Credits from earlier previews
 
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors provides the loader, runtime services, Direct3D 12 back end, and shader recompiler.
