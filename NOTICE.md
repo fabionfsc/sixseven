@@ -6,6 +6,8 @@ The runtime includes [D3D12 Memory Allocator](crates/larp-gpu/d3d12ma/LICENSE.tx
 
 The compute shader lane classification adapts [LarpCity 45ed524c](https://github.com/larpcity/larp/commit/45ed524c).
 
+Adapted [deferred rectangle read synchronization](https://github.com/larpcity/larp/commit/aef59fad) from LarpCity.
+
 ## Credits from earlier previews
 
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors provides the loader, runtime services, Direct3D 12 back end, and shader recompiler.
