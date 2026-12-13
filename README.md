@@ -5,8 +5,8 @@
 <h1 align="center">SixSeven</h1>
 
 <p align="center">
-  An experimental Windows x64 compatibility layer for GTA VI.<br>
-  A VIctory fork focused on memory use, frame pacing and rendering stability.
+  An experimental compatibility layer for GTA VI on Windows x64.<br>
+  Built on <a href="https://github.com/larpcity/larp">LarpCity</a> with a focus on memory efficiency, frame pacing and rendering stability.
 </p>
 
 <p align="center">
