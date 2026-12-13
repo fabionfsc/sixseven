@@ -18,3 +18,15 @@ Time to menu was 337 seconds with 8,575 shader cache misses and 17 seconds on re
 ## Known issues
 
 The player reported a softer image and dark blocks around a pickup at the lake. Later, while browsing the menu, the session ended with DXGI_ERROR_DEVICE_REMOVED (`0x887A0005`). The cause remains unresolved.
+
+## Preview 38 upload planning
+
+An isolated CPU test compared the copy planner at `fe8a295` with the release candidate on the same PC. The test used 256 uploads of 64 bytes each, Rust 1.98.1 with optimizations, and three A/B/A runs with seven measured rounds per run after warmup. Each round averaged 585 batches. Times below are medians in microseconds per batch, excluding GPU execution.
+
+| Pattern | Before | After | Commands before and after |
+| --- | ---: | ---: | ---: |
+| Four alternating destinations, contiguous within each | 5.84 | 1.25 | 4 |
+| Repeated overwrite of one range | 1.50 | 0.41 | 1 |
+| Four alternating destinations with gaps | 5.80 | 1.21 | 256 |
+
+Partial overlaps still use the general planner. A smaller mixed batch of 32 uploads across twelve destinations took about 0.95 µs instead of 0.93 µs. Separate D3D12 copy queue tests compared readback bytes after fence completion in 63 synthetic cases with no mismatches. These tests do not measure gameplay FPS or visual quality.

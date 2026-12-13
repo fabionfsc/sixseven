@@ -4,6 +4,7 @@ SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-release
 
 ## v0.1.0-preview.38
 
+- Skip sorting for ordered, repeating upload destinations and omit earlier copies fully replaced by the final write (`94c99a`).
 - Keep incompatible water textures apart when only some of their memory overlaps (`5d44cd`).
 - Submit overlapping copies on separate command lists by default on AMD adapters (`d0228b`).
 - Retry null-view buffer allocation after transient memory pressure clears (`be4973`).
