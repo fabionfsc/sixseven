@@ -515,6 +515,10 @@ namespace SixSeven
                     new string[] { "off", "on" },
                     new string[] { "Off", "Record to Logs" },
                     "Records frame timing, hardware models and draw counts. A companion CSV records process CPU use, RAM and VRAM. Generated frames are not counted."),
+                new Opt("dred", "GPU crash diagnostics", false, "off",
+                    new string[] { "off", "on" },
+                    new string[] { "Off", "Record DRED" },
+                    "Enable before reproducing a GPU crash. Direct3D 12 can record command progress and page faults in the runtime log. May slow rendering. Turn off for benchmarks."),
                 new Opt("log", "Log", false, "full",
                     new string[] { "full", "warn" },
                     new string[] { "Full (for bug reports)", "Warnings only" },
@@ -2381,6 +2385,7 @@ namespace SixSeven
                 if (launch.TryGetValue("SIXSEVEN_" + key, out value)) runtime["LARP_" + key] = value;
             }
             runtime["LARP_CACHE_DIR"] = Settings.RuntimeCacheDir(store);
+            if (store.Get("dred", "off") == "on") runtime["LARP_D3D12_DRED"] = "1";
             runtime["LARP_LAZY_PIPELINES"] = store.Get("warmup", "full") == "selective" ? "1" : "0";
             string resolution = store.Get("resolution", "1440");
             runtime["LARP_RESOLUTION"] = resolution == "4k" ? "3840x2160" : resolution == "1080" ? "1920x1080" : "2560x1440";

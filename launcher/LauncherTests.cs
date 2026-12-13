@@ -279,6 +279,13 @@ namespace SixSeven
             };
             var runtime = MainForm.RuntimeEnvironment(store, launch);
             Check(runtime["LARP_LAZY_PIPELINES"] == "0", "Full pipeline warmup must remain the default.");
+            Check(!runtime.ContainsKey("LARP_D3D12_DRED"), "Performance CSV must not enable DRED.");
+            store.Set("dred", "on");
+            Check(MainForm.RuntimeEnvironment(store, launch)["LARP_D3D12_DRED"] == "1",
+                "Crash diagnostics must reach the release runtime before device creation.");
+            store.Set("dred", "off");
+            Check(!MainForm.RuntimeEnvironment(store, launch).ContainsKey("LARP_D3D12_DRED"),
+                "Disabling crash diagnostics must remove the runtime switch.");
             store.Set("warmup", "selective");
             Check(MainForm.RuntimeEnvironment(store, launch)["LARP_LAZY_PIPELINES"] == "1",
                 "Selective warmup must reach the runtime.");

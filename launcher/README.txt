@@ -14,6 +14,9 @@ Settings
 - Pipeline warmup defaults to Full. Selective prepares compute pipelines
   and previously drawn graphics pipelines. New effects can pause on first
   use. Unsupported builds and explicit preload runs use Full.
+- Enable GPU crash diagnostics before reproducing a device removal.
+  Check the log for DRED breadcrumbs and page faults. Leave this off
+  for performance measurements.
 - F9 opens the in-game performance panel. F10 opens settings and controls.
   Saved keyboard bindings are imported into controls.ini on first launch.
 - Optional DLSS needs the NVIDIA Streamline libraries. Optional AMD FSR
