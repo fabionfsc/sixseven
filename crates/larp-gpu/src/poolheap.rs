@@ -273,6 +273,78 @@ enum Why {
     NoHeap,
 }
 
+fn is_shoreline_float_pair(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    let (storage, target) = match (a.Format, b.Format) {
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT) => (a, b),
+        (DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT) => (b, a),
+        _ => return false,
+    };
+    storage.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && target.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && storage.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        && target.Flags == (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+/// Native layouts of these two formats can clobber retained pixels if
+/// the guest only aliases part of their storage. Require identical backing
+/// at each byte offset, including the first and last partial pages.
+fn same_backing(pages: &[(usize, [usize; 2])], a: (usize, usize), b: (usize, usize)) -> bool {
+    let offset = a.0 % PAGE;
+    if offset != b.0 % PAGE || a.1 <= a.0 || b.1 <= b.0 || a.1 - a.0 != b.1 - b.0 {
+        return false;
+    }
+    let first = a.0 - offset;
+    let other = b.0 - offset;
+    let count = (a.1 - first).div_ceil(PAGE);
+    let left = pages.partition_point(|p| p.0 < first);
+    let right = pages.partition_point(|p| p.0 < other);
+    (0..count).all(|n| {
+        matches!((pages.get(left + n), pages.get(right + n)),
+            (Some((x, p)), Some((y, q))) if *x == first + n * PAGE && *y == other + n * PAGE && p == q)
+    })
+}
+
+#[test]
+fn float_alias_requires_full_backing_even_for_unaligned_views() {
+    let pages = [(0, [1, 0]), (PAGE, [2, 0]), (3 * PAGE, [1, 0]), (4 * PAGE, [2, 0])];
+    let a = (4, PAGE + 8);
+    let b = (3 * PAGE + 4, 4 * PAGE + 8);
+    assert!(same_backing(&pages, a, b));
+    assert!(!same_backing(&pages[..3], a, b));
+    assert!(!same_backing(&pages, a, (b.0, b.1 - 1)));
+    assert!(!same_backing(&pages, a, (b.0 + 1, b.1 + 1)));
+    let mut different = pages;
+    different[3].1 = [2, 1];
+    assert!(!same_backing(&different, a, b));
+}
+
+#[test]
+fn shoreline_guard_matches_only_the_two_float_texture_roles() {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT};
+    let a = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut b = D3D12_RESOURCE_DESC {
+        Format: DXGI_FORMAT_R11G11B10_FLOAT,
+        Flags: a.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..a
+    };
+    assert!(is_shoreline_float_pair(&a, &b) && is_shoreline_float_pair(&b, &a));
+    assert!(!is_shoreline_float_pair(&a, &a));
+    b.Flags = a.Flags;
+    assert!(!is_shoreline_float_pair(&a, &b));
+}
+
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
 /// kind: targets, other textures, buffers.
 fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
@@ -351,6 +423,30 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 shares[i][j] = i != j;
             }
         }
+    }
+    // Check each candidate pair only once, after collecting shared pages.
+    let mut isolated = 0usize;
+    for (i, a) in ones.iter().enumerate() {
+        if !one_heap || a.desc.Format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT {
+            continue;
+        }
+        for (j, b) in ones.iter().enumerate() {
+            if shares[i][j]
+                && is_shoreline_float_pair(&a.desc, &b.desc)
+                && !same_backing(
+                    &pages,
+                    (a.address, members[&a.address].end),
+                    (b.address, members[&b.address].end),
+                )
+            {
+                shares[i][j] = false;
+                shares[j][i] = false;
+                isolated += 1;
+            }
+        }
+    }
+    if isolated != 0 {
+        tracing::info!(isolated, "alias pool: separated partially overlapping float texture pairs");
     }
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page

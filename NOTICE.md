@@ -16,6 +16,8 @@ The AMD copy queue fallback follows [ReVive db667f86](https://github.com/Victory
 
 The null-view allocation retry adapts [LarpCity shadow buffer handling](https://github.com/larpcity/larp/blob/c35dbc4/crates/larp-gpu/src/shadow.rs).
 
+The partial float texture alias guard adapts [Vodka #443](https://github.com/skuza-oss/vodka/pull/443) by rison1337 and [ReVive #100](https://github.com/VictoryX-dev/Revive/pull/100).
+
 ## Credits from earlier previews
 
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors provides the loader, runtime services, Direct3D 12 back end, and shader recompiler.
