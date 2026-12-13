@@ -1277,13 +1277,32 @@ impl Module {
     /// changed.
     fn prune(&mut self) -> bool {
         let mut changed = false;
+        let mut inverted = false;
         for b in 0..self.blocks.len() {
-            let Some(Term::CondBr(c, t, f)) = self.blocks[b].term else {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
                 continue;
             };
             // Both sides one block: two edges into it, left as they are.
             if t == f {
                 continue;
+            }
+            // Some Radeon drivers miscompile a branch on an inverted
+            // predicate. Keep both CFG edges and exchange their polarity.
+            let original = c;
+            while let V::Inst(index) = c {
+                let Op::Bin(Bin::Xor, x, y) = self.insts[index as usize].op else { break };
+                c = if self.int_k(y) == Some((1, 1)) {
+                    x
+                } else if self.int_k(x) == Some((1, 1)) {
+                    y
+                } else {
+                    break;
+                };
+                std::mem::swap(&mut t, &mut f);
+            }
+            if original != c {
+                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                inverted = true;
             }
             let Some((_, k)) = self.int_k(c) else {
                 continue;
@@ -1299,7 +1318,7 @@ impl Module {
             }
         }
         if !changed {
-            return false;
+            return inverted;
         }
         let reached = self.reached();
         let (blocks, insts) = (&self.blocks, &mut self.insts);
@@ -2635,6 +2654,36 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn inverted_branch_preserves_edges_and_live_writes() {
+        for depth in 0..=2 {
+            let Kit { mut m, b, reads, writes } = kit();
+            let (a, z) = (m.i32(1), m.i32(0));
+            let x = m.call(b, reads, vec![a, z]);
+            let pred = m.cmp(b, pred::IULT, x, a);
+            let ty = m.int(1);
+            let yes = m.int_const(ty, 1);
+            let mut cond = pred;
+            for i in 0..depth {
+                cond = if i == 0 { m.bin(b, Bin::Xor, cond, yes) } else { m.bin(b, Bin::Xor, yes, cond) };
+            }
+            let (left, right) = (m.new_block(), m.new_block());
+            m.terminate(b, Term::CondBr(cond, left, right));
+            for (block, val) in [(left, a), (right, z)] {
+                m.call(block, writes, vec![x, val]);
+                m.terminate(block, Term::Ret);
+            }
+            let expected = if depth == 1 { (right, left) } else { (left, right) };
+            assert_eq!(m.prune(), depth != 0);
+            assert!(!m.prune());
+            assert!(matches!(m.blocks[b].term, Some(Term::CondBr(c,t,f)) if c == pred && (t,f) == expected));
+            m.optimise(FOLD | DEAD);
+            assert_eq!(stores(&m, left), vec![vec![x, a]]);
+            assert_eq!(stores(&m, right), vec![vec![x, z]]);
+            m.write();
+        }
     }
 
     #[test]
