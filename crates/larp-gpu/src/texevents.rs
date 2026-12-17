@@ -825,8 +825,8 @@ unsafe impl Sync for Late {}
 enum Bytes {
     /// Not read yet.
     Waiting,
-    /// One thread is reading them.
-    Reading,
+    /// One active reader. Release can return its charge immediately.
+    Reading(u64),
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
     Read(Option<(ID3D12Resource, u64)>, u64),
@@ -845,40 +845,187 @@ impl Late {
     }
 }
 
+/// The charge lives in the state while a reader is active. A drain cannot
+/// take a Reading upload, and release replaces it with Dropped, so a late
+/// reader can never refund bytes from the next batch.
+struct ReadTurn<'a> {
+    state: &'a Mutex<Bytes>,
+    settled: &'a std::sync::Condvar,
+    queue: &'a Mutex<Option<Queue>>,
+    armed: bool,
+}
+
+impl<'a> ReadTurn<'a> {
+    fn claim(
+        state: &'a Mutex<Bytes>,
+        settled: &'a std::sync::Condvar,
+        queue: &'a Mutex<Option<Queue>>,
+        wait: bool,
+    ) -> Option<Self> {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = settled.wait_while(guard, |s| wait && matches!(s, Bytes::Reading(_)))
+            .unwrap_or_else(|e| e.into_inner());
+        if !matches!(*guard, Bytes::Waiting) {
+            return None;
+        }
+        *guard = Bytes::Reading(0);
+        Some(Self { state, settled, queue, armed: true })
+    }
+
+    // Called under QUEUE, like release. Recheck after an unlocked allocation.
+    fn can_cut(&self, q: &Queue, charge: u64) -> bool {
+        (q.bytes == 0 || charge == 0 || charge <= BOUND.saturating_sub(q.bytes))
+            && matches!(*self.state.lock().unwrap_or_else(|e| e.into_inner()), Bytes::Reading(0))
+    }
+
+    fn charge(&self, q: &mut Queue, bytes: u64) {
+        if bytes != 0 {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            debug_assert!(matches!(*state, Bytes::Reading(0)));
+            q.bytes += bytes;
+            *state = Bytes::Reading(bytes);
+        }
+    }
+
+    fn finish(mut self, result: Option<(ID3D12Resource, u64)>) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.armed = false;
+        let Bytes::Reading(bytes) = *state else { return false };
+        *state = Bytes::Read(result, bytes);
+        drop(state);
+        self.settled.notify_all();
+        true
+    }
+}
+
+impl Drop for ReadTurn<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Failed allocation or unwinding. Never acquire QUEUE under state.
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Bytes::Reading(bytes) = *state {
+            if let Some(q) = queue.as_mut() {
+                q.bytes = q.bytes.saturating_sub(bytes);
+            }
+            *state = Bytes::Waiting;
+        }
+        drop(state);
+        drop(queue);
+        self.settled.notify_all();
+    }
+}
+
+fn release_charge(state: &mut Bytes) -> Option<u64> {
+    match std::mem::replace(state, Bytes::Dropped) {
+        Bytes::Read(_, bytes) | Bytes::Reading(bytes) => Some(bytes),
+        Bytes::Waiting => Some(0),
+        Bytes::Dropped => None,
+    }
+}
+
+#[cfg(test)]
+mod read_turn_tests {
+    use super::{BOUND, Bytes, Mutex, Queue, ReadTurn, release_charge};
+    use std::sync::Condvar;
+
+    #[test]
+    fn unwind_returns_the_charge_and_wakes_a_waiting_drain() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::time::Duration;
+
+        let state = Mutex::new(Bytes::Waiting);
+        let queue = Mutex::new(Some(Queue { bytes: 40, ..Default::default() }));
+        let settled = Condvar::new();
+        let turn = ReadTurn::claim(&state, &settled, &queue, false).unwrap();
+        turn.charge(queue.lock().unwrap().as_mut().unwrap(), 80);
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (state, settled) = (&state, &settled);
+            let waiter = scope.spawn(move || {
+                let held = state.lock().unwrap();
+                tx.send(()).unwrap();
+                let (new, timeout) = settled.wait_timeout_while(held, Duration::from_secs(5),
+                    |s| matches!(s, Bytes::Reading(_))).unwrap();
+                assert!(!timeout.timed_out());
+                assert!(matches!(*new, Bytes::Waiting));
+            });
+            rx.recv().unwrap();
+            assert!(catch_unwind(AssertUnwindSafe(move || {
+                let _guard = turn;
+                panic!("detile failed");
+            })).is_err());
+            waiter.join().unwrap();
+        });
+        assert_eq!(queue.lock().unwrap().as_ref().unwrap().bytes, 40);
+        assert!(ReadTurn::claim(&state, &settled, &queue, true).unwrap().finish(None));
+    }
+
+    #[test]
+    fn release_wins_even_when_an_old_worker_finishes_in_a_new_batch() {
+        for publish in [false, true] {
+            let state = Mutex::new(Bytes::Waiting);
+            let queue = Mutex::new(Some(Queue::default()));
+            let settled = Condvar::new();
+            let turn = ReadTurn::claim(&state, &settled, &queue, false).unwrap();
+            {
+                let mut locked = queue.lock().unwrap();
+                let q = locked.as_mut().unwrap();
+                assert!(turn.can_cut(q, 48));
+                turn.charge(q, 48);
+                q.bytes -= release_charge(&mut state.lock().unwrap()).unwrap();
+                assert_eq!(q.bytes, 0);
+                assert!(!turn.can_cut(q, 48));
+                q.bytes = 64;
+            }
+            if publish {
+                assert!(!turn.finish(None));
+            } else {
+                drop(turn);
+            }
+            assert_eq!(queue.lock().unwrap().as_ref().unwrap().bytes, 64);
+            assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
+        }
+    }
+
+    #[test]
+    fn published_upload_transfers_charge_once() {
+        let state = Mutex::new(Bytes::Waiting);
+        let queue = Mutex::new(Some(Queue { bytes: BOUND - 32, ..Default::default() }));
+        let settled = Condvar::new();
+        let turn = ReadTurn::claim(&state, &settled, &queue, false).unwrap();
+        {
+            let mut locked = queue.lock().unwrap();
+            let q = locked.as_mut().unwrap();
+            assert!(!turn.can_cut(q, u64::MAX));
+            assert!(turn.can_cut(q, 32));
+            turn.charge(q, 32);
+        }
+        assert!(turn.finish(None));
+        assert_eq!(queue.lock().unwrap().as_ref().unwrap().bytes, BOUND);
+        let mut held = state.lock().unwrap();
+        assert_eq!(release_charge(&mut held), Some(32));
+        assert_eq!(release_charge(&mut held), None);
+    }
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
 /// texture thread leaves an upload over the upload bound to the drain.
 fn read_late(late: &Late, by_drain: bool) {
-    {
-        let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
-            state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-        if !matches!(*state, Bytes::Waiting) {
-            return;
-        }
-        *state = Bytes::Reading;
-    }
+    let Some(turn) = ReadTurn::claim(&late.state, &late.settled, &QUEUE, by_drain) else { return };
     let _zone = larp_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     // No lock is held over the read: a release marks the upload and goes on.
-    let settle = |to: Bytes| {
-        let mut state = late.state();
-        let kept = matches!(*state, Bytes::Reading);
-        if kept {
-            *state = to;
-        }
-        drop(state);
-        late.settled.notify_all();
-        kept
-    };
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
-        if settle(Bytes::Read(None, 0)) {
+        if turn.finish(None) {
             add(REFUSED, 1);
             let gone = with_registry(|r| {
                 let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
@@ -897,10 +1044,10 @@ fn read_late(late: &Late, by_drain: bool) {
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            |q| turn.can_cut(q, if by_drain { 0 } else { f.total }),
             |q, cut| {
                 if !by_drain {
-                    q.bytes += f.total;
+                    turn.charge(q, f.total);
                 }
                 cut
             },
@@ -908,7 +1055,9 @@ fn read_late(late: &Late, by_drain: bool) {
     });
     let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
-        settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+        if by_drain {
+            turn.finish(None);
+        }
         return;
     };
     let mut hash = None;
@@ -919,8 +1068,7 @@ fn read_late(late: &Late, by_drain: bool) {
         }
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
-    let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
+    if !turn.finish(detiled.then_some((buffer, offset))) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
         return;
@@ -2667,11 +2815,8 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             let mut freed = 0;
             for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
                 let mut state = p.late.state();
-                match std::mem::replace(&mut *state, Bytes::Dropped) {
-                    Bytes::Dropped => continue,
-                    Bytes::Read(_, bytes) => freed += bytes,
-                    Bytes::Waiting | Bytes::Reading => {}
-                }
+                let Some(bytes) = release_charge(&mut state) else { continue };
+                freed += bytes;
                 drop(state);
                 p.late.settled.notify_all();
                 add(DROPPED, 1);
@@ -3662,14 +3807,14 @@ pub(crate) fn take() -> Option<Drained> {
     // the texture thread has not reached, and waits for the one it is in.
     let (pending, mirrors, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
+            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading(_));
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
         for late in &unread {
             read_late(late, true);
         }
         let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading(_))) {
                 return None;
             }
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {

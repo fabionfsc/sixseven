@@ -145,24 +145,39 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    /// Reservations made since this sample, including attempts that fell
+    /// back to system memory. The next DXGI sample replaces the estimate.
+    placed: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+impl Look {
+    fn admit(&mut self, bytes: u64) -> bool {
+        let Some(f) = self.figures else { return true };
+        let cap = f.budget / 10 * 8;
+        if u128::from(f.used) + u128::from(self.placed) + u128::from(bytes) > u128::from(cap) {
+            return false;
+        }
+        self.placed += bytes;
+        true
+    }
+}
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none,
-/// or no host is made yet (the frame line's telemetry asks too, and must
-/// not make one).
-fn look() -> (Option<Figures>, u64) {
+fn growth_fits(f: Figures, placed: u64, grown: u64, bytes: u64) -> bool {
+    u128::from(f.used) + u128::from(placed) + u128::from(grown) + u128::from(bytes) <= u128::from(f.target())
+}
+
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
+
+/// Lock the current sample, refreshing on a new frame or after [`HELD`].
+/// Telemetry may call this before host initialization. Leave the sample
+/// untouched in that case.
+fn look() -> Option<std::sync::MutexGuard<'static, Look>> {
     // Before the look is kept: a later caller with a host gets its own.
-    let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
-    };
-    let frame = crate::frame::current();
+    let host = crate::host::host_if_initialized()?;
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return Some(l);
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
@@ -171,19 +186,19 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    Some(l)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    look()?.figures
 }
 
 /// Last available sample for logging. Calling look here could refresh the
@@ -237,12 +252,15 @@ pub fn texture_drop_status() -> String {
 }
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
+/// both heap growth and admitted copies since the sample, stays within the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    // Release LOOK before querying the texture allocator.
+    let Some((Some(f), at_look, placed)) = look().map(|l| (l.figures, l.heaps, l.placed)) else {
+        return true;
+    };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    growth_fits(f, placed, grown, bytes)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -252,12 +270,9 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    // Charge against the same sample that granted admission. Two callers
+    // cannot spend the same remaining room or race the frame reset.
+    look().is_none_or(|mut l| l.admit(bytes))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -320,9 +335,6 @@ fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -401,7 +413,33 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::packs_on;
+    use super::{Figures, Look, growth_fits, packs_on};
+
+    #[test]
+    fn texture_heap_growth_shares_the_copy_budget_without_wrapping() {
+        let f = Figures { budget: 8 << 30, system: 8 << 30, used: 6 << 30 };
+        let heap = 128 << 20;
+        let copies = 64 << 20;
+        let grown = f.target() - f.used - copies - heap;
+        assert!(growth_fits(f, copies, grown, heap));
+        assert!(!growth_fits(f, copies + 1, grown, heap));
+        assert!(!growth_fits(f, copies, grown, heap + 1));
+        assert!(!growth_fits(f, u64::MAX, grown, heap));
+    }
+
+    #[test]
+    fn copy_admission_charges_once_and_only_on_success() {
+        let mut sample = Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 };
+        assert!(sample.admit(32));
+        assert_eq!(sample.placed, 0);
+        sample.figures = Some(Figures { budget: 100, system: 100, used: 50 });
+        assert!(sample.admit(20));
+        assert!(!sample.admit(11));
+        assert!(!sample.admit(u64::MAX));
+        assert!(sample.admit(10));
+        assert!(!sample.admit(1));
+        assert_eq!(sample.placed, 30);
+    }
 
     #[test]
     fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
