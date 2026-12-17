@@ -100,7 +100,12 @@ namespace SixSeven
                     "Both adapter spellings must share the same precedence.");
                 Check(Settings.Environment_(store, amd)["SIXSEVEN_ADAPTER"] == "Radeon",
                     "The launcher and runtime must use the same override.");
-                store.Set("extra", "ADAPTER=");
+                store.Set("extra", "adapter=GeForce\nlarp_adapter=Radeon");
+                var launch = Settings.Environment_(store, amd);
+                Check(Settings.Switches(store)["SIXSEVEN_ADAPTER"] == "Radeon" &&
+                    MainForm.RuntimeEnvironment(store, launch)["LARP_ADAPTER"] == "Radeon",
+                    "A native adapter switch must affect both card detection and execution.");
+                store.Set("extra", "LARP_ADAPTER=Radeon\nADAPTER=");
                 Check(Settings.Environment_(store, amd)["SIXSEVEN_ADAPTER"] == "",
                     "An empty explicit adapter must restore automatic selection.");
             }
@@ -201,6 +206,26 @@ namespace SixSeven
             }
         }
 
+        // A synthetic PE header only. No fixture is ever loaded.
+        static void WriteDllHeader(string path, ushort machine)
+        {
+            using (var writer = new BinaryWriter(File.Create(path)))
+            {
+                writer.BaseStream.SetLength(512);
+                writer.Write((ushort)0x5a4d);
+                writer.BaseStream.Position = 60;
+                writer.Write(128);
+                writer.BaseStream.Position = 128;
+                writer.Write(0x4550);
+                writer.Write(machine);
+                writer.Write((ushort)1);
+                writer.BaseStream.Position = 148;
+                writer.Write((ushort)240);
+                writer.Write((ushort)0x2002);
+                writer.Write((ushort)0x20b);
+            }
+        }
+
         static void FidelityFxStatusFollowsSelectedModeAndFolder()
         {
             string folder = Path.Combine(Path.GetTempPath(), "sixseven-fidelityfx-" + Guid.NewGuid().ToString("N"));
@@ -216,24 +241,55 @@ namespace SixSeven
                 {
                     var status = panel.Controls.Find("FidelityFxStatus", false)[0];
                     Check(status.Visible && status.Text == "FidelityFX files missing", "Missing SDK files must be shown separately.");
-                    File.WriteAllText(Path.Combine(folder, "amd_fidelityfx_loader_dx12.dll"), "");
+                    string loader = Path.Combine(folder, "amd_fidelityfx_loader_dx12.dll");
+                    File.WriteAllText(loader, "");
+                    panel.Fill();
+                    Check(status.Text.Contains("Invalid x64"), "An empty loader must fail preflight.");
+                    WriteDllHeader(loader, 0x8664);
                     panel.Fill();
                     Check(status.Text == "FidelityFX files missing", "One DLL is insufficient.");
-                    File.WriteAllText(Path.Combine(folder, "amd_fidelityfx_framegeneration_dx12.dll"), "");
+                    WriteDllHeader(Path.Combine(folder, "amd_fidelityfx_framegeneration_dx12.dll"), 0x8664);
                     panel.Fill();
                     Check(status.Text == "Missing amd_fidelityfx_upscaler_dx12.dll", "Frame generation without DLSS also needs the FidelityFX upscaler.");
                     var settings = Settings.Environment_(store, card);
                     Check(MainForm.RuntimeEnvironment(store, settings)["LARP_FRAME_GENERATION"] == "off",
                         "Missing motion-input support must keep FSR generation off.");
-                    File.WriteAllText(Path.Combine(folder, "amd_fidelityfx_upscaler_dx12.dll"), "");
+                    string upscaler = Path.Combine(folder, "amd_fidelityfx_upscaler_dx12.dll");
+                    WriteDllHeader(upscaler, 0x14c);
+                    panel.Fill();
+                    Check(status.Text.Contains("Invalid x64") &&
+                        MainForm.RuntimeEnvironment(store, settings)["LARP_FRAME_GENERATION"] == "off",
+                        "An x86 effect must not enable x64 frame generation.");
+                    WriteDllHeader(upscaler, 0x8664);
                     panel.Fill();
                     Check(status.Visible && status.Text == "FidelityFX files found", "All three DLLs must make the readiness status visible.");
                     var runtime = MainForm.RuntimeEnvironment(store, settings);
                     Check(runtime["LARP_UPSCALER"] == "fsr" && runtime["LARP_FRAME_GENERATOR"] == "fsr"
                         && runtime["LARP_FRAME_GENERATION"] == "2x", "Standalone FSR must enable its upscaler for motion inputs.");
-                    File.Delete(Path.Combine(folder, "amd_fidelityfx_upscaler_dx12.dll"));
+                    store.Set("extra", "LARP_FSR_PATH=" + Path.Combine(folder, "missing"));
+                    panel.Fill();
+                    Check(status.Text == "FidelityFX files missing" &&
+                        MainForm.RuntimeEnvironment(store, settings)["LARP_FRAME_GENERATION"] == "off",
+                        "An overridden SDK path must be checked instead of the saved folder.");
+                    store.Set("extra", "FSR_PATH=\"" + folder + "\"");
+                    runtime = MainForm.RuntimeEnvironment(store, settings);
+                    Check(runtime["LARP_FSR_PATH"] == folder, "The checked path must reach the runtime.");
+                    store.Set("extra", "");
+                    File.WriteAllText(upscaler, "");
+                    Check(Settings.FidelityFxProblem(folder, true) != null,
+                        "DLSS can omit the upscaler but a broken sibling would still be loaded.");
+                    File.Delete(upscaler);
                     File.WriteAllText(Path.Combine(folder, "sl.interposer.dll"), "");
                     store.Set("streamline_dir", folder);
+                    Recommended.RefreshDlssDefault(store, card);
+                    Check(store.Get("dlss", "") == "balanced" && !store.Has("dlss"),
+                        "FSR should recommend Balanced without persisting a manual setting.");
+                    foreach (string mode in new[] { "quality", "dlaa" })
+                    {
+                        store.Set("dlss", mode);
+                        Recommended.RefreshDlssDefault(store, card);
+                        Check(store.Get("dlss", "") == mode, "Frame generation must preserve explicit DLSS preferences.");
+                    }
                     store.Set("dlss", "quality");
                     runtime = MainForm.RuntimeEnvironment(store, Settings.Environment_(store, card));
                     Check(runtime["LARP_UPSCALER"] == "dlss" && runtime["LARP_FRAME_GENERATOR"] == "fsr"
@@ -313,6 +369,15 @@ namespace SixSeven
             Check(MainForm.RuntimeEnvironment(store, launch)["LARP_LAZY_PIPELINES"] == "1",
                 "Selective warmup must reach the runtime.");
             Check(runtime["LARP_CACHE_DIR"] == Settings.DefaultCacheDir, "The launcher must use the shared cache root.");
+            store.Set("cache_dir", Path.GetTempPath());
+            store.Set("extra", "CACHE_DIR=earlier\nLARP_CACHE_DIR=\"different cache\"");
+            Check(Settings.CacheDir(store) == "different cache" &&
+                MainForm.RuntimeEnvironment(store, launch)["LARP_CACHE_DIR"] == "different cache",
+                "The cache field and runtime must follow a quoted override even before creation.");
+            store.Set("extra", "LARP_CACHE_DIR=earlier\nCACHE_DIR=");
+            Check(Settings.CacheDir(store) == "" &&
+                MainForm.RuntimeEnvironment(store, launch)["LARP_CACHE_DIR"] == Settings.DefaultCacheDir,
+                "Clearing the final cache override must use the default root.");
             Check(runtime["LARP_DATA_DIR"] == "another-profile", "Saves must keep the selected profile.");
             Check(runtime["LARP_RESOLUTION"] == "1920x1080" && runtime["LARP_FRAME_RATE"] == "40"
                 && runtime["LARP_TEXTURE_DETAIL"] == "1 level down" && runtime["LARP_DISPLAY_MODE"] == "windowed",

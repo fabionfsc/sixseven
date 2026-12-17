@@ -41,8 +41,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("SixSeven")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
 [assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.39")]
-[assembly: AssemblyInformationalVersion("0.1.0-preview.39")]
+[assembly: AssemblyFileVersion("0.1.0.40")]
+[assembly: AssemblyInformationalVersion("0.1.0-preview.40")]
 
 namespace SixSeven
 {
@@ -570,9 +570,12 @@ namespace SixSeven
         // Where the layer keeps its caches unless told otherwise (sixseven-core's default).
         public static readonly string DefaultCacheDir = Path.Combine(Store.Dir, "cache");
 
-        // The cache folder chosen in the launcher, if it is still there ("": the default).
+        // An explicit runtime override may point to a folder the runtime will create.
         public static string CacheDir(Store s)
         {
+            string selected;
+            if (Switches(s).TryGetValue("SIXSEVEN_CACHE_DIR", out selected))
+                return selected.Trim().Trim(new[] { '"' }).Trim();
             string dir = s.Get("cache_dir", "");
             return dir.Length > 0 && Directory.Exists(dir) ? dir : "";
         }
@@ -585,26 +588,58 @@ namespace SixSeven
 
         public static string FidelityFxDir(Store s)
         {
+            var switches = Switches(s);
             string dir;
-            if (!Switches(s).TryGetValue("SIXSEVEN_FIDELITYFX_DIR", out dir))
+            if (!switches.TryGetValue("SIXSEVEN_FSR_PATH", out dir) &&
+                !switches.TryGetValue("SIXSEVEN_FIDELITYFX_DIR", out dir))
                 dir = s.Get("fidelityfx_dir", "");
+            dir = dir.Trim().Trim(new[] { '"' }).Trim();
             return dir.Length > 0 ? dir : Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "fidelityfx");
         }
 
-        public static bool FidelityFxFilesPresent(string dir)
+        // Inspect headers only. The runtime verifies signatures before loading any library.
+        static bool X64Dll(string path)
+        {
+            using (var reader = new BinaryReader(File.OpenRead(path)))
+            {
+                Stream file = reader.BaseStream;
+                if (file.Length < 64 || reader.ReadUInt16() != 0x5a4d) return false;
+                file.Position = 60;
+                long pe = reader.ReadUInt32();
+                if (pe < 64 || pe > file.Length - 26) return false;
+                file.Position = pe;
+                if (reader.ReadUInt32() != 0x4550 || reader.ReadUInt16() != 0x8664) return false;
+                int sections = reader.ReadUInt16();
+                file.Position = pe + 20;
+                int optional = reader.ReadUInt16();
+                return sections > 0 && optional >= 112 && pe + 24 + optional + sections * 40 <= file.Length &&
+                    (reader.ReadUInt16() & 0x2000) != 0 && reader.ReadUInt16() == 0x20b;
+            }
+        }
+
+        public static string FidelityFxProblem(string dir, bool dlss)
         {
             try
             {
-                return File.Exists(Path.Combine(dir, "amd_fidelityfx_loader_dx12.dll"))
-                    && File.Exists(Path.Combine(dir, "amd_fidelityfx_framegeneration_dx12.dll"));
+                foreach (string effect in new[] { "loader", "framegeneration", "upscaler" })
+                {
+                    string name = "amd_fidelityfx_" + effect + "_dx12.dll";
+                    string path = Path.Combine(dir, name);
+                    if (!File.Exists(path))
+                    {
+                        if (effect != "upscaler") return "FidelityFX files missing";
+                        if (!dlss) return "Missing " + name;
+                        continue;
+                    }
+                    // The runtime loads every effect beside the loader, even with DLSS.
+                    if (!X64Dll(path)) return "Invalid x64 FidelityFX " + effect + " DLL";
+                }
+                return null;
             }
-            catch (ArgumentException) { return false; }
-        }
-
-        public static bool FidelityFxUpscalerPresent(string dir)
-        {
-            try { return File.Exists(Path.Combine(dir, "amd_fidelityfx_upscaler_dx12.dll")); }
-            catch (ArgumentException) { return false; }
+            catch (ArgumentException) { return "Invalid FidelityFX folder"; }
+            catch (NotSupportedException) { return "Invalid FidelityFX folder"; }
+            catch (IOException) { return "Cannot read FidelityFX files"; }
+            catch (UnauthorizedAccessException) { return "Cannot read FidelityFX files"; }
         }
 
         public static bool DlssUsable(Store s, Card card)
@@ -663,7 +698,8 @@ namespace SixSeven
                 if (!env.ContainsKey("SIXSEVEN_VRAM_BUDGET_MB") && card.Gb > 4) env["SIXSEVEN_VRAM_BUDGET_MB"] = ((int)((card.Gb - 2.5) * 1024)).ToString();
             }
             env["SIXSEVEN_LAUNCHER_KEYS"] = "1";
-            if (CacheDir(s).Length > 0) env["SIXSEVEN_CACHE_DIR"] = CacheDir(s);
+            string cache = CacheDir(s);
+            if (cache.Length > 0) env["SIXSEVEN_CACHE_DIR"] = cache;
             string fps = s.Get("fps", "title");
             if (fps == "40") env["SIXSEVEN_FRAME_INTERVAL_MS"] = "25";
             else if (fps == "60") env["SIXSEVEN_FRAME_INTERVAL_MS"] = "16.667";
@@ -691,6 +727,11 @@ namespace SixSeven
                 int eq = line.IndexOf('=');
                 if (eq <= 0 || line.StartsWith("#")) continue;
                 string name = line.Substring(0, eq).Trim();
+                // Resolve launcher-visible aliases in input order, before hardware detection.
+                if (name.Equals("LARP_ADAPTER", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("LARP_CACHE_DIR", StringComparison.OrdinalIgnoreCase) ||
+                    name.Equals("LARP_FSR_PATH", StringComparison.OrdinalIgnoreCase))
+                    name = name.Substring(5);
                 if (!name.StartsWith("SIXSEVEN_", StringComparison.OrdinalIgnoreCase)) name = "SIXSEVEN_" + name;
                 env[name.ToUpperInvariant()] = line.Substring(eq + 1).Trim();
             }
@@ -873,7 +914,15 @@ namespace SixSeven
         {
             string found;
             ApplyDefaults(store, For(store, card, out found, new List<string>()));
-            store.SetDefault("dlss", DlssDefault(store, card, store.Get("resolution", "1080")));
+            RefreshDlssDefault(store, card);
+        }
+
+        internal static void RefreshDlssDefault(Store store, Card card)
+        {
+            string mode = DlssDefault(store, card, store.Get("resolution", "1080"));
+            string generation = store.Get("framegen", "0");
+            if (mode == "quality" && (generation == "fsr" || generation == "lossless")) mode = "balanced";
+            store.SetDefault("dlss", mode);
         }
 
         public static bool Ask(IWin32Window owner, Store store, Card card)
@@ -1191,11 +1240,10 @@ namespace SixSeven
             {
                 case "fsr":
                     string folder = Settings.FidelityFxDir(store);
-                    bool effects = Settings.FidelityFxFilesPresent(folder);
                     bool dlss = Settings.DlssUsable(store, card) && store.Get("dlss", "balanced") != "off";
-                    bool ready = effects && (dlss || Settings.FidelityFxUpscalerPresent(folder));
-                    fidelityFxStatus.Text = ready ? "FidelityFX files found" : effects ? "Missing amd_fidelityfx_upscaler_dx12.dll" : "FidelityFX files missing";
-                    fidelityFxStatus.ForeColor = ready ? Theme.Good : Theme.Accent;
+                    string problem = Settings.FidelityFxProblem(folder, dlss);
+                    fidelityFxStatus.Text = problem ?? "FidelityFX files found";
+                    fidelityFxStatus.ForeColor = problem == null ? Theme.Good : Theme.Accent;
                     frameGenerationHelp.Text = dlss ? "Uses motion data from DLSS upscaling."
                         : "Uses FidelityFX upscaling. Needs all three FidelityFX DirectX 12 DLLs.";
                     break;
@@ -1220,9 +1268,11 @@ namespace SixSeven
                 dialog.Description = "Choose the folder containing the AMD FidelityFX DirectX 12 DLLs.";
                 dialog.ShowNewFolderButton = false;
                 if (dialog.ShowDialog(FindForm()) != DialogResult.OK) return;
-                if (!Settings.FidelityFxFilesPresent(dialog.SelectedPath))
+                bool dlss = Settings.DlssUsable(store, card) && store.Get("dlss", "balanced") != "off";
+                string problem = Settings.FidelityFxProblem(dialog.SelectedPath, dlss);
+                if (problem != null)
                 {
-                    MessageBox.Show(FindForm(), "Choose the folder containing the AMD FidelityFX loader and frame generation DLLs.", "FidelityFX files missing", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(FindForm(), problem, "FidelityFX", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
                 store.Set("fidelityfx_dir", dialog.SelectedPath);
@@ -1238,11 +1288,8 @@ namespace SixSeven
             Opt o = (Opt)c.Tag;
             if (c.SelectedIndex < 0) return;
             store.Set(o.Key, o.Values[c.SelectedIndex]);
-            if (o.Key == "resolution")
-                store.SetDefault("dlss", Recommended.DlssDefault(store, card, o.Values[c.SelectedIndex]));
-            // Frame generation of AMD's or Lossless Scaling's with DLSS Quality froze the development PC; with Balanced not.
-            string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "balanced");
-            if (o.Key == "framegen" && (fgNow == "fsr" || fgNow == "lossless") && (dlssNow == "quality" || dlssNow == "dlaa")) store.Set("dlss", "balanced");
+            if (o.Key == "resolution" || o.Key == "framegen")
+                Recommended.RefreshDlssDefault(store, card);
             store.Save();
             Fill();
             ShowHint(o);
@@ -2106,8 +2153,7 @@ namespace SixSeven
             string sl = Settings.StreamlineDir(store);
             streamlineBox.Text = sl.Length > 0 ? sl : "(not set: no DLSS)";
             string cache = Settings.CacheDir(store);
-            string runtimeCache = Settings.RuntimeCacheDir(store);
-            cacheBox.Text = cache.Length > 0 ? runtimeCache : "(default: " + runtimeCache + ")";
+            cacheBox.Text = cache.Length > 0 ? cache : "(default: " + Settings.DefaultCacheDir + ")";
         }
 
         void FirstStart()
@@ -2254,6 +2300,7 @@ namespace SixSeven
         {
             store.Set("extra", extraBox.Text.Replace("\r", ""));
             store.Save();
+            ShowPaths();
             card = Card.Detect(store);
             Recommended.RefreshDefaults(store, card);
             panel.RefreshCard(card);
@@ -2425,8 +2472,7 @@ namespace SixSeven
             {
                 string fidelityFx = Settings.FidelityFxDir(store);
                 bool hasDlss = runtime["LARP_UPSCALER"] == "dlss";
-                if (Settings.FidelityFxFilesPresent(fidelityFx) &&
-                    (hasDlss || Settings.FidelityFxUpscalerPresent(fidelityFx)))
+                if (Settings.FidelityFxProblem(fidelityFx, hasDlss) == null)
                 {
                     runtime["LARP_FSR_PATH"] = fidelityFx;
                     runtime["LARP_FRAME_GENERATION"] = "2x";
@@ -2450,7 +2496,8 @@ namespace SixSeven
             foreach (var item in Settings.Switches(store))
             {
                 string name = item.Key.Substring("SIXSEVEN_".Length);
-                if (name == "FIDELITYFX_DIR") continue;
+                if (name == "FIDELITYFX_DIR" || name == "CACHE_DIR") continue;
+                if (name == "FSR_PATH" && launch.ContainsKey("SIXSEVEN_FSR_FRAMEGEN")) continue;
                 if (name.StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)) name = name.Substring(5);
                 runtime["LARP_" + name] = item.Value;
             }

@@ -51,7 +51,12 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 20] = [
+const RUNTIME_ONLY: [&str; 25] = [
+    "LARP_BENCH_CPU_MODEL",
+    "LARP_BENCH_RAM_GIB",
+    "LARP_BENCH_WINDOWS_BUILD",
+    "LARP_D3D12_DRED",
+    "LARP_GPU_TIMING",
     "LARP_PRELOAD",
     "LARP_LAZY_PIPELINES",
     "LARP_KEEP_GRAPHICS_PIPELINES",
@@ -84,7 +89,9 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
 /// with its own rules). Not
 /// `LARP_SHADER_REPLACE`, whose replacements a description is made from, nor
 /// `LARP_GAME_DIR`, the title itself.
-const PLACES: [&str; 11] = [
+const PLACES: [&str; 12] = [
+    // The launcher creates a unique output file for each capture.
+    "LARP_BENCH_CSV",
     "LARP_DATA_DIR",
     "LARP_CACHE_DIR",
     "LARP_CAPTURE",
@@ -733,6 +740,13 @@ mod tests {
         };
         let base = with(None);
         for (key, value) in [
+            ("LARP_BENCH_CSV", "frames-session-a.csv"),
+            ("larp_bench_csv", "frames-session-b.csv"),
+            ("LARP_BENCH_CPU_MODEL", "Example CPU"),
+            ("LARP_BENCH_RAM_GIB", "32.00"),
+            ("LARP_BENCH_WINDOWS_BUILD", "26100"),
+            ("LARP_D3D12_DRED", "1"),
+            ("LARP_GPU_TIMING", "1"),
             ("LARP_STALL_S", "20"),
             ("LARP_STALL_S", "0"),
             ("LARP_STACKS", "10,60"),
@@ -761,6 +775,7 @@ mod tests {
             assert!(!affects_blobs(OsStr::new(place)), "{place}");
         }
         // Whole names only: a longer name that starts with one still counts.
+        assert!(affects_blobs(OsStr::new("LARP_BENCH_CSV_2")));
         assert!(affects_blobs(OsStr::new("LARP_INPUT_SCRIPT_2")));
         assert!(affects_blobs(OsStr::new("LARP_CAPTURE_WORLD")));
     }
