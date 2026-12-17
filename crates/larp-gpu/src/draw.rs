@@ -4484,10 +4484,16 @@ impl State {
             return;
         }
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let requested = if threads { groups_of(p, asked) } else { asked };
+        let base_slot = group_base(p);
+        let sent = direct_groups(requested, base_slot.is_some());
+        if requested != sent {
+            once!(pipeline = %p.name, ?requested, ?sent, "dispatch exceeds the D3D12 group limit and was truncated");
+        }
+        let [x, y, z] = sent;
         #[cfg(feature = "diagnostics")]
         if threads {
-            let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
+            let all = |n: [u32; 3]| n.into_iter().map(u64::from).fold(1, u64::saturating_mul);
             crate::list::note_dispatch_x(all(asked), all([x, y, z]));
         }
         #[cfg(feature = "diagnostics")]
@@ -4496,7 +4502,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match group_base(p) {
+        match base_slot {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
@@ -4505,8 +4511,9 @@ impl State {
                     let mut base = 0;
                     while base < x {
                         list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
-                        base += crate::indirect::PART;
+                        let count = (x - base).min(crate::indirect::PART);
+                        list.list.Dispatch(count, y, z);
+                        base += count;
                     }
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
@@ -7237,6 +7244,30 @@ impl State {
         }
         true
     }
+}
+
+/// Only a shader with a group base can resume a split X dispatch.
+/// Y and Z have no such offset. See LarpCity 441178b1.
+fn direct_groups(mut groups: [u32; 3], split_x: bool) -> [u32; 3] {
+    for count in &mut groups[usize::from(split_x)..] {
+        *count = (*count).min(crate::indirect::PART);
+    }
+    groups
+}
+
+#[test]
+fn direct_group_limits_preserve_split_work() {
+    for split in [false, true] {
+        assert_eq!(direct_groups([0, 4, 65535], split), [0, 4, 65535]);
+        for axis in 0..3 {
+            let mut requested = [1; 3];
+            requested[axis] = u32::MAX;
+            let mut expected = [1; 3];
+            expected[axis] = if split && axis == 0 { u32::MAX } else { 65535 };
+            assert_eq!(direct_groups(requested, split), expected);
+        }
+    }
+    assert_eq!(direct_groups([65536; 3], true), [65536, 65535, 65535]);
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a

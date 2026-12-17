@@ -87,13 +87,16 @@ float4 texel(Corner c) : SV_Target {
     }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
+        // Decode straight UI colour, then restore coverage for the
+        // premultiplied blend after conversion to PQ (LarpCity c54d76bb).
+        float coverage = saturate(col.a);
+        float3 lin709 = pow(saturate(col.rgb / max(coverage, 1e-6)), 2.2);
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
+        col.rgb = coverage * linear_to_pq(lin2020 * paper_white_nits);
         return col;
     }
     if (exposure_mul != 1.0) {
@@ -460,6 +463,15 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_ui_shader_compiles_with_premultiplied_coverage() {
+        use windows::core::s;
+        crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).expect("HDR interface shader");
+        let unweight = SOURCE.find("col.rgb / max(coverage, 1e-6)").unwrap();
+        let weight = SOURCE.find("coverage * linear_to_pq(").unwrap();
+        assert!(unweight < weight);
+    }
 
     #[test]
     fn interface_u_scale_widens_only_past_16_9() {

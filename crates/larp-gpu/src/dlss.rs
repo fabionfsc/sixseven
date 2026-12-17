@@ -1098,10 +1098,16 @@ struct Feature {
 struct History {
     /// Context dispatches start at one. Zero means the feature has no history.
     next_dispatch: AtomicU64,
+    last_eval_us: AtomicU64,
 }
 
 impl History {
     /// Called under the NGX lock, together with the evaluation.
+    fn after_pause(&self, now: u64) -> bool {
+        let previous = self.last_eval_us.swap(now, Relaxed);
+        previous != 0 && now.saturating_sub(previous) > 1_000_000
+    }
+
     fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
         title_reset || self.next_dispatch.load(Relaxed) != dispatch
     }
@@ -1741,7 +1747,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     );
                 }
             }
-            let reset = feature.history.needs_reset(dispatch, reset);
+            let paused = feature.history.after_pause(crate::host::now_us());
+            let reset = feature.history.needs_reset(dispatch, reset) || paused;
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
@@ -1930,4 +1937,14 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+
+#[test]
+fn temporal_history_restarts_once_after_a_gap() {
+    let history = History::default();
+    assert!(!history.after_pause(1));
+    assert!(!history.after_pause(1_000_001));
+    assert!(history.after_pause(2_000_002));
+    assert!(!history.after_pause(2_016_669));
 }
