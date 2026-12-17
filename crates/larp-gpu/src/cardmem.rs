@@ -114,6 +114,10 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
+    fn over_target(self) -> bool {
+        self.budget != 0 && self.used > self.target()
+    }
+
     /// What the layer aims to stay under: the budget less a sixteenth of
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
@@ -189,7 +193,7 @@ fn look() -> Option<std::sync::MutexGuard<'static, Look>> {
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    if l.figures.is_some_and(|f| f.over_target()) {
         add(LOOKS_OVER, 1);
     }
     Some(l)
@@ -397,7 +401,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
-        if f.used > f.target() { "over" } else { "under" },
+        if f.over_target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],
         c[LOOKS],
@@ -414,6 +418,13 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Figures, Look, growth_fits, packs_on};
+
+    #[test]
+    fn missing_budget_is_not_a_pressure_signal() {
+        let unknown = Figures { budget: 0, system: 0, used: 90 };
+        assert!(!unknown.over_target());
+        assert!(Figures { budget: 100, system: 100, ..unknown }.over_target());
+    }
 
     #[test]
     fn texture_heap_growth_shares_the_copy_budget_without_wrapping() {
