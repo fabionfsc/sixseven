@@ -6,7 +6,7 @@
 
 <p align="center">
   An experimental compatibility layer for GTA VI on Windows x64.<br>
-  Built on <a href="https://github.com/larpcity/larp">LarpCity</a> with a focus on memory efficiency, frame pacing and rendering stability.
+  Built on <a href="https://git.larpcity.xyz/larpcity/larp">LarpCity</a> with a focus on memory efficiency, frame pacing and rendering stability.
 </p>
 
 <p align="center">

@@ -2,6 +2,14 @@
 
 SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-releases.
 
+## v0.1.0-preview.40
+
+- Keep depth descriptors and frame generation resources alive until GPU completion. Expand optional GPU crash diagnostics (`77f384`).
+- Account for pending copies in the texture budget and recover interrupted texture reads (`4c003a`).
+- Correct packed shader signatures, HDR interface blending and DLSS history after pauses. Guard oversized compute dispatches (`fb10fc`).
+- Retry transient storage failures in smaller chunks (`71bc00`).
+- Keep capture paths out of pipeline cache keys, check FidelityFX DLLs and preserve manual upscaling choices (`edd7fd`).
+
 ## v0.1.0-preview.39
 
 - Order overlapping writes and reads of shared buffers across graphics and compute queues. Independent ranges and read-only pairs can still run concurrently (`627eb1`).
