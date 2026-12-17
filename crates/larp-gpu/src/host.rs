@@ -2532,6 +2532,14 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
     let mut removed = false;
     if let Some(host) = host() {
+        // Fatal exits can skip BufWriter drops. Never wait for the presenter
+        // here, as it may own this lock or be waiting for this queue.
+        let flush = host.presenter.try_lock().ok().and_then(|mut p| {
+            Some(p.as_mut()?.meter.csv.as_mut()?.flush_pending())
+        });
+        if let Some(Err(error)) = flush {
+            tracing::warn!(%error, "could not flush performance capture");
+        }
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;

@@ -74,6 +74,10 @@ impl FrameCsv {
         })
     }
 
+    pub(super) fn flush_pending(&mut self) -> io::Result<()> {
+        flush_pair(&mut self.frames, &mut self.memory)
+    }
+
     pub(super) fn record(&mut self, host: &Host, frame: u64, result: Option<HRESULT>) -> io::Result<()> {
         let now = Instant::now();
         let elapsed = (now - self.started).as_secs_f64() * 1000.0;
@@ -108,8 +112,10 @@ impl FrameCsv {
                 interval.map_or_else(String::new, |value| format!("{:.3}", value * 1000.0)),
             ];
             writeln!(self.memory, "{elapsed:.3},{frame},{utc},{}", values.join(","))?;
-            self.memory.flush()?;
-            self.frames.flush()?;
+            self.flush_pending()?;
+        } else if result.is_some_and(|hr| hr.is_err()) {
+            // A failed Present can lead directly to process termination.
+            self.flush_pending()?;
         }
         Ok(())
     }
@@ -142,4 +148,29 @@ fn process_cpu_time() -> Option<u64> {
         u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)
     };
     (ok != 0).then(|| ticks(kernel).saturating_add(ticks(user)))
+}
+
+// Always attempt both writers, even if the first disk write fails.
+fn flush_pair(frames: &mut impl Write, memory: &mut impl Write) -> io::Result<()> {
+    frames.flush().and(memory.flush())
+}
+
+#[test]
+fn fatal_capture_flush_preserves_pending_frames_and_attempts_both_files() {
+    let mut frames = BufWriter::new(Vec::new());
+    let mut memory = BufWriter::new(Vec::new());
+    frames.write_all(b"last frame\n").unwrap();
+    memory.write_all(b"sample\n").unwrap();
+    flush_pair(&mut frames, &mut memory).unwrap();
+    assert_eq!(frames.get_ref(), b"last frame\n");
+    assert_eq!(memory.get_ref(), b"sample\n");
+
+    struct Failed;
+    impl Write for Failed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> { unreachable!() }
+        fn flush(&mut self) -> io::Result<()> { Err(io::Error::other("failed")) }
+    }
+    memory.write_all(b"tail\n").unwrap();
+    assert!(flush_pair(&mut Failed, &mut memory).is_err());
+    assert_eq!(memory.get_ref(), b"sample\ntail\n");
 }
