@@ -2351,6 +2351,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
             l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
+            l.probe_op("RT copy mode and bytes", how.0 as u64, size as u64);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
@@ -2364,6 +2365,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 let constants = [f.at as u32, r.at as u32, quads, groups * 64];
                 l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
+                l.probe_op("RT position groups", groups as u64, quads as u64);
                 l.list.Dispatch(groups, 1, 1);
             }
             l.hold(Box::new([f.clone(), r.clone()]));
@@ -3498,6 +3500,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
     l.note_rt_write();
+    l.probe_op("RT builds", descs.len() as u64, 0);
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {

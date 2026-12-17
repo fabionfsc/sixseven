@@ -1136,6 +1136,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 )
             };
             // SAFETY: an open list and live resources.
+            list.probe_op("legacy barriers", host.len() as u64, 0);
             unsafe { list.list.ResourceBarrier(host) };
         }
     }
@@ -1244,6 +1245,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
+            list.probe_op("copy via scratch", len as u64, 0);
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
             list.list.ResourceBarrier(&[crate::host::transition(
                 &through,
@@ -1254,6 +1256,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
+            list.probe_op("direct buffer copy", len as u64, 0);
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
@@ -1320,6 +1323,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
+        list.probe_op("copy resource", 0, 0);
         unsafe { list.list.CopyResource(to, from) };
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
@@ -1478,6 +1482,7 @@ extern "system" fn copy_texture_region(
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
+        list.probe_op("texture copy kinds", src.kind as u64, dst.kind as u64);
         list.list.CopyTextureRegion(
             (&raw const to_location).cast(),
             x,
@@ -1677,6 +1682,7 @@ pub(crate) fn copy_into_block(
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
+        list.probe_op("texture readback", subresource as u64, 0);
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     list.keep(buffer);
@@ -1730,6 +1736,7 @@ extern "system" fn resolve(
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
+            list.probe_op("resolve", src_sub as u64, dst_sub as u64);
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
@@ -1809,6 +1816,7 @@ extern "system" fn clear_rtv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
+        list.probe_op("clear color", count as u64, 0);
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
 }
@@ -1861,6 +1869,7 @@ extern "system" fn clear_dsv(
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
+        list.probe_op("clear depth", flags as u64, count as u64);
         list.list
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
     };

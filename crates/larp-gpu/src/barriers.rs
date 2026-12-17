@@ -721,6 +721,12 @@ impl Read {
     fn widen(&mut self) {
         for g in &mut self.kept {
             let before = *g;
+            // ALL already covers the narrower scopes, including the clamp.
+            for scope in &mut g.sync {
+                if *scope & SYNC_ALL != 0 {
+                    *scope = SYNC_ALL;
+                }
+            }
             if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
                 g.sync[1] |= SYNC_COMPUTE_SHADING;
             }
@@ -989,6 +995,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    list.probe_op("layer wait", wait as u64, 0);
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1053,7 +1060,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+            list.stated(&read.copies[at], texture, texture.flags, says);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
@@ -1064,6 +1071,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
+            list.probe_barriers(&read.kept, read.textures.len());
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1105,6 +1113,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    list.probe_op("sync wait", 0, 0);
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
@@ -1646,6 +1655,20 @@ mod tests {
             side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
             (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
         );
+    }
+
+    #[test]
+    fn global_sync_all_preserves_indirect_order_and_excludes_narrower_bits() {
+        let mut read = Read::default();
+        for sync in [[SYNC_ALL | SYNC_COPY, SYNC_ALL | SYNC_EXECUTE_INDIRECT],
+                     [SYNC_COPY, SYNC_EXECUTE_INDIRECT], [SYNC_NONE, SYNC_ALL]] {
+            read.take(Global { sync, access: [ACCESS_COMMON; 2] });
+        }
+        read.widen();
+        assert!(read.orders_indirect);
+        assert_eq!(read.kept.len(), 2);
+        assert_eq!(read.kept[0].sync, [SYNC_ALL; 2]);
+        assert_eq!(read.kept[1].sync, [SYNC_COPY, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING]);
     }
 
     #[test]

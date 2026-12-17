@@ -2070,6 +2070,19 @@ impl HostTexture {
         }
     }
 
+    /// Best known CPU layout before submission. For a mixed range there is
+    /// no single answer. Do not infer a mismatch in that case.
+    pub(crate) fn probe_prior(&self, sub: [u32; 6]) -> Option<u32> {
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.each.is_empty() {
+            Some(layouts.all)
+        } else if sub[1] == 0 && sub[0] != u32::MAX {
+            layouts.each.get(sub[0] as usize).copied()
+        } else {
+            None
+        }
+    }
+
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {

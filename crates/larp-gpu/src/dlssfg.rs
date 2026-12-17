@@ -91,7 +91,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -1367,6 +1367,7 @@ struct Presenting {
     fence: ID3D12Fence,
     /// The value last signalled behind a list of ours.
     sent: u64,
+    deferred_drain: bool,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
@@ -1419,6 +1420,7 @@ impl Presenting {
             window,
             fence,
             sent: 0,
+            deferred_drain: false,
             lists: Vec::new(),
             pictures: None,
             feature: None,
@@ -1435,6 +1437,17 @@ impl Presenting {
         })
     }
 
+    /// D3D12 reports device removal as UINT64_MAX. It is not a completion
+    /// token and cannot authorize allocator reuse or resource retirement.
+    fn completed(&self) -> u64 {
+        // SAFETY: the presenting state owns this live fence.
+        let value = unsafe { self.fence.GetCompletedValue() };
+        if value == u64::MAX {
+            crate::host::fail(format_args!("frame generation: device removed while reading fence (last submitted {})", self.sent));
+        }
+        value
+    }
+
     /// With the card's time summed (`crate::cardzones::times`): every list
     /// of ours that has run lands its marks, in the order the lists ran.
     /// (A list landed already lands nothing.)
@@ -1442,8 +1455,7 @@ impl Presenting {
         if !crate::cardzones::times() {
             return;
         }
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        let finished = self.completed();
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             self.lists[place].zones.landed();
         }
@@ -1460,8 +1472,7 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        let finished = self.completed();
         self.retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
@@ -1616,14 +1627,21 @@ impl Presenting {
         }
     }
 
-    /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
+    /// A timeout keeps the presenter alive. Poll on subsequent frames instead
+    /// of blocking for two seconds on every resize or disable attempt.
+    fn wait(&mut self) -> bool {
         let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        while self.completed() < self.sent {
+            if self.deferred_drain { return false; }
+            if Instant::now() >= until {
+                self.deferred_drain = true;
+                tracing::warn!(target = self.sent, "frame generation: deferring release until fence completion");
+                return false;
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
+        self.deferred_drain = false;
+        true
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -1879,7 +1897,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(color_buffers_hdr(DXGI_FORMAT(e.pictures.made_for.2), crate::hdr::hdr_active())));
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
@@ -2142,7 +2160,10 @@ fn switch(
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
-            p.wait();
+            if !p.wait() {
+                *presenting = Some(p);
+                return 0;
+            }
             p.land();
         }
         forget_inputs();
@@ -2211,6 +2232,9 @@ pub(crate) fn present(
     }
     let mut presenting = held(&PRESENTING);
     let _zone = larp_tracy::zone!("frame generation: present");
+    if let Some(p) = presenting.as_mut() && p.deferred_drain && !p.wait() {
+        return false;
+    }
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
         return false;
@@ -2531,15 +2555,15 @@ pub(crate) fn present(
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+pub(crate) fn before_resize() -> bool {
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(p) = presenting.as_mut() else { return true };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
-    p.wait();
+    p.wait()
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -2588,8 +2612,7 @@ fn pacer() {
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
-            // SAFETY: our fence.
-            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let made = p.completed() >= value;
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
@@ -3161,5 +3184,56 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+/// Whether NGX's `DLSSG.ColorBuffersHDR` flag should be set for color
+/// buffers in `format`.
+///
+/// Half-float (`R16G16B16A16_FLOAT`) swap-chain pictures are scRGB HDR
+/// unconditionally. Ten-bit (`R10G10B10A2_UNORM`) pictures carry HDR10
+/// (PQ / BT.2020) only while the swap chain is presenting HDR10
+/// (`hdr10_active`); otherwise they are 10-bit SDR.
+fn color_buffers_hdr(format: DXGI_FORMAT, hdr10_active: bool) -> bool {
+    match format {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => true,
+        DXGI_FORMAT_R10G10B10A2_UNORM => hdr10_active,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn color_buffers_hdr_tracks_scrgb_and_active_hdr10() {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R16G16B16A16_TYPELESS,
+        DXGI_FORMAT_UNKNOWN,
+    };
+    let cases = [
+        // scRGB half-float is always HDR regardless of the HDR10 PQ swap-chain flag.
+        (DXGI_FORMAT_R16G16B16A16_FLOAT, false, 1u32),
+        (DXGI_FORMAT_R16G16B16A16_FLOAT, true, 1),
+        // 10-bit UNORM is HDR10 only when the swap chain is actively presenting PQ / BT.2020.
+        (DXGI_FORMAT_R10G10B10A2_UNORM, true, 1),
+        (DXGI_FORMAT_R10G10B10A2_UNORM, false, 0),
+        // 8-bit SDR and non-swapchain/typeless formats are never flagged as HDR, even if hdr10_active is true.
+        (DXGI_FORMAT_R8G8B8A8_UNORM, false, 0),
+        (DXGI_FORMAT_R8G8B8A8_UNORM, true, 0),
+        (DXGI_FORMAT_B8G8R8A8_UNORM, false, 0),
+        (DXGI_FORMAT_B8G8R8A8_UNORM, true, 0),
+        (DXGI_FORMAT_R10G10B10A2_TYPELESS, false, 0),
+        (DXGI_FORMAT_R10G10B10A2_TYPELESS, true, 0),
+        (DXGI_FORMAT_R16G16B16A16_TYPELESS, false, 0),
+        (DXGI_FORMAT_R16G16B16A16_TYPELESS, true, 0),
+        (DXGI_FORMAT_UNKNOWN, false, 0),
+        (DXGI_FORMAT_UNKNOWN, true, 0),
+    ];
+    for (format, hdr10_active, expected) in cases {
+        let actual = u32::from(color_buffers_hdr(format, hdr10_active));
+        assert_eq!(
+            actual, expected,
+            "DLSSG.ColorBuffersHDR mismatch for format {:?} with hdr10_active={hdr10_active}",
+            format
+        );
     }
 }
