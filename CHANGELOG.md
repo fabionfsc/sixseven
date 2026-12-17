@@ -9,6 +9,9 @@ SixSeven uses `vMAJOR.MINOR.PATCH` for releases and `-preview.N` for pre-release
 - Correct packed shader signatures, HDR interface blending and DLSS history after pauses. Guard oversized compute dispatches (`fb10fc`).
 - Retry transient storage failures in smaller chunks (`71bc00`).
 - Keep capture paths out of pipeline cache keys, check FidelityFX DLLs and preserve manual upscaling choices (`edd7fd`).
+- Synchronize readback uploads and correct initial buffer states (`04b2cc`).
+- Respect texture border colors and mip limits in explicit gathers. Reject incomplete shader resource tables (`19993c`).
+- Save pending performance samples on failed presents and when available during fatal exits (`c84a59`).
 
 ## v0.1.0-preview.39
 
