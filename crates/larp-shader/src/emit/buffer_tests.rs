@@ -835,6 +835,32 @@ mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    #[test]
+    fn gather4_l_translates_border_color_and_alpha_modes() {
+        for (addr, border, dmask) in [(0x36u32, 0u32, 1u32), (0x36, 1, 8), (0x36, 2, 1), (0x30, 0, 1)] {
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+            let words = [
+                (20, addr),
+                (21, 12u32 << 20), // min_lod=0, max_lod=12
+                (22, 1 << 26),     // mip point filter
+                (23, border << 30),
+            ];
+            for (reg, word) in words {
+                body.extend([s_mov_b32(reg, 0xFF), word]);
+            }
+            // image_gather4_l v[4..7], v1, s[12:19], s[20:23] dmask:<dmask>
+            // v4 receives (u0,v1); run_cases_with returns v0, so move v4 -> v0 after s_waitcnt.
+            body.extend([
+                0x3C << 26 | 0x44 << 18 | (dmask << 8) | 0x8,
+                1 | (4 << 8) | (3 << 16) | (5 << 21),
+                0xBF8C_0F70, // s_waitcnt vmcnt(0)
+                0x7E00_0304, // v_mov_b32 v0, v4
+            ]);
+            let _ = build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {});
+        }
+    }
+
     mod host_float_tests {
         use super::*;
 

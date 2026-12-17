@@ -783,6 +783,10 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
 /// version 1 (24-byte records) then the resource kind and flags).
 fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
     let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its bindings cannot be checked")?.data;
+    psv_bindings(psv)
+}
+
+fn psv_bindings(psv: &[u8]) -> Result<Vec<Binding>, String> {
     let word = |at: usize| {
         psv.get(at..at + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
@@ -796,6 +800,9 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
     let stride = word(8 + info)? as usize;
     if stride < 16 {
         return Err(format!("PSV0 resource records of {stride} bytes"));
+    }
+    if count > psv.len().saturating_sub(12 + info) / stride {
+        return Err("PSV0 resource table extends past the part".to_owned());
     }
     (0..count)
         .map(|i| {
@@ -1278,6 +1285,17 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn psv_requires_complete_records_before_allocation() {
+        let mut bytes = [0u8; 36];
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(super::psv_bindings(&bytes).unwrap().len(), 1);
+        assert!(super::psv_bindings(&bytes[..35]).is_err());
+        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(super::psv_bindings(&bytes).is_err());
+    }
 
     #[test]
     fn a_package_without_replacements_uses_the_translator() {
